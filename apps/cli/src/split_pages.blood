@@ -1,0 +1,62 @@
+namespace cli
+
+/// Splits one PDF at the given positions into a new folder that appears whole or not at all.
+priv fn split_pages(opts: Options, ids: [std.sys.FileId], source: bloodypdf.Source, positions: [u64]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    // Two parts have no limit on their total size, unlike a longer list.
+    if positions.len() == 1 { return split_once(opts, ids, source, positions[0]) }
+    let result = bloodypdf.split_at(source, positions)
+    if output.Publication.cancelled() != 0 { return interrupted(opts) }
+    return match result {
+        .Parts { files, page_count, warnings } => publish_parts(opts, ids, files.view_of(), page_count, warnings.view_of())
+        .InvalidInput { reason, path } => source_error(opts, reason, path)
+    }
+}
+
+priv fn split_once(opts: Options, ids: [std.sys.FileId], source: bloodypdf.Source, position: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    let warnings: Vec<str> = []
+    let parts = bloodypdf.split_with_warnings(source, position, mut warnings)
+    if output.Publication.cancelled() != 0 { return interrupted(opts) }
+    return match parts {
+        .Parts { first, second, page_count } => publish(opts, ids, first, second, page_count, warnings.view_of())
+        .InvalidInput { reason, path } => source_error(opts, reason, path)
+    }
+}
+
+priv fn publish_parts(opts: Options, ids: [std.sys.FileId], files: [Vec<u8>], count: u64, warnings: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    if output.save_parts(opts.output, ids, files) is .Some(reason) { return publish_failed(opts, reason) }
+    let size: u64 = 0
+    for i in 0..files.len() { size += files[i].len() }
+    return publish_saved(opts, count, size, warnings)
+}
+
+/// Reads whole page numbers from 1, separated by commas. The library checks their order and range.
+priv fn parse_positions(text: str) -> Option<Vec<u64>> {
+    let parts = text.split(",")
+    let positions: Vec<u64> = []
+    for i in 0..parts.len() { positions.push(parse_bounded(parts[i], std.u64.MAX) ?? return .None) }
+    return .Some(positions)
+}
+
+priv fn positions_are(text: str, expected: [u64]) -> bool {
+    let .Some(positions) = parse_positions(text) else { return false }
+    return positions.view_of() == expected
+}
+
+test "split positions are read in the order given" {
+    assert(positions_are("3", [3u64]))
+    assert(positions_are("2,4,9", [2u64, 4, 9]))
+    assert(positions_are("4,2,2", [4u64, 2, 2]))
+    assert(positions_are("18446744073709551615", [std.u64.MAX]))
+}
+
+test "malformed split positions are rejected" {
+    let bad: Vec<str> = ["0", "2,0", "2,", ",2", "2,,4", "2-4", "two", "2, 4", "+2", "18446744073709551616"]
+    for i in 0..bad.len() {
+        assert(parse_positions(bad[i]) is .None)
+        assert(rejects(["split", "a.pdf", "--before", bad[i].clone(), "--output-dir", "parts"]))
+    }
+    assert(rejects(["split", "a.pdf", "--before", "2", "--before", "3", "--output-dir", "parts"]))
+}

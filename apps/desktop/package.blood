@@ -1,0 +1,31 @@
+Package {
+    name: "desktop"
+    entry: "desktop.main"
+    caps: [.Fs]
+    windows: Windows { icon: "bloodypdf.ico" }
+    deps: [
+        Dep { name: "bloodypdf", source: .Path { path: "../../libs/bloodypdf" }, caps: [] }
+        Dep { name: "photocodec", source: .Path { path: "../../libs/photocodec" }, caps: [], allow_ffi: true }
+        Dep { name: "output", source: .Path { path: "../../libs/output" }, caps: [.Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bp_ui_*", "bp_image_*"]
+        linux: Link {
+            c_sources: ["linux.c", "linux_export.c", "linux_pdfium.c"]
+            libs: [
+                "gtk-3", "gdk-3", "dl", "cairo", "jpeg", "gdk_pixbuf-2.0",
+                "atk-1.0", "pango-1.0", "pangocairo-1.0", "gobject-2.0", "gio-2.0", "glib-2.0", "m"
+            ]
+        }
+        windows: Link {
+            c_sources: ["windows.c", "windows_render.c"]
+            libs: ["user32", "gdi32", "comdlg32", "shell32", "ole32", "windowscodecs", "uuid"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:comdlg32.dll"]
+        }
+        macos: Link {
+            c_sources: ["macos.m", "macos_export.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "AppKit", "PDFKit", "CoreGraphics", "UniformTypeIdentifiers"]
+        }
+    }
+}

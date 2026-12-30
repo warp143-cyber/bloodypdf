@@ -1,0 +1,206 @@
+namespace reading
+
+// Sorts the words of one grid into cells and decides whether the grid is a table.
+
+/// A row with more text lines than this looks like paragraphs.
+priv const SHORT_ROW_LINES: u64 = 3
+
+/// Cells count from the top left, row by row. Cells without a line between them
+/// share the smallest of their numbers in `roots`. The words of cell `c` are
+/// `words[starts[c]..starts[c + 1]]`, and only roots have any.
+priv struct GridCells {
+    pub columns: u64,
+    pub roots: Vec<u64>,
+    pub starts: Vec<u64>,
+    pub words: Vec<u64>,
+}
+
+/// `divided` means that a line splits the row. `apart` means that none of its
+/// cells reaches into another row.
+@derive(Copy) priv struct RowShape { pub divided: bool, pub apart: bool, pub filled: u64, pub lines: u64 }
+
+@derive(Copy) priv struct RowRange { pub start: u64, pub end: u64 }
+
+/// Reads one grid, or nothing when it is no table or the page limits are used up.
+priv fn read_grid(
+    items: [Word], spots: [WordSpot], grid: Grid, taken: [bool], mut steps: u64, mut cells: u64,
+) -> Option<PageTable> {
+    if grid.columns.len() < 3 || grid.rows.len() < 3 { return .None }
+    let columns = grid.columns.len() - 1
+    let rows = grid.rows.len() - 1
+    let from = first_spot(spots, grid.rows[0])
+    let to = first_spot(spots, grid.rows[rows])
+    if to - from > steps || rows * columns > cells { return .None }
+    steps -= to - from
+    let inside: Vec<WordSpot> = []
+    for i in from..to {
+        let spot = spots[i]
+        if !taken[spot.index] && spot.x >= grid.columns[0] && spot.x < grid.columns[columns] {
+            inside.push(spot)
+        }
+    }
+    if inside.is_empty() { return .None }
+    cells -= rows * columns
+    let .Some(roots) = cell_roots(grid) else { return .None }
+    let filled = fill_cells(grid, move roots, inside.view_of())
+    let shapes: Vec<RowShape> = []
+    for r in 0..rows {
+        shapes.push(row_shape(items, filled, r))
+    }
+    let .Some(range) = table_range(shapes.view_of(), grid.open) else { return .None }
+    return .Some(grid_table(items, grid, filled, shapes.view_of(), range, mut cells))
+}
+
+/// Joins neighbouring cells that have no line between them. None means that most
+/// horizontal lines cover few columns, as the bars of a chart do.
+priv fn cell_roots(grid: Grid) -> Option<Vec<u64>> {
+    let columns = grid.columns.len() - 1
+    let rows = grid.rows.len() - 1
+    let flat = line_cover(grid, false, grid.rows.view_of(), grid.columns.view_of())
+    let upright = line_cover(grid, true, grid.columns.view_of(), grid.rows.view_of())
+    let drawn: u64 = 0
+    let long: u64 = 0
+    for r in 0..=rows {
+        let covered: u64 = 0
+        for c in 0..columns {
+            if flat[r * columns + c] { covered += 1 }
+        }
+        if covered > 0 { drawn += 1 }
+        if covered > 0 && covered * 3 >= columns { long += 1 }
+    }
+    if long * 2 < drawn { return .None }
+    let roots: Vec<u64> = []
+    for r in 0..rows {
+        for c in 0..columns {
+            let cell = r * columns + c
+            roots.push(cell)
+            if r > 0 && !flat[cell] { unite(mut roots, cell - columns, cell) }
+            if c > 0 && !upright[c * rows + r] { unite(mut roots, cell - 1, cell) }
+        }
+    }
+    for cell in 0..roots.len() {
+        roots[cell] = root_of(mut roots, cell)
+    }
+    return .Some(roots)
+}
+
+/// Tells for every edge, and for every span along it, whether a line covers the
+/// middle of that span.
+priv fn line_cover(grid: Grid, upright: bool, edges: [i64], spans: [i64]) -> Vec<bool> {
+    let width = spans.len()
+    // Each line adds one where it begins and takes one away where it ends.
+    let changes: Vec<i64> = Vec.filled(edges.len() * width, 0i64)
+    for i in 0..grid.lines.len() {
+        let line = grid.lines[i]
+        if line.upright == upright {
+            let row = nearest_edge(edges, line.at) * width
+            changes[row + first_middle(spans, line.start)] += 1
+            changes[row + first_middle(spans, line.end + 1)] -= 1
+        }
+    }
+    let covered: Vec<bool> = []
+    for e in 0..edges.len() {
+        let depth: i64 = 0
+        for s in 0..(width - 1) {
+            depth += changes[e * width + s]
+            covered.push(depth > 0)
+        }
+    }
+    return covered
+}
+
+/// Returns the cell between two sorted edges that holds `place`.
+priv fn cell_at(edges: [i64], place: i64) -> u64 {
+    let from: u64 = 0
+    let to = edges.len() - 1
+    while to - from > 1 {
+        let middle = (from + to) / 2
+        if edges[middle] <= place { from = middle } else { to = middle }
+    }
+    return from
+}
+
+priv fn nearest_edge(edges: [i64], place: i64) -> u64 {
+    let cell = cell_at(edges, place)
+    if place - edges[cell] <= edges[cell + 1] - place { return cell }
+    return cell + 1
+}
+
+/// Finds the first span whose middle is at or after `place`.
+priv fn first_middle(spans: [i64], place: i64) -> u64 {
+    let from: u64 = 0
+    let to = spans.len() - 1
+    while from < to {
+        let middle = (from + to) / 2
+        if (spans[middle] + spans[middle + 1]) / 2 < place { from = middle + 1 } else { to = middle }
+    }
+    return from
+}
+
+/// Sorts the words by cell with one counting pass.
+priv fn fill_cells(grid: Grid, move roots: Vec<u64>, inside: [WordSpot]) -> GridCells {
+    let columns = grid.columns.len() - 1
+    let homes: Vec<u64> = []
+    let starts: Vec<u64> = Vec.filled(roots.len() + 1, 0u64)
+    for i in 0..inside.len() {
+        let row = cell_at(grid.rows.view_of(), inside[i].y)
+        let home = roots[row * columns + cell_at(grid.columns.view_of(), inside[i].x)]
+        homes.push(home)
+        starts[home + 1] += 1
+    }
+    for i in 1..starts.len() {
+        starts[i] += starts[i - 1]
+    }
+    let next = starts.clone()
+    let words: Vec<u64> = Vec.filled(inside.len(), 0u64)
+    for i in 0..inside.len() {
+        words[next[homes[i]]] = inside[i].index
+        next[homes[i]] += 1
+    }
+    return GridCells { columns, roots, starts, words }
+}
+
+/// Returns the words whose cell begins in row `row`.
+priv fn row_words(cells: GridCells, row: u64) -> [u64] {
+    return cells.words.view_of()[cells.starts[row * cells.columns]..cells.starts[(row + 1) * cells.columns]]
+}
+
+priv fn row_shape(items: [Word], cells: GridCells, row: u64) -> RowShape {
+    let first = row * cells.columns
+    let next = first + cells.columns
+    let shape = RowShape { divided: false, apart: true, filled: 0, lines: 0 }
+    for cell in first..next {
+        if cells.roots[cell] != cells.roots[first] { shape.divided = true }
+        if cells.roots[cell] < first { shape.apart = false }
+        if next < cells.roots.len() && cells.roots[cell + cells.columns] < next { shape.apart = false }
+        if cells.starts[cell + 1] > cells.starts[cell] { shape.filled += 1 }
+    }
+    if shape.filled > 0 { shape.lines = lines_by_position(items, row_words(cells, row)).len() }
+    return shape
+}
+
+/// Finds the rows that form the table. Short rows without a dividing line, such
+/// as titles, belong to it. Taller ones at either end are the prose of a frame.
+/// Two divided rows must hold words, and one of them in several cells.
+priv fn table_range(shapes: [RowShape], open: bool) -> Option<RowRange> {
+    let start = shapes.len()
+    let end: u64 = 0
+    let used: u64 = 0
+    let short: u64 = 0
+    let paired = false
+    for i in 0..shapes.len() {
+        if shapes[i].divided {
+            start = std.num.min(start, i)
+            end = i + 1
+            if shapes[i].filled > 0 { used += 1 }
+            if shapes[i].filled > 0 && shapes[i].lines <= SHORT_ROW_LINES { short += 1 }
+            if shapes[i].filled > 1 { paired = true }
+        }
+    }
+    if used < 2 || !paired { return .None }
+    // Without side borders, tall rows are more likely columns of prose.
+    if open && short < 2 { return .None }
+    while start > 0 && shapes[start - 1].lines <= SHORT_ROW_LINES { start -= 1 }
+    while end < shapes.len() && shapes[end].lines <= SHORT_ROW_LINES { end += 1 }
+    return .Some(RowRange { start, end })
+}

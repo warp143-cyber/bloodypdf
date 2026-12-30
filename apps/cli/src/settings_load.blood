@@ -1,0 +1,158 @@
+namespace cli
+
+/// Outcome of replacing `--settings FILE` with the options saved in that file.
+priv enum SettingsExpansion {
+    /// No settings flag applies, so the caller keeps its original arguments.
+    Unchanged,
+    Expanded(Vec<str>),
+    /// The named file is missing, unreadable or not a valid settings file.
+    Invalid(str),
+    /// The flag is repeated or has no usable file operand.
+    Usage,
+}
+
+/// Position of the settings flag, found without touching the file system.
+@derive(Copy)
+priv enum SettingsFlag {
+    Absent,
+    At(u64),
+    Malformed,
+}
+
+/// Loads the settings file of a `prepare` or `batch` command and inserts its options in place.
+/// The command parser still checks the result, so it rejects flags repeated across both sources.
+priv fn expand_settings(args: [str]) -> SettingsExpansion needs { std.sys.Fs } {
+    let at = match find_settings_flag(args) {
+        .Absent => return .Unchanged
+        .Malformed => return .Usage
+        .At(found) => found
+    }
+    let path = args[at + 1].clone()
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, SETTINGS_BYTES) ?? return .Invalid(path)
+    let .Some(options) = decode_settings(raw.view_of()) else { return .Invalid(path) }
+    return .Expanded(insert_settings(args, at, options))
+}
+
+/// Finds the only `--settings` flag. In batch, names after `--` are literal paths.
+priv fn find_settings_flag(args: [str]) -> SettingsFlag {
+    if args.is_empty() || (args[0] != "prepare" && args[0] != "batch") { return .Absent }
+    let batch = args[0] == "batch"
+    let found: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if batch && args[i] == "--" { break }
+        if args[i] != "--settings" {
+            i += 1
+            continue
+        }
+        if found.is_some() || args.len() - i < 2 || !is_settings_path(args[i + 1]) { return .Malformed }
+        found = .Some(i)
+        i += 2
+    }
+    let .Some(at) = found else { return .Absent }
+    return .At(at)
+}
+
+/// A path that starts with a dash needs a `./` prefix, as prepare inputs do.
+priv fn is_settings_path(text: str) -> bool {
+    return !text.is_empty() && !text.starts_with("-")
+}
+
+/// Replaces the flag at `at` and its operand with `options`. Other arguments keep their order.
+priv fn insert_settings(args: [str], at: u64, options: [str]) -> Vec<str> {
+    let expanded: Vec<str> = Vec.new()
+    for i in 0..at { expanded.push(args[i].clone()) }
+    for i in 0..options.len() { expanded.push(options[i].clone()) }
+    for i in (at + 2)..args.len() { expanded.push(args[i].clone()) }
+    return expanded
+}
+
+priv fn settings_flag_at(args: [str], expected: u64) -> bool {
+    let .At(at) = find_settings_flag(args) else { return false }
+    return at == expected
+}
+
+priv fn settings_flag_absent(args: [str]) -> bool {
+    return find_settings_flag(args) is .Absent
+}
+
+priv fn settings_flag_malformed(args: [str]) -> bool {
+    return find_settings_flag(args) is .Malformed
+}
+
+test "settings flag is found in prepare and batch" {
+    assert(settings_flag_at(["prepare", "--settings", "s.json", "a.pdf", "--output", "o.pdf"], 1))
+    assert(settings_flag_at(["prepare", "a.pdf", "--output", "o.pdf", "--settings", "./-s.json"], 4))
+    assert(settings_flag_at(["batch", "a.pdf", "--settings", "s.json", "--output-dir", "out"], 2))
+}
+
+test "commands without a settings flag stay unchanged" {
+    assert(settings_flag_absent([]))
+    assert(settings_flag_absent(["prepare"]))
+    assert(settings_flag_absent(["prepare", "a.pdf", "--output", "o.pdf"]))
+    assert(settings_flag_absent(["batch", "a.pdf", "--output-dir", "out"]))
+    assert(settings_flag_absent(["split", "a.pdf", "--settings", "s.json"]))
+    assert(settings_flag_absent(["settings", "save", "s.json", "--settings", "t.json"]))
+}
+
+test "batch names after the separator are not settings flags" {
+    assert(settings_flag_absent(["batch", "--output-dir", "out", "--", "--settings", "s.json"]))
+    assert(settings_flag_absent(["batch", "--output-dir", "out", "--", "--settings"]))
+    assert(settings_flag_at(["batch", "--settings", "s.json", "--", "--settings", "--settings"], 1))
+}
+
+test "malformed settings flags are rejected" {
+    assert(settings_flag_malformed(["prepare", "a.pdf", "--settings"]))
+    assert(settings_flag_malformed(["prepare", "--settings", "", "a.pdf"]))
+    assert(settings_flag_malformed(["prepare", "--settings", "-", "a.pdf"]))
+    assert(settings_flag_malformed(["prepare", "--settings", "-s.json", "a.pdf"]))
+    assert(settings_flag_malformed(["prepare", "--settings", "--json", "a.pdf"]))
+    assert(settings_flag_malformed(["batch", "--settings", "--", "a.pdf"]))
+    assert(settings_flag_malformed(["prepare", "--settings", "--settings", "s.json"]))
+    assert(settings_flag_malformed(["prepare", "--settings", "s.json", "--settings", "s.json"]))
+    assert(settings_flag_malformed(["batch", "--settings", "s.json", "a.pdf", "--settings", "t.json"]))
+    assert(settings_flag_malformed(["prepare", "--", "--settings"]))
+}
+
+test "saved options replace the flag in place" {
+    let middle = insert_settings(["prepare", "a.pdf", "--settings", "s.json", "--output", "o.pdf"], 2,
+        ["--streams", "compress", "--grayscale"])
+    assert(std.text.join(middle, "|") == "prepare|a.pdf|--streams|compress|--grayscale|--output|o.pdf")
+    let last = insert_settings(["prepare", "a.pdf", "--settings", "s.json"], 2, ["--target", "2MB"])
+    assert(std.text.join(last, "|") == "prepare|a.pdf|--target|2MB")
+}
+
+test "expanded prepare arguments accept complements and reject duplicates" {
+    let combined = insert_settings(
+        ["prepare", "--settings", "s.json", "a.pdf", "--max-edge", "600", "--output", "o.pdf"], 1,
+        ["--quality-floor", "70"])
+    let .Some(options) = parse_args(combined) else {
+        assert(false)
+        return
+    }
+    assert(options.floor == 70 && (options.edge ?? 0) == 600)
+    assert(options.inputs.len() == 1 && selects(options.inputs[0], "a.pdf", ""))
+
+    let before = insert_settings(
+        ["prepare", "--target", "1MB", "--settings", "s.json", "a.pdf", "--output", "o.pdf"], 3,
+        ["--target", "2MB"])
+    assert(rejects(before))
+    let after = insert_settings(
+        ["prepare", "--settings", "s.json", "--target", "2MB", "a.pdf", "--output", "o.pdf"], 1,
+        ["--target", "2MB"])
+    assert(rejects(after))
+}
+
+test "expanded batch arguments keep literal names" {
+    let expanded = insert_settings(
+        ["batch", "--settings", "s.json", "--output-dir", "out", "--", "--settings", "--target"], 1,
+        ["--target", "2MB"])
+    let .Some(spec) = parse_batch(expanded) else {
+        assert(false)
+        return
+    }
+    assert((spec.base.limit ?? 0) == 2000000)
+    assert(spec.base.inputs.len() == 2)
+    assert(selects(spec.base.inputs[0], "--settings", ""))
+    assert(selects(spec.base.inputs[1], "--target", ""))
+}

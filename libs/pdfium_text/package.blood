@@ -1,0 +1,13 @@
+Package {
+    name: "pdfium_text"
+    caps: []
+    deps: [
+        Dep { name: "reading", source: .Path { path: "../reading" }, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: ["bp_read_facts", "bp_read_image"]
+        common: Link { c_sources: ["runtime.c", "objects.c", "clip.c", "facts.c", "image.c"] }
+        linux: Link { libs: ["dl", "m", "pthread"] }
+    }
+}

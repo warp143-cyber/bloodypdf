@@ -1,0 +1,14 @@
+namespace cli
+
+priv fn is_save_command(name: str) -> bool {
+    name == "settings"
+}
+
+priv fn run_save_command(args: [str], json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    save_settings(args, json)
+}
+
+priv fn save_help() needs { std.sys.Stdio } {
+    line("  settings save FILE OPTIONS... [--json] saves reusable target, compression and photo options.")
+}

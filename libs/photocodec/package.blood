@@ -1,0 +1,9 @@
+Package {
+    name: "photocodec"
+    caps: []
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: ["bp_heif_*", "bp_webp_*"]
+        common: Link { c_sources: ["disabled.c"] }
+    }
+}

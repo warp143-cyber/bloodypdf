@@ -1,0 +1,259 @@
+namespace layers
+
+/// Builds a classic file from object bodies, numbered from one.
+priv fn sample_file(bodies: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let rows = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..bodies.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 { rows.push_str("0") }
+        rows.push_str("$offset 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${bodies[i]}\nendobj\n")
+    }
+    let start = out.len()
+    let size = bodies.len() + 1
+    out.push_str("xref\n0 $size\n0000000000 65535 f \n")
+    out.push_bytes(rows.view_of())
+    out.push_str("trailer\n<< /Size $size /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    return out.into_vec()
+}
+
+/// One page with the groups 4 and 5. The extra objects are numbered from 6.
+priv fn sample_layers(config: str, resources: str, extras: Vec<str>) -> Vec<u8> {
+    let bodies: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [4 0 R 5 0 R] /D << $config >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << $resources >> >>",
+        "<< /Type /OCG /Name (Same) /Usage << /View << /ViewState /OFF >> >> >>",
+        "<< /Type /OCG /Name (Same) /Usage << /View << /ViewState /ON >> >> >>",
+    ]
+    for body in extras { bodies.push(body.clone()) }
+    return sample_file(bodies)
+}
+
+/// Lists what changed, as `4` for a named object, `e6` for an emptied drawing
+/// and `r3` for an object that was rewritten around a direct dictionary.
+/// A question mark at the end means that some layers were not checked.
+priv fn changes(data: [u8]) -> str {
+    let Outcome { marked, name, checked } = mark_hidden(data)
+    let found: Vec<str> = []
+    if move marked is .Some(bytes) {
+        let at = data.len()
+        while at < bytes.len() {
+            let end = std.bytes.find(bytes, at, bytes.len(), " 0 obj\n")
+            if end == bytes.len() { break }
+            let first = (std.bytes.rfind_byte(bytes[at..end], '\n') ?? 0) + at
+            if bytes[first] == '\n' { first += 1 }
+            let number = std.text.from_utf8_slice(bytes[first..end]) ?? "bad"
+            let stop = std.bytes.find(bytes, end, bytes.len(), "\nendobj\n")
+            let body = std.text.from_utf8_slice(bytes[end + 7..stop]) ?? "bad"
+            found.push(kind_of(body, number, name))
+            at = stop + 1
+        }
+        found.sort()
+    }
+    if !checked { found.push("?") }
+    return std.text.join(found, " ")
+}
+
+priv fn kind_of(body: str, number: str, name: str) -> str {
+    if body.contains("/BBox [0 0 0 0] /Length 0") { return "e$number" }
+    if body.ends_with(" /Name ($name) >>") { return number.clone() }
+    if body.contains("($name)") { return "r$number" }
+    return "bad"
+}
+
+priv fn config_changes(config: str) -> str {
+    return changes(sample_layers(config, "", []))
+}
+
+/// Evaluates one membership dictionary while group 4 is off and 5 is on.
+priv fn rule_is_shown(entries: str) -> str {
+    let rule = "<< /Type /OCMD $entries >>"
+    let found = changes(sample_layers("/OFF [4 0 R]", "/Properties << /M 6 0 R >>", [rule]))
+    if found == "4" { return "shown" }
+    if found == "4 6" { return "hidden" }
+    return found
+}
+
+/// A drawing without content that has the given extra entries.
+priv fn drawing(entries: str) -> str {
+    return "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] $entries /Length 3 >>\nstream\nq Q\nendstream"
+}
+
+test "files without hidden layers stay as they are" {
+    let plain = sample_file(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>"])
+    assert(changes(plain) == "")
+    assert(config_changes("") == "")
+    assert(config_changes("/ON [4 0 R] /BaseState /ON /AS []") == "")
+}
+
+test "the default configuration decides the state" {
+    assert(config_changes("/OFF [4 0 R]") == "4")
+    assert(config_changes("/OFF [null 99 0 R 5 0 R 5 0 R]") == "5")
+    assert(config_changes("/ON [4 0 R] /OFF [4 0 R]") == "4")
+    assert(config_changes("/BaseState /OFF") == "4 5")
+    assert(config_changes("/BaseState (OFF) /ON [5 0 R]") == "4")
+    assert(config_changes("/ON [] /OFF [4 0 R] /OFF [5 0 R]") == "5")
+}
+
+test "view events replace the default state" {
+    let view = "/Event /View /Category [/Zoom /View] /OCGs [4 0 R 5 0 R]"
+    assert(config_changes("/AS [<< $view >>]") == "4")
+    assert(config_changes("/OFF [5 0 R] /AS [<< $view >>]") == "4")
+    assert(config_changes("/AS [<< /Event /Export /Category [/View] /OCGs [4 0 R] >>]") == "")
+    assert(config_changes("/AS [<< /Event /View /Category [/Print] /OCGs [4 0 R] >>]") == "")
+    assert(config_changes("/AS [<< /OCGs [4 0 R] >>]") == "4")
+}
+
+test "layers for another purpose do not hide content" {
+    assert(config_changes("/OFF [4 0 R] /Intent /Design") == "")
+    assert(config_changes("/OFF [4 0 R] /Intent [/Design /View]") == "4")
+    assert(config_changes("/OFF [4 0 R] /Intent /All") == "4")
+    assert(config_changes("/OFF [4 0 R] /Intent []") == "")
+}
+
+test "unreadable states are reported" {
+    for config in ["/OFF 7", "/ON (4)", "/AS << >>", "/AS [<< /OCGs 4 0 R >>]"] {
+        assert(config_changes(config) == "?")
+    }
+}
+
+test "membership policies" {
+    assert(rule_is_shown("") == "shown")
+    assert(rule_is_shown("/OCGs [null 99 0 R]") == "shown")
+    assert(rule_is_shown("/OCGs 4 0 R") == "hidden")
+    assert(rule_is_shown("/OCGs [4 0 R 5 0 R]") == "shown")
+    assert(rule_is_shown("/OCGs [4 0 R 5 0 R] /P /AllOn") == "hidden")
+    assert(rule_is_shown("/OCGs [4 0 R 5 0 R] /P /AnyOff") == "shown")
+    assert(rule_is_shown("/OCGs [4 0 R 5 0 R] /P /AllOff") == "hidden")
+    assert(rule_is_shown("/OCGs 4 0 R /P /AllOff") == "shown")
+    assert(rule_is_shown("/OCGs 5 0 R /P /AnyOff") == "hidden")
+    assert(rule_is_shown("/OCGs 5 0 R /P /Most") == "4 ?")
+}
+
+test "visibility expressions" {
+    assert(rule_is_shown("/VE [/Not 4 0 R]") == "shown")
+    assert(rule_is_shown("/VE [/Not 5 0 R]") == "hidden")
+    assert(rule_is_shown("/VE [/And 4 0 R 5 0 R]") == "hidden")
+    assert(rule_is_shown("/VE [/Or 4 0 R 5 0 R] /OCGs 4 0 R") == "shown")
+    assert(rule_is_shown("/VE [/Or 4 0 R [/Not [/And 5 0 R 5 0 R]]]") == "hidden")
+    for broken in ["[]", "[/Not]", "[/Not 4 0 R 5 0 R]", "[/Xor 4 0 R 5 0 R]", "[/And 7]", "7"] {
+        assert(rule_is_shown("/VE $broken") == "4 ?")
+    }
+}
+
+test "expressions have a bounded depth" {
+    let nested = "5 0 R"
+    for _ in 0..32 { nested = "[/And $nested]" }
+    assert(rule_is_shown("/VE $nested") == "shown")
+    assert(rule_is_shown("/VE [/And $nested]") == "4 ?")
+}
+
+test "repeated operands cannot make the work endless" {
+    let extras: Vec<str> = ["<< /Type /OCMD /VE 7 0 R >>"]
+    for i in 8..38 { extras.push("[/And $i 0 R $i 0 R]") }
+    extras.push("[/And 5 0 R]")
+    let data = sample_layers("/OFF [4 0 R]", "/Properties << /M 6 0 R >>", extras)
+    assert(changes(data) == "4 ?")
+}
+
+test "shared visibility expressions preserve the result and the nesting limit" {
+    let entry = "/Properties << /M 6 0 R >>"
+    let group = "<< /Type /OCMD /VE [/Or 7 0 R 7 0 R] >>"
+    let config = "/OFF [4 0 R]"
+    assert(changes(sample_layers(config, entry, [group.clone(), "[/And 4 0 R]"])) == "4 6")
+    assert(changes(sample_layers(config, entry, [group, "[/And 5 0 R]"])) == "4")
+
+    // The same object fits at depth one but exceeds the limit at depth two.
+    let nested = "5 0 R"
+    for _ in 0..31 { nested = "[/And $nested]" }
+    let deeper = "<< /Type /OCMD /VE [/Or 7 0 R [/And 7 0 R]] >>"
+    assert(changes(sample_layers(config, entry, [deeper, nested])) == "4 ?")
+}
+
+test "a direct dictionary is replaced in the object that contains it" {
+    let rule = "<< /Type /OCMD /OCGs 4 0 R >>"
+    let on_page = sample_layers("/OFF [4 0 R]", "/Properties << /M $rule /N 5 0 R >> /Font << >>", [])
+    assert(changes(on_page) == "4 r3")
+    let inside = drawing("/Resources << /Properties << /M $rule >> >>")
+    let in_form = sample_layers("/OFF [4 0 R]", "/XObject << /X 6 0 R >>", [inside])
+    assert(changes(in_form) == "4 r6")
+
+    let marked = mark_hidden(in_form.view_of()).marked ?? []
+    let doc = pdf.parse_doc(marked.view_of())?
+    let id = pdf.get_obj(marked.view_of(), mut doc, 6)?
+    let .Stream { data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else {
+        assert(false)
+        return
+    }
+    assert(std.bytes.eq(marked.view_of()[data_start..data_start + data_len], "q Q"))
+}
+
+test "drawings of a hidden layer become empty" {
+    let shown = drawing("/OC 5 0 R /Resources << /XObject << /A 7 0 R /Self 6 0 R >> /Pattern << /P 8 0 R >> >>")
+    let pattern = "<< /PatternType 1 /Resources << /XObject << /B 9 0 R >> >> /Length 0 >>\nstream\n\nendstream"
+    let extras: Vec<str> = [shown, drawing("/OC 4 0 R"), pattern, drawing("/OC << /Type /OCMD /OCGs [4 0 R] >>")]
+    assert(changes(sample_layers("/OFF [4 0 R]", "/XObject << /X 6 0 R >>", extras)) == "4 e7 e9")
+}
+
+test "a wrong generation still leads to the layer" {
+    let extras: Vec<str> = [drawing("/OC 4 7 R")]
+    assert(changes(sample_layers("/OFF [4 3 R]", "/XObject << /X 6 1 R >>", extras)) == "4 e6")
+}
+
+test "one damaged drawing does not expose the others" {
+    let broken = "<< /Type /XObject /Length 3 >>\nstream\nq Q Q Q\nendstream"
+    let extras: Vec<str> = [broken, drawing("/OC 4 0 R")]
+    assert(changes(sample_layers("/OFF [4 0 R]", "/XObject << /X 6 0 R /Y 7 0 R >>", extras)) == "4 e7 ?")
+}
+
+test "bytes before the header are left out" {
+    let data = sample_layers("/OFF [4 0 R]", "", [])
+    let file = std.bytes.Bytes.new()
+    file.push_str("some bytes\n")
+    file.push_bytes(data.view_of())
+    let outcome = mark_hidden(file.view_of())
+    assert(outcome.checked)
+    let marked = outcome.marked ?? []
+    assert(marked.len() > data.len() && std.bytes.eq(marked.view_of()[0..data.len()], data.view_of()))
+    assert(!mark_hidden([]).marked.is_some() && mark_hidden([]).checked)
+}
+
+test "damaged files are searched for layer settings" {
+    assert(mentions_layers(std.bytes.of_str("<< /OCProperties 4 0 R >>").view_of()))
+    assert(mentions_layers(std.bytes.of_str("/OC#50rop#65rties").view_of()))
+    assert(!mentions_layers(std.bytes.of_str("/OCProp /OC#5 / (OCProperties)").view_of()))
+    let packed = "9 0 obj << /Type /ObjStm /Filter /ASCIIHexDecode >> stream\n"
+    assert(mentions_layers(std.bytes.of_str("${packed}2F4F4350726F70657274696573>\nendstream").view_of()))
+    assert(!mentions_layers(std.bytes.of_str("${packed}2F4F43>\nendstream").view_of()))
+    assert(!mentions_layers(std.bytes.of_str("$packed").view_of()))
+    assert(mentions_layers(std.bytes.of_str("${packed}2F4F43>\nendstream trailer << /Encrypt 3 0 R >>").view_of()))
+}
+
+/// Changes a few bytes of a file that uses every kind of layer entry.
+@overflow(wrap)
+priv fn damaged_sample(seed: u64) -> Vec<u8> {
+    let rule = "<< /Type /OCMD /OCGs [4 0 R 5 0 R] /P /AllOn >>"
+    let form = drawing("/OC 5 0 R /Resources << /Properties << /M $rule >> /XObject << /A 8 0 R >> >>")
+    let extras: Vec<str> = ["<< /Type /OCMD /VE [/Or 4 0 R [/Not 5 0 R]] >>", form, drawing("/OC 6 0 R")]
+    let config = "/OFF [4 0 R] /AS [<< /Event /View /Category [/View] /OCGs [4 0 R] >>]"
+    let data = sample_layers(config, "/Properties << /M 6 0 R >> /XObject << /X 7 0 R >>", extras)
+    let state = seed * 6364136223846793005 + 1442695040888963407
+    for _ in 0..1 + seed % 4 {
+        state = state * 6364136223846793005 + 1442695040888963407
+        let at = (state >> 33) % data.len()
+        let from = (state >> 13) % data.len()
+        // Bytes of the file itself keep more of its structure than random ones.
+        data[at] = data[from]
+    }
+    return data
+}
+
+test "damaged files never stop the reader" (seed: u64) {
+    let data = damaged_sample(seed)
+    let outcome = mark_hidden(data.view_of())
+    let marked = outcome.marked ?? data.clone()
+    assert(marked.len() >= data.len() - 8)
+}

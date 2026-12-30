@@ -1,0 +1,183 @@
+namespace reader
+
+/// One validated extraction request. Page and image numbers are one-based.
+priv struct ImageRequest {
+    priv input: str
+    priv output: str
+    priv page: u64
+    priv image: u64
+}
+
+/// Runs `extract-image INPUT --page N --image N --output FILE`.
+/// `args` includes the command name but not the executable.
+/// Returns 0 when saved, 3 for input errors, 4 for output errors and 130 when cancelled.
+pub fn image_command(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, pdfium_text.ImageReader } {
+    let .Some(request) = image_request(args) else {
+        return image_failure("usage\n  bloodypdf-read extract-image INPUT --page N --image N --output FILE", 3)
+    }
+    if output.Publication.cancelled() != 0 { return image_failure("cancelled", 130) }
+
+    let fd = std.sys.Fs.open(request.input, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return image_failure("file_missing", 3) }
+            return image_failure("unreadable_file", 3)
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return image_failure("unreadable_file", 3)
+    if st.len > MAX_INPUT_BYTES { return image_failure("limit_exceeded", 3) }
+    let ids: Vec<std.sys.FileId> = Vec.new()
+    if st.file_id() is .Some(id) { ids.push(id) }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_INPUT_BYTES) ?? return image_failure("unreadable_file", 3)
+    let input = readable_input(bytes.into_vec())
+    if output.Publication.cancelled() != 0 { return image_failure("cancelled", 130) }
+
+    let result = pdfium_text.extract_png(input.bytes.view_of(), input.hidden, request.page, request.image)
+    if output.Publication.cancelled() != 0 { return image_failure("cancelled", 130) }
+    match result {
+        .Failed(reason) => image_failure(reason, 3)
+        .Encoded(png) => {
+            if !input.checked { std.sys.Stdio.eprintln(LAYER_WARNING) }
+            save_image(request.output, ids, png)
+        }
+    }
+}
+
+priv fn save_image(path: str, ids: [std.sys.FileId], png: [u8]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    if output.save(path, ids, png, []) is .Some(reason) {
+        return image_failure(reason, save_status(reason))
+    }
+    std.sys.Stdio.eprintln("Warning, the saved image can include pixels that are cropped or hidden on the page")
+    std.sys.Stdio.write_out(std.bytes.of_str("Saved embedded image\n"))
+        ?? return image_failure("The image was saved but stdout could not be written", 4)
+    0
+}
+
+priv fn image_failure(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    status
+}
+
+priv fn save_status(reason: str) -> u8 {
+    if reason == "cancelled" { 130 } else { 4 }
+}
+
+/// Each flag must appear exactly once, in any order after the input path.
+priv fn image_request(args: [str]) -> Option<ImageRequest> {
+    if args.len() != 8 || args[0] != "extract-image" { return .None }
+    if !is_image_path(args[1]) { return .None }
+
+    // Zero and an empty output mean "not given". No accepted value equals either one.
+    let request = ImageRequest { input: args[1].clone(), output: "", page: 0, image: 0 }
+    let i: u64 = 2
+    while i < args.len() {
+        if !set_image_option(mut request, args[i], args[i + 1]) { return .None }
+        i += 2
+    }
+    return .Some(request)
+}
+
+/// Unknown flags, repeated flags and invalid values all return false.
+priv fn set_image_option(mut request: ImageRequest, flag: str, value: str) -> bool {
+    if flag == "--page" && request.page == 0 {
+        let .Some(page) = image_number(value, 10000) else { return false }
+        request.page = page
+        return true
+    }
+    if flag == "--image" && request.image == 0 {
+        let .Some(image) = image_number(value, 100000) else { return false }
+        request.image = image
+        return true
+    }
+    if flag == "--output" && request.output.is_empty() && is_image_path(value) {
+        request.output = value.clone()
+        return true
+    }
+    return false
+}
+
+priv fn is_image_path(path: str) -> bool {
+    return !path.is_empty() && !path.starts_with("-")
+}
+
+/// Accepts plain decimal digits from 1 to `high`, which must be at least 9.
+priv fn image_number(text: str, high: u64) -> Option<u64> {
+    let value: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { return .None }
+        let digit = (text.byte(i) - 48).to_u64()
+        if value > (high - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    if value == 0 { return .None }
+    return .Some(value)
+}
+
+priv fn rejects_image_request(args: [str]) -> bool {
+    return image_request(args) is .None
+}
+
+test "image flags parse in any order" {
+    for order in [
+        ["extract-image", "a b.pdf", "--page", "2", "--image", "3", "--output", "o.png"],
+        ["extract-image", "a b.pdf", "--output", "o.png", "--image", "3", "--page", "2"],
+        ["extract-image", "a b.pdf", "--image", "3", "--page", "2", "--output", "o.png"],
+    ] {
+        let .Some(parsed) = image_request(order) else {
+            assert(false)
+            return
+        }
+        assert(parsed.input == "a b.pdf" && parsed.output == "o.png")
+        assert(parsed.page == 2 && parsed.image == 3)
+    }
+}
+
+test "image number bounds are inclusive" {
+    assert((image_number("1", 10000) ?? 0) == 1)
+    assert((image_number("10000", 10000) ?? 0) == 10000)
+    assert((image_number("100000", 100000) ?? 0) == 100000)
+    assert(image_number("10001", 10000) is .None)
+    assert(image_number("100001", 100000) is .None)
+}
+
+test "malformed image numbers are rejected" {
+    for number in ["", "0", "-1", "+1", "1.0", " 1", "1 ", "1x", "18446744073709551617"] {
+        assert(image_number(number, 100000) is .None)
+        assert(rejects_image_request(["extract-image", "a.pdf", "--page", number.clone(), "--image", "1", "--output", "o.png"]))
+        assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", number.clone(), "--output", "o.png"]))
+    }
+}
+
+test "page and image use their own limits" {
+    assert(!rejects_image_request(["extract-image", "a.pdf", "--page", "10000", "--image", "100000", "--output", "o.png"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "10001", "--image", "1", "--output", "o.png"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "100001", "--output", "o.png"]))
+}
+
+test "missing extra repeated and unknown image arguments are rejected" {
+    assert(rejects_image_request([]) && rejects_image_request(["extract-image"]))
+    assert(rejects_image_request(["images", "a.pdf", "--page", "1", "--image", "1", "--output", "o.png"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "1"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "1", "--output"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "1", "--output", "o.png", "x"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--page", "1", "--output", "o.png"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "1", "--image", "1"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--output", "o.png", "--image", "1", "--output", "o.png"]))
+    assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "1", "--region", "0,0,1,1"]))
+}
+
+test "empty and flag-like image paths are rejected" {
+    for path in ["", "-", "--page"] {
+        assert(rejects_image_request(["extract-image", path.clone(), "--page", "1", "--image", "1", "--output", "o.png"]))
+        assert(rejects_image_request(["extract-image", "a.pdf", "--page", "1", "--image", "1", "--output", path.clone()]))
+    }
+}
+
+test "save failures keep cancellation distinct" {
+    assert(save_status("cancelled") == 130)
+    for reason in ["already_exists", "source_alias", "write_failed"] {
+        assert(save_status(reason) == 4)
+    }
+}

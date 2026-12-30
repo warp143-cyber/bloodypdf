@@ -1,0 +1,351 @@
+namespace bloodypdf
+
+/// `collect_outline` numbers the first page of its range as object 3.
+priv const COLLECTED_FIRST_PAGE: u64 = 3
+
+/// Appends the bookmarks of one input that target its selected pages.
+/// `selected` holds zero-based page indexes in output order and `offset` counts the output pages before them.
+/// Each added mark stores a one-based output page, which `emit_outline` turns into an object number.
+/// A page selected more than once is linked to its first copy.
+/// Children of a dropped bookmark move up to its nearest kept ancestor.
+/// Returns true when the input has no bookmarks. Returns false, with `marks` unchanged,
+/// when the outline is unsupported or none of its bookmarks has a supported target.
+/// Fails on cycles, exceeded limits and pages outside the input.
+priv fn record_outline(
+    mut marks: Vec<OutlineItem>,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    selected: [u64],
+    offset: u64,
+) -> bool fails { pdf.Error } {
+    let output_pages = merged_output_pages(pages, selected, offset)?
+    let .Some(outlines) = merged_outline_root(data, mut doc)? else {
+        return true
+    }
+    if dict_of(doc, outlines).is_none() {
+        return false
+    }
+    let whole = Chapter { title: "", first: 1, last: pages.len() }
+    let found = match (try collect_outline(data, mut doc, pages, whole)) {
+        .Ok(items) => items,
+        .Err(error) => {
+            if is_outline_unsupported(error) {
+                return false
+            }
+            fail error
+        },
+    }
+    if found.is_empty() {
+        // An outline with items but no collected bookmark has only unsupported targets.
+        let first = linked_object(data, doc, outlines, "First")?
+        return first.is_none()
+    }
+    append_merged_marks(mut marks, found, pages, output_pages)
+    return true
+}
+
+/// Writes the recorded bookmarks and links them from `catalog`. Does nothing without marks.
+/// `pages` are the pages of the generated document in output order.
+/// The caller must discard `catalog` and `edits` after a failure.
+priv fn emit_outline(
+    mut catalog: std.bytes.Bytes,
+    mut edits: PartEdits,
+    marks: Vec<OutlineItem>,
+    pages: [pdf.PageInfo],
+) fails { pdf.Error } {
+    if marks.is_empty() {
+        return
+    }
+    let links = link_outline(marks)
+    let root_id = edits.total + edits.extra.len()
+    let root = outline_root_body(links, root_id)
+    let total_bytes = add_outline_bytes(0, root.len())?
+    let added_root = add_body(mut edits, move root)?
+    assert(added_root == root_id)
+    for i in 0..marks.len() {
+        let page = marks[i].page
+        if page == 0 || page > pages.len() {
+            fail .InvalidPageRange { msg: "bookmark page is outside the merged document" }
+        }
+        let item = OutlineItem {
+            title: marks[i].title.clone(),
+            page: pages[page - 1].obj_num.to_u64(),
+            parent: marks[i].parent,
+            open: marks[i].open,
+        }
+        let body = outline_item_body(item, i + 1, links, root_id)?
+        total_bytes = add_outline_bytes(total_bytes, body.len())?
+        let added_item = add_body(mut edits, move body)?
+        assert(added_item == root_id + i + 1)
+    }
+    catalog.push_str(" /Outlines $root_id 0 R")
+}
+
+/// Maps each selected page object to the one-based output page of its first copy.
+priv fn merged_output_pages(
+    pages: [pdf.PageInfo],
+    selected: [u64],
+    offset: u64,
+) -> Map<u32, u64> fails { pdf.Error } {
+    if offset > max_part_object() || selected.len() > max_part_object() - offset {
+        fail .LimitExceeded { what: "merged pages" }
+    }
+    let output_pages: Map<u32, u64> = Map.new()
+    for i in 0..selected.len() {
+        let index = selected[i]
+        if index >= pages.len() {
+            fail .InvalidPageRange { msg: "selected page is outside the document" }
+        }
+        let obj_num = pages[index].obj_num
+        if !output_pages.contains(obj_num) {
+            output_pages.insert(obj_num, offset + i + 1)
+        }
+    }
+    return output_pages
+}
+
+/// Returns `None` when the outline entry is absent, null or refers to a missing object.
+priv fn merged_outline_root(data: [u8], mut doc: pdf.Doc) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(root_ref) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    let root = pdf.get_obj(data, mut doc, root_ref.0)?
+    let value = match (try property_id(data, mut doc, root, "Outlines")) {
+        .Ok(id) => id,
+        .Err(error) => null_if_missing(move error)?,
+    }
+    return drop_null(doc, value)
+}
+
+/// Expects `found` to cover all of `pages` and to list parents before their children.
+priv fn append_merged_marks(
+    mut marks: Vec<OutlineItem>,
+    found: Vec<OutlineItem>,
+    pages: [pdf.PageInfo],
+    output_pages: Map<u32, u64>,
+) {
+    // Entry `i` is the merged position that children of collected position `i` attach to.
+    let positions: Vec<u64> = [0]
+    for i in 0..found.len() {
+        let parent = positions[found[i].parent]
+        let source = pages[found[i].page - COLLECTED_FIRST_PAGE].obj_num
+        if output_pages.lookup(source) is .Some(page) {
+            marks.push(OutlineItem { title: found[i].title.clone(), page, parent, open: found[i].open })
+            positions.push(marks.len())
+        } else {
+            positions.push(parent)
+        }
+    }
+}
+
+/// Bookmarks A, B and C are nested and target pages 1, 2 and 3. D follows A and targets page 1.
+priv fn merged_test_tree() -> Vec<str> {
+    return [
+        "<< /First 7 0 R /Last 10 0 R /Count 3 >>",
+        "<< /Title (A) /Next 10 0 R /First 8 0 R /Last 8 0 R /Count 1 /Dest [3 0 R /Fit] >>",
+        "<< /Title (B) /First 9 0 R /Last 9 0 R /Count -1 /Dest [4 0 R /Fit] >>",
+        "<< /Title (C) /Dest [5 0 R /Fit] >>",
+        "<< /Title (D) /Prev 7 0 R /Dest [3 0 R /Fit] >>",
+    ]
+}
+
+/// Records the outline of a three-page document.
+priv fn merged_test_record(
+    mut marks: Vec<OutlineItem>,
+    catalog: str,
+    extra: Vec<str>,
+    selected: Vec<u64>,
+    offset: u64,
+) -> bool fails { pdf.Error } {
+    let data = chapter_test_pdf(catalog, extra)
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    return record_outline(mut marks, data.view_of(), mut doc, pages.view_of(), selected.view_of(), offset)?
+}
+
+/// Lists title, page, parent position and open state of each mark.
+priv fn merged_test_marks(marks: Vec<OutlineItem>) -> str {
+    let lines: Vec<str> = []
+    for i in 0..marks.len() {
+        let state = if marks[i].open { "open" } else { "closed" }
+        lines.push("${marks[i].title} ${marks[i].page} ${marks[i].parent} $state")
+    }
+    return std.text.join(lines, ", ")
+}
+
+priv fn merged_test_error(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidPageRange { .. } => "range",
+        _ => chapter_error(error),
+    }
+}
+
+/// Records after one existing mark and checks that nothing is added.
+priv fn merged_test_outcome(catalog: str, extra: Vec<str>, selected: Vec<u64>, offset: u64) -> str {
+    let marks: Vec<OutlineItem> = [OutlineItem { title: "Old", page: 1, parent: 0, open: false }]
+    let outcome = match (try merged_test_record(mut marks, catalog, extra, selected, offset)) {
+        .Ok(supported) => if supported { "supported" } else { "unsupported" },
+        .Err(error) => merged_test_error(error),
+    }
+    assert(merged_test_marks(marks) == "Old 1 0 closed")
+    return outcome
+}
+
+priv fn merged_test_page(obj_num: u32) -> pdf.PageInfo {
+    return pdf.PageInfo {
+        obj_num,
+        gen: 0,
+        has_mediabox: false,
+        has_cropbox: false,
+        has_resources: false,
+        has_rotate: false,
+        inh_mediabox: .None,
+        inh_cropbox: .None,
+        inh_resources: .None,
+        inh_rotate: .None,
+    }
+}
+
+/// Emits one mark for `page` into a document with two pages.
+priv fn merged_test_emit(page: u64) -> str {
+    let marks: Vec<OutlineItem> = [OutlineItem { title: "A", page, parent: 0, open: false }]
+    let pages: Vec<pdf.PageInfo> = [merged_test_page(3), merged_test_page(9)]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(20)
+    return match (try emit_outline(mut catalog, mut edits, marks, pages.view_of())) {
+        .Ok(_) => "emitted",
+        .Err(error) => merged_test_error(error),
+    }
+}
+
+/// Records and writes the selected pages of the test tree document.
+priv fn merged_test_append(
+    mut writer: pdf.Writer,
+    mut marks: Vec<OutlineItem>,
+    selected: Vec<u64>,
+    offset: u64,
+) fails { pdf.Error } {
+    let data = chapter_test_pdf("/Outlines 6 0 R", merged_test_tree())
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    assert(record_outline(mut marks, data.view_of(), mut doc, pages.view_of(), selected.view_of(), offset)?)
+    pdf.append_doc_pages(mut writer, data.view_of(), mut doc, pages.view_of(), selected.view_of())?
+}
+
+test "merged outline links to the first selected copy" {
+    let marks: Vec<OutlineItem> = []
+    assert(merged_test_record(mut marks, "/Outlines 6 0 R", merged_test_tree(), [2, 0, 2, 0], 4)?)
+    assert(merged_test_marks(marks) == "A 6 0 open, C 5 1 closed, D 6 0 closed")
+}
+
+test "merged outline promotes children and shifts later inputs" {
+    let marks: Vec<OutlineItem> = []
+    assert(merged_test_record(mut marks, "/Outlines 6 0 R", merged_test_tree(), [2], 0)?)
+    assert(merged_test_marks(marks) == "C 1 0 closed")
+    assert(merged_test_record(mut marks, "/Outlines 6 0 R", merged_test_tree(), [1, 2], 1)?)
+    assert(merged_test_marks(marks) == "C 1 0 closed, B 2 0 closed, C 3 2 closed")
+}
+
+test "merged outline accepts inputs without matching bookmarks" {
+    assert(merged_test_outcome("", [], [0], 1) == "supported")
+    assert(merged_test_outcome("/Outlines null", [], [0], 1) == "supported")
+    assert(merged_test_outcome("/Outlines 99 0 R", [], [0], 1) == "supported")
+    assert(merged_test_outcome("/Outlines 6 0 R", ["<< /Count 0 >>"], [0], 1) == "supported")
+    assert(merged_test_outcome("/Outlines 6 0 R", outline_chain(1), [1, 2], 1) == "supported")
+    assert(merged_test_outcome("/Outlines 6 0 R", merged_test_tree(), [], 1) == "supported")
+}
+
+test "merged outline reports unsupported outlines" {
+    assert(merged_test_outcome("/Outlines 6 0 R", ["(text)"], [0], 1) == "unsupported")
+    assert(merged_test_outcome("/Outlines 6 0 R", ["<< /First (text) >>"], [0], 1) == "unsupported")
+    let broken_sibling: Vec<str> = [
+        "<< /First 7 0 R >>",
+        "<< /Title (A) /Next (text) /Dest [3 0 R /Fit] >>",
+    ]
+    assert(merged_test_outcome("/Outlines 6 0 R", broken_sibling, [0], 1) == "unsupported")
+    let targets = unsupported_targets()
+    for i in 0..targets.len() {
+        let extra: Vec<str> = ["<< /First 7 0 R >>", "<< /Title (A) ${targets[i]} >>"]
+        assert(merged_test_outcome("/Outlines 6 0 R", extra, [0], 1) == "unsupported")
+    }
+}
+
+test "merged outline rejects invalid pages" {
+    assert(merged_test_outcome("", [], [3], 0) == "range")
+    assert(merged_test_outcome("/Outlines 6 0 R", merged_test_tree(), [0, 3], 0) == "range")
+    assert(merged_test_outcome("", [], [0], max_part_object()) == "limit merged pages")
+    assert(merged_test_outcome("", [], [0], std.u64.MAX) == "limit merged pages")
+}
+
+test "merged outline rejects cycles and exceeded limits" {
+    let cycle: Vec<str> = ["<< /First 7 0 R >>", "<< /Title (A) /Next 7 0 R /Dest [3 0 R /Fit] >>"]
+    assert(merged_test_outcome("/Outlines 6 0 R", cycle, [0], 1) == "cycle 7")
+    let deep = outline_chain(MAX_OUTLINE_DEPTH + 1)
+    assert(merged_test_outcome("/Outlines 6 0 R", deep, [0], 1) == "limit bookmark depth")
+    let many = outline_siblings("A", max_bookmarks() + 1)
+    assert(merged_test_outcome("/Outlines 6 0 R", many, [0], 1) == "limit bookmarks")
+}
+
+test "merged outline emits real page objects" {
+    let marks: Vec<OutlineItem> = [
+        OutlineItem { title: "A", page: 1, parent: 0, open: true },
+        OutlineItem { title: "B", page: 2, parent: 1, open: false },
+        OutlineItem { title: "C", page: 1, parent: 0, open: false },
+    ]
+    let pages: Vec<pdf.PageInfo> = [merged_test_page(3), merged_test_page(9)]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(20)
+    emit_outline(mut catalog, mut edits, marks, pages.view_of())?
+
+    let lines: Vec<str> = [std.text.from_utf8_slice(catalog.view_of()) ?? "invalid"]
+    for i in 0..edits.extra.len() {
+        lines.push(std.text.from_utf8_slice(edits.extra[i].view_of()) ?? "invalid")
+    }
+    let expected: Vec<str> = [
+        " /Outlines 20 0 R",
+        "<< /Type /Outlines /First 21 0 R /Last 23 0 R /Count 3 >>",
+        "<< /Title <FEFF0041> /Parent 20 0 R /Next 23 0 R /First 22 0 R /Last 22 0 R /Count 1 /Dest [3 0 R /Fit] >>",
+        "<< /Title <FEFF0042> /Parent 21 0 R /Dest [9 0 R /Fit] >>",
+        "<< /Title <FEFF0043> /Parent 20 0 R /Prev 21 0 R /Dest [3 0 R /Fit] >>",
+    ]
+    assert(std.text.join(lines, "\n") == std.text.join(expected, "\n"))
+}
+
+test "merged outline emits nothing without marks" {
+    let marks: Vec<OutlineItem> = []
+    let pages: Vec<pdf.PageInfo> = [merged_test_page(3)]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    emit_outline(mut catalog, mut edits, marks, pages.view_of())?
+    assert(catalog.is_empty())
+    assert(edits.extra.is_empty())
+}
+
+test "merged outline rejects marks outside the output" {
+    assert(merged_test_emit(0) == "range")
+    assert(merged_test_emit(2) == "emitted")
+    assert(merged_test_emit(3) == "range")
+}
+
+test "merged outline survives a written document" {
+    let writer = pdf.Writer.new(4096)
+    let marks: Vec<OutlineItem> = []
+    merged_test_append(mut writer, mut marks, [2, 0], 0)?
+    merged_test_append(mut writer, mut marks, [1, 1], 2)?
+    pdf.finish_pdf(mut writer)?
+
+    let merged = writer.out.view_of()
+    let doc = pdf.parse_doc(merged)?
+    let pages = pdf.collect_pages_strict(merged, mut doc)?
+    let edits = part_test_edits(doc.declared_size)
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<< /Type /Catalog /Pages 2 0 R")
+    emit_outline(mut catalog, mut edits, marks, pages.view_of())?
+    catalog.push_str(" >>")
+    put_body(mut edits, 1, catalog.into_vec())?
+
+    // A and D share page 2, and the nested C is not a chapter.
+    let rebuilt = assemble_part(merged, edits)?
+    assert(chapter_list(chapters(rebuilt.view_of())?) == "Front matter 1-1, A 2-2, B 3-4")
+}

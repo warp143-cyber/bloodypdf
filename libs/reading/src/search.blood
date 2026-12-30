@@ -1,0 +1,142 @@
+namespace reading
+
+/// One match and the cursor that continues after it.
+/// Pages are one-based. Offsets are zero-based UTF-8 byte offsets within a page.
+pub struct Hit {
+    pub page: u64,
+    pub offset: u64,
+    pub excerpt: str,
+    pub next_page: u64,
+    pub next_offset: u64,
+}
+
+/// Finds the first exact match at or after the cursor, continuing onto later pages.
+/// Start with page 1 and offset 0, then pass `next_page` and `next_offset` back.
+/// The next cursor is the end of the match, so matches never overlap or repeat.
+/// A match never spans two pages.
+///
+/// `limit` is the maximum excerpt size in bytes. The excerpt always holds the whole match,
+/// with context shared between both sides and trimmed to whole characters.
+///
+/// Returns `.None` when no match remains and also when the request is invalid.
+/// A request is invalid when the query is empty, `limit` is less than the query's byte length,
+/// the page does not exist, or the offset is past the page end or inside a character.
+/// An offset equal to the page length is valid and continues on the next page.
+pub fn search(pages: [str], query: str, limit: u64, page: u64, offset: u64) -> Option<Hit> {
+    if query.is_empty() || limit < query.len() {
+        return .None
+    }
+    if page == 0 || page > pages.len() {
+        return .None
+    }
+    let first = page - 1
+    if offset > pages[first].len() || !pages[first].is_char_boundary(offset) {
+        return .None
+    }
+    for i in first..pages.len() {
+        let from = if i == first { offset } else { 0 }
+        let hit = search_page(pages[i], query, limit, i + 1, from)
+        if hit.is_some() {
+            return hit
+        }
+    }
+    return .None
+}
+
+/// Requires `from` to be a character boundary within `text`.
+priv fn search_page(text: str, query: str, limit: u64, page: u64, from: u64) -> Option<Hit> {
+    if text.len() - from < query.len() {
+        return .None
+    }
+    return match (try text.find_from(query, from)) {
+        .Ok(at) => .Some(Hit {
+            page: page,
+            offset: at,
+            excerpt: excerpt_around(text, at, at + query.len(), limit),
+            next_page: page,
+            next_offset: at + query.len(),
+        }),
+        .Err(_) => .None,
+    }
+}
+
+/// Requires `at..end` to be a match in `text` no longer than `limit`.
+/// Context that one side cannot use goes to the other side.
+priv fn excerpt_around(text: str, at: u64, end: u64, limit: u64) -> str {
+    let budget = limit - (end - at)
+    let after = std.num.min(budget - std.num.min(budget / 2, at), text.len() - end)
+    let before = std.num.min(budget - after, at)
+    // Rounding inward keeps the excerpt within the limit and stops at the match.
+    let start = at - before
+    while !text.is_char_boundary(start) {
+        start += 1
+    }
+    let stop = text.floor_char_boundary(end + after)
+    return text[start..stop].clone()
+}
+
+/// Shows the page, offset, next page, next offset and excerpt, or "none".
+priv fn describe(pages: [str], query: str, limit: u64, page: u64, offset: u64) -> str {
+    return match (search(pages, query, limit, page, offset)) {
+        .Some(hit) => "${hit.page} ${hit.offset} ${hit.next_page} ${hit.next_offset} [${hit.excerpt}]",
+        .None => "none",
+    }
+}
+
+test "excerpt keeps accented characters whole" {
+    let pages: Vec<str> = ["ééXéé"]
+    assert(describe(pages, "X", 1, 1, 0) == "1 4 1 5 [X]")
+    assert(describe(pages, "X", 2, 1, 0) == "1 4 1 5 [X]")
+    assert(describe(pages, "X", 4, 1, 0) == "1 4 1 5 [Xé]")
+    assert(describe(pages, "X", 5, 1, 0) == "1 4 1 5 [éXé]")
+    assert(describe(pages, "X", 9, 1, 0) == "1 4 1 5 [ééXéé]")
+    assert(describe(pages, "X", std.u64.MAX, 1, 0) == "1 4 1 5 [ééXéé]")
+}
+
+test "excerpt gives unused context to the other side" {
+    let pages: Vec<str> = ["Xabcdef", "abcdefX"]
+    assert(describe(pages, "X", 5, 1, 0) == "1 0 1 1 [Xabcd]")
+    assert(describe(pages, "X", 5, 2, 0) == "2 6 2 7 [cdefX]")
+}
+
+test "continuation visits each match once across pages" {
+    let pages: Vec<str> = ["né né", "", "autre", "né"]
+    assert(describe(pages, "né", 3, 1, 0) == "1 0 1 3 [né]")
+    assert(describe(pages, "né", 3, 1, 3) == "1 4 1 7 [né]")
+    assert(describe(pages, "né", 3, 1, 7) == "4 0 4 3 [né]")
+    assert(describe(pages, "né", 3, 4, 3) == "none")
+}
+
+test "matches do not overlap" {
+    let pages: Vec<str> = ["ééééé"]
+    assert(describe(pages, "éé", 4, 1, 0) == "1 0 1 4 [éé]")
+    assert(describe(pages, "éé", 4, 1, 4) == "1 4 1 8 [éé]")
+    assert(describe(pages, "éé", 4, 1, 8) == "none")
+}
+
+test "match is exact and stays within one page" {
+    let pages: Vec<str> = ["Été a", "b"]
+    assert(describe(pages, "été", 20, 1, 0) == "none")
+    assert(describe(pages, "ab", 20, 1, 0) == "none")
+}
+
+test "invalid cursor is rejected even when a later page matches" {
+    let pages: Vec<str> = ["é", "X"]
+    assert(describe(pages, "X", 1, 0, 0) == "none")
+    assert(describe(pages, "X", 1, 3, 0) == "none")
+    assert(describe(pages, "X", 1, std.u64.MAX, 0) == "none")
+    assert(describe(pages, "X", 1, 1, 1) == "none")
+    assert(describe(pages, "X", 1, 1, 3) == "none")
+    assert(describe(pages, "X", 1, 1, std.u64.MAX) == "none")
+    assert(describe(pages, "X", 1, 1, 2) == "2 0 2 1 [X]")
+}
+
+test "empty query and short limit are rejected" {
+    let pages: Vec<str> = ["né"]
+    let no_pages: Vec<str> = []
+    assert(describe(pages, "", 10, 1, 0) == "none")
+    assert(describe(pages, "né", 0, 1, 0) == "none")
+    assert(describe(pages, "né", 2, 1, 0) == "none")
+    assert(describe(pages, "né", 3, 1, 0) == "1 0 1 3 [né]")
+    assert(describe(no_pages, "né", 3, 1, 0) == "none")
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "reader"
+    entry: "reader.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "layers", source: .Path { path: "../../libs/layers" }, caps: [] }
+        Dep { name: "output", source: .Path { path: "../../libs/output" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "reading", source: .Path { path: "../../libs/reading" }, caps: [] }
+        Dep { name: "pdfium_text", source: .Path { path: "../../libs/pdfium_text" }, caps: [], allow_ffi: true }
+    ]
+}

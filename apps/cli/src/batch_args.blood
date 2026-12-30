@@ -1,0 +1,241 @@
+namespace cli
+
+/// Parses `batch` arguments, command name included. Any usage error returns `.None`.
+priv fn parse_batch(args: [str]) -> Option<BatchSpec> {
+    if args.is_empty() || args[0] != "batch" { return .None }
+
+    // An empty output, a zero floor and zero jobs mean "not given" until the end.
+    let spec = BatchSpec {
+        base: Options {
+            inputs: [],
+            output: "",
+            limit: .None,
+            floor: 0,
+            edge: .None,
+            before: .None,
+            json: false,
+        },
+        recursive: false,
+        jobs: 0,
+        format: .JsonLines,
+    }
+    let format_given = false
+    let i: u64 = 1
+    while i < args.len() && args[i] != "--" {
+        let used = if args[i] == "--json" || args[i] == "--format" {
+            if format_given { return .None }
+            format_given = true
+            read_format(mut spec, args, i)
+        } else {
+            read_batch_argument(mut spec, args, i)
+        }
+        if used == 0 { return .None }
+        i += used
+    }
+
+    // Everything after the separator is a path, even when it looks like a flag.
+    i += 1
+    while i < args.len() {
+        if !add_literal(mut spec.base, args[i]) { return .None }
+        i += 1
+    }
+
+    if spec.base.inputs.is_empty() || spec.base.output.is_empty() { return .None }
+    if spec.base.floor == 0 { spec.base.floor = 55 }
+    if spec.jobs == 0 { spec.jobs = 1 }
+    return .Some(spec)
+}
+
+/// Reads `--json` or `--format VALUE`. Returns the arguments consumed, or zero for a usage error.
+priv fn read_format(mut spec: BatchSpec, args: [str], i: u64) -> u64 {
+    if args[i] == "--json" {
+        spec.format = .Json
+        return 1
+    }
+    if args.len() - i < 2 || !set_format(mut spec, args[i + 1]) { return 0 }
+    return 2
+}
+
+priv fn set_format(mut spec: BatchSpec, value: str) -> bool {
+    if value == "jsonl" {
+        spec.format = .JsonLines
+        return true
+    }
+    if value == "json" {
+        spec.format = .Json
+        return true
+    }
+    if value == "csv" {
+        spec.format = .Csv
+        return true
+    }
+    return false
+}
+
+/// Returns how many arguments were consumed, or zero for a usage error.
+/// Flags shared with prepare go through `read_argument`.
+priv fn read_batch_argument(mut spec: BatchSpec, args: [str], i: u64) -> u64 {
+    // Prepare accepts these, but batch has no stdin, page choices or single output.
+    if args[i] == "-" || is_page_flag(args[i]) || args[i] == "--output" { return 0 }
+    if args[i] == "--recursive" {
+        if spec.recursive { return 0 }
+        spec.recursive = true
+        return 1
+    }
+    if args[i] == "--output-dir" || args[i] == "--jobs" {
+        if args.len() - i < 2 || !is_value(args[i + 1]) { return 0 }
+        let accepted = if args[i] == "--jobs" {
+            set_jobs(mut spec, args[i + 1])
+        } else {
+            args[i + 1] != "-" && set_split(mut spec.base, args[i], args[i + 1])
+        }
+        if !accepted { return 0 }
+        return 2
+    }
+    return read_argument(mut spec.base, args, i, false)
+}
+
+/// Accepts 1 to 8 once.
+priv fn set_jobs(mut spec: BatchSpec, value: str) -> bool {
+    if spec.jobs != 0 { return false }
+    // `parse_bounded` needs a bound of at least 9, so 9 is rejected here.
+    let .Some(jobs) = parse_bounded(value, 9) else { return false }
+    if jobs > 8 { return false }
+    spec.jobs = jobs
+    return true
+}
+
+/// A bare `-` stays invalid because later stages read that name as stdin.
+priv fn add_literal(mut options: Options, name: str) -> bool {
+    if name.is_empty() || name == "-" { return false }
+    options.inputs.push(ArgSource { name: name.clone(), selection: .None })
+    return true
+}
+
+priv fn rejects_batch(args: [str]) -> bool {
+    return parse_batch(args) is .None
+}
+
+test "batch applies defaults" {
+    let .Some(spec) = parse_batch(["batch", "a.pdf", "--output-dir", "out"]) else {
+        assert(false)
+        return
+    }
+    assert(spec.base.inputs.len() == 1 && selects(spec.base.inputs[0], "a.pdf", ""))
+    assert(spec.base.output == "out" && spec.base.floor == 55)
+    assert(spec.base.limit is .None && spec.base.edge is .None)
+    assert(spec.base.streams is .None && spec.base.before is .None)
+    assert(!spec.base.json && !spec.recursive && spec.jobs == 1)
+    assert(spec.format is .JsonLines)
+}
+
+test "batch reads its own and common flags in any order" {
+    let parsed = parse_batch([
+        "batch", "--recursive", "scans", "--jobs", "8", "--target", "2MB",
+        "b.JPG", "--quality-floor", "70", "--max-edge", "600", "--streams", "keep",
+        "--paper", "A4", "--format", "csv", "--output-dir", "out", "notes.txt",
+    ])
+    let .Some(spec) = parsed else {
+        assert(false)
+        return
+    }
+    assert(spec.base.inputs.len() == 3)
+    assert(selects(spec.base.inputs[0], "scans", ""))
+    assert(selects(spec.base.inputs[1], "b.JPG", ""))
+    assert(selects(spec.base.inputs[2], "notes.txt", ""))
+    assert((spec.base.limit ?? 0) == 2000000 && spec.base.floor == 70)
+    assert((spec.base.edge ?? 0) == 600 && spec.base.streams == .Some(.Keep))
+    assert(spec.recursive && spec.jobs == 8 && spec.format is .Csv)
+}
+
+test "batch json shortcut selects the json format" {
+    let .Some(short) = parse_batch(["batch", "a.pdf", "--output-dir", "out", "--json"]) else {
+        assert(false)
+        return
+    }
+    assert(short.format is .Json && !short.base.json)
+    let .Some(long) = parse_batch(["batch", "a.pdf", "--output-dir", "out", "--format", "json"]) else {
+        assert(false)
+        return
+    }
+    assert(long.format is .Json && !long.base.json)
+    let .Some(lines) = parse_batch(["batch", "a.pdf", "--output-dir", "out", "--format", "jsonl"]) else {
+        assert(false)
+        return
+    }
+    assert(lines.format is .JsonLines)
+}
+
+test "batch reads only paths after the separator" {
+    let parsed = parse_batch(["batch", "a.pdf", "--output-dir", "out", "--", "-b.pdf", "--json", "--"])
+    let .Some(spec) = parsed else {
+        assert(false)
+        return
+    }
+    assert(spec.base.inputs.len() == 4)
+    assert(selects(spec.base.inputs[1], "-b.pdf", ""))
+    assert(selects(spec.base.inputs[2], "--json", ""))
+    assert(selects(spec.base.inputs[3], "--", ""))
+    assert(spec.format is .JsonLines)
+    assert(!rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--"]))
+    assert(rejects_batch(["batch", "--output-dir", "out", "--"]))
+    assert(rejects_batch(["batch", "a.pdf", "--", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "--output-dir", "out", "--", "-"]))
+    assert(rejects_batch(["batch", "--output-dir", "out", "--", ""]))
+}
+
+test "batch requires inputs and a directory" {
+    assert(rejects_batch([]) && rejects_batch(["batch"]))
+    assert(rejects_batch(["prepare", "a.pdf", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "a.pdf"]))
+    assert(rejects_batch(["batch", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", ""]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "--json"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "-"]))
+}
+
+test "batch bounds the job count" {
+    assert(!rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "1"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "0"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "9"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "10"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "-1"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "two"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs"]))
+}
+
+test "batch rejects repeated flags and format conflicts" {
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--output-dir", "two"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--recursive", "--recursive"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--jobs", "1", "--jobs", "1"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--json", "--json"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--format", "csv", "--format", "csv"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--format", "json", "--json"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--json", "--format", "jsonl"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--target", "2MB", "--target", "2MB"]))
+}
+
+test "batch rejects invalid values" {
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--format"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--format", ""]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--format", "JSON"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--quality-floor", "101"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--max-edge", "100001"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--streams", "auto"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--paper", "A0"]))
+}
+
+test "batch rejects flags of other commands" {
+    assert(rejects_batch(["batch", "-", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "--pages", "1", "a.pdf", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "--page-rotate", "90", "a.pdf", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "--page-crop", "0,0,1,1", "a.pdf", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output", "o.pdf"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output", "o.pdf", "--output-dir", "out"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--before", "3"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--bookmarks"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--bookmarks", "1"]))
+    assert(rejects_batch(["batch", "a.pdf", "--output-dir", "out", "--unknown", "1"]))
+}

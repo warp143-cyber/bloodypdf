@@ -1,0 +1,34 @@
+namespace desktop
+
+/// English workspace labels. An unknown key returns itself so a gap stays visible.
+pub fn english(key: str) -> str {
+    if (key == "workspace.add_files") { return "Add files" }
+    if (key == "workspace.adding") { return "Adding files" }
+    if (key == "workspace.save_copy") { return "Save a copy" }
+    if (key == "workspace.limit_exceeded") { return "Limit exceeded" }
+    if (key == "workspace.ready") { return "Ready" }
+    if (key == "workspace.saving") { return "Saving" }
+    if (key == "workspace.delete") { return "Delete" }
+    if (key == "workspace.undo") { return "Undo" }
+    if (key == "workspace.redo") { return "Redo" }
+    if (key == "workspace.duplicate") { return "Duplicate" }
+    key.clone()
+}
+
+test "english labels are exact" {
+    assert(english("workspace.add_files") == "Add files")
+    assert(english("workspace.adding") == "Adding files")
+    assert(english("workspace.save_copy") == "Save a copy")
+    assert(english("workspace.limit_exceeded") == "Limit exceeded")
+    assert(english("workspace.ready") == "Ready")
+    assert(english("workspace.saving") == "Saving")
+    assert(english("workspace.delete") == "Delete")
+    assert(english("workspace.undo") == "Undo")
+    assert(english("workspace.redo") == "Redo")
+    assert(english("workspace.duplicate") == "Duplicate")
+}
+
+test "unknown english key returns itself" {
+    assert(english("workspace.unknown") == "workspace.unknown")
+    assert(english("") == "")
+}

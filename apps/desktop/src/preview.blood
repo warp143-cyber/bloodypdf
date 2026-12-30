@@ -1,0 +1,94 @@
+namespace desktop
+
+/// Byte counts for one export comparison. `actual` holds only a size measured from finished bytes.
+@derive(Copy)
+pub struct PreviewSizes {
+    original: u64
+    estimate: Option<u64> = .None
+    actual: Option<u64> = .None
+}
+
+priv fn grouped(bytes: u64) -> str {
+    let digits = "$bytes"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn labeled(label: str, value: Option<u64>) -> str {
+    let .Some(bytes) = value else { return "$label not available" }
+    let number = grouped(bytes)
+    "$label $number B"
+}
+
+/// Return a new value with a replaced estimate. The measured size is never changed.
+pub fn with_estimate(sizes: PreviewSizes, estimate: Option<u64>) -> PreviewSizes {
+    PreviewSizes { original: sizes.original, estimate, actual: sizes.actual }
+}
+
+pub fn original_size_text(sizes: PreviewSizes) -> str {
+    labeled("original", .Some(sizes.original))
+}
+
+pub fn estimate_size_text(sizes: PreviewSizes) -> str {
+    labeled("estimate", sizes.estimate)
+}
+
+/// A missing measurement stays absent even when an estimate exists.
+pub fn actual_size_text(sizes: PreviewSizes) -> str {
+    labeled("actual", sizes.actual)
+}
+
+/// Describes a missed limit. `attempt` is the smallest measured length, never a guess.
+pub fn missed_size_text(attempt: u64, limit: u64, lower_dpi: bool) -> str {
+    let label = english("workspace.limit_exceeded")
+    let best = grouped(attempt)
+    let allowed = grouped(limit)
+    let advice = if lower_dpi { "Lower photo DPI or raise the limit." } else { "Remove pages or raise the limit." }
+    "${label}. Best $best B, limit $allowed B. $advice"
+}
+
+test "missed limit shows grouped sizes and a recommendation" {
+    assert(missed_size_text(714918, 500000, true) == "Limit exceeded. Best 714,918 B, limit 500,000 B. Lower photo DPI or raise the limit.")
+    assert(missed_size_text(23852, 1000, false) == "Limit exceeded. Best 23,852 B, limit 1,000 B. Remove pages or raise the limit.")
+    assert(missed_size_text(2000001, 999, false) == "Limit exceeded. Best 2,000,001 B, limit 999 B. Remove pages or raise the limit.")
+}
+
+test "preview shows each size separately" {
+    let sizes = PreviewSizes { original: 3000000, estimate: .Some(1900000), actual: .Some(2000000) }
+    assert(original_size_text(sizes) == "original 3,000,000 B")
+    assert(estimate_size_text(sizes) == "estimate 1,900,000 B")
+    assert(actual_size_text(sizes) == "actual 2,000,000 B")
+}
+
+test "preview reports missing sizes" {
+    let sizes = PreviewSizes { original: 3000000 }
+    assert(estimate_size_text(sizes) == "estimate not available")
+    assert(actual_size_text(sizes) == "actual not available")
+}
+
+test "preview estimate never becomes actual" {
+    let before = PreviewSizes { original: 3000000 }
+    let pending = with_estimate(before, .Some(1900000))
+    assert(estimate_size_text(pending) == "estimate 1,900,000 B")
+    assert(actual_size_text(pending) == "actual not available")
+    assert(estimate_size_text(before) == "estimate not available")
+
+    let saved = PreviewSizes { original: 3000000, estimate: .Some(1900000), actual: .Some(2000000) }
+    let updated = with_estimate(saved, .Some(1800000))
+    assert(original_size_text(updated) == "original 3,000,000 B")
+    assert(estimate_size_text(updated) == "estimate 1,800,000 B")
+    assert(actual_size_text(updated) == "actual 2,000,000 B")
+    assert(estimate_size_text(with_estimate(saved, .None)) == "estimate not available")
+}
+
+test "preview keeps exact byte counts" {
+    assert(original_size_text(PreviewSizes { original: 0 }) == "original 0 B")
+    assert(original_size_text(PreviewSizes { original: 999 }) == "original 999 B")
+    assert(original_size_text(PreviewSizes { original: 1000 }) == "original 1,000 B")
+    assert(original_size_text(PreviewSizes { original: 2000001 }) == "original 2,000,001 B")
+    assert(original_size_text(PreviewSizes { original: std.u64.MAX }) == "original 18,446,744,073,709,551,615 B")
+}

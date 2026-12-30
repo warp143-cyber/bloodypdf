@@ -1,0 +1,118 @@
+namespace consumer
+
+priv fn whole(name: str) -> bloodypdf.Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(name)?
+    return bloodypdf.Source { name: name.clone(), bytes: data }
+}
+
+priv fn selected(name: str, spec: str) -> bloodypdf.Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(name)?
+    return bloodypdf.Source { name: name.clone(), bytes: data, selection: .Some(spec.clone()) }
+}
+
+/// Writes a finished document to a new name only.
+priv fn save(result: bloodypdf.Result, path: str, pages: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if result is .Ready { bytes, page_count, .. } {
+        if page_count != pages || std.sys.Fs.exists(path)? { return false }
+        std.sys.Fs.write(path, bytes)?
+        return true
+    }
+    return false
+}
+
+priv fn rejected(result: bloodypdf.Result, want_reason: str, want_path: str) -> bool {
+    return match (result) {
+        .InvalidInput { reason, path } => reason == want_reason && path == want_path,
+        _ => false,
+    }
+}
+
+priv fn merge() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    sources.push(whole("a.pdf")?)
+    sources.push(whole("b.pdf")?)
+    return save(bloodypdf.prepare(bloodypdf.Job { sources: sources }), "merge.pdf", 3)?
+}
+
+/// Both names are checked before either part is written.
+priv fn split_merged() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = whole("merge.pdf")?
+    let result = bloodypdf.split(source, 3)
+    if result is .Parts { first, second, page_count } {
+        if page_count != 3 || std.sys.Fs.exists("one.pdf")? || std.sys.Fs.exists("two.pdf")? { return false }
+        std.sys.Fs.write("one.pdf", first)?
+        std.sys.Fs.write("two.pdf", second)?
+        return true
+    }
+    return false
+}
+
+priv fn mixed(limit: Option<u64>) -> bloodypdf.Result needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    sources.push(whole("photo A.jpg")?)
+    sources.push(selected("statement.pdf", "2")?)
+    sources.push(whole("B.png")?)
+    sources.push(selected("statement.pdf", "5")?)
+    sources.push(whole("C.jpg")?)
+    return bloodypdf.prepare(bloodypdf.Job { sources: sources, limit_bytes: limit })
+}
+
+priv fn single(
+    name: str,
+    spec: Option<str>,
+    limit: Option<u64>,
+    edge: Option<u32>,
+) -> bloodypdf.Result needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    if spec is .Some(pages) {
+        sources.push(selected(name, pages)?)
+    } else {
+        sources.push(whole(name)?)
+    }
+    return bloodypdf.prepare(bloodypdf.Job { sources: sources, limit_bytes: limit, max_edge: edge })
+}
+
+priv fn misses_limit() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = single("statement.pdf", .None, .Some(1000), .None)?
+    return match (result) {
+        .LimitMissed { actual_bytes, limit_bytes } => limit_bytes == 1000 && actual_bytes > limit_bytes,
+        _ => false,
+    }
+}
+
+priv fn report(name: str, passed: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let status = if passed { "ok" } else { "failed" }
+    std.sys.Stdio.write_out(std.bytes.of_str("$status $name\n"))?
+    return passed
+}
+
+/// Runs offline in a fresh copy of the fixtures. Sizes are decimal: 1 KB is 1000 bytes.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ok = true
+    if report("merge", merge()?)? {
+        if !report("split", split_merged()?)? { ok = false }
+    } else {
+        ok = false
+    }
+
+    let order = single("a.pdf", .Some("2,1,2"), .None, .None)?
+    if !report("order", save(order, "order.pdf", 3)?)? { ok = false }
+
+    let target = mixed(.Some(2000000))?
+    if !report("mixed", save(target, "mixed.pdf", 5)?)? { ok = false }
+    let original = mixed(.None)?
+    if !report("original", save(original, "original.pdf", 5)?)? { ok = false }
+    let fits = mixed(.Some(10000000))?
+    if !report("fits", save(fits, "fits.pdf", 5)?)? { ok = false }
+
+    let small = single("photo A.jpg", .None, .None, .Some(600))?
+    if !report("small", save(small, "small.pdf", 1)?)? { ok = false }
+
+    if !report("limit_missed", misses_limit()?)? { ok = false }
+    let missing = single("a.pdf", .Some("3"), .None, .None)?
+    if !report("page_missing", rejected(missing, "page_missing", "a.pdf"))? { ok = false }
+    let locked = single("locked.pdf", .None, .None, .None)?
+    if !report("unsupported_pdf", rejected(locked, "unsupported_pdf", "locked.pdf"))? { ok = false }
+
+    return if ok { 0 } else { 1 }
+}

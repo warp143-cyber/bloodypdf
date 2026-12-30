@@ -1,0 +1,329 @@
+namespace bloodypdf
+
+/// A one-based inclusive page range that starts at a top-level bookmark.
+pub struct Chapter {
+    pub title: str,
+    pub first: u64,
+    pub last: u64,
+}
+
+priv struct Bookmark {
+    pub title: str,
+    pub page: u64,
+}
+
+priv fn max_bookmarks() -> u64 {
+    return 4096
+}
+
+priv fn max_title_bytes() -> u64 {
+    return 1048576
+}
+
+/// Resolves top-level bookmarks to page ranges in page order.
+/// The first bookmark in outline order names a page that has several.
+/// Pages before the first bookmark become a "Front matter" chapter.
+/// Fails when bookmarks are missing or any top-level target is not a direct page destination.
+pub fn chapters(data: [u8]) -> Vec<Chapter> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let outlines = outline_root(data, mut doc)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let page_numbers = number_pages(pages.view_of())
+    let bookmarks = read_bookmarks(data, mut doc, outlines, page_numbers)?
+    return chapter_ranges(mut bookmarks, pages.len())
+}
+
+priv fn outline_root(data: [u8], mut doc: pdf.Doc) -> pdf.ObjId fails { pdf.Error } {
+    let .Some(root_ref) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    let root = pdf.get_obj(data, mut doc, root_ref.0)?
+    let .Some(outlines) = property_id(data, mut doc, root, "Outlines")? else {
+        fail .Unsupported { what: "document has no bookmarks" }
+    }
+    return outlines
+}
+
+/// Maps page object numbers to one-based positions. A repeated page keeps its first position.
+priv fn number_pages(pages: [pdf.PageInfo]) -> Map<u32, u64> {
+    let numbers: Map<u32, u64> = Map.new()
+    for i in 0..pages.len() {
+        let obj_num = pages[i].obj_num
+        if numbers.lookup(obj_num).is_none() {
+            numbers.insert(obj_num, i + 1)
+        }
+    }
+    return numbers
+}
+
+/// Follows sibling links only, so nested bookmarks are never visited.
+/// Each page appears at most once in the result.
+priv fn read_bookmarks(
+    data: [u8],
+    mut doc: pdf.Doc,
+    outlines: pdf.ObjId,
+    page_numbers: Map<u32, u64>,
+) -> Vec<Bookmark> fails { pdf.Error } {
+    let bookmarks: Vec<Bookmark> = []
+    let visited: Set<u32> = Set.new()
+    let used_pages: Set<u64> = Set.new()
+    let title_bytes: u64 = 0
+    let next = linked_object(data, doc, outlines, "First")?
+    while next is .Some(number) {
+        if visited.insert(number) == false {
+            fail .CycleDetected { obj_num: number.to_u64() }
+        }
+        if visited.len() > max_bookmarks() {
+            fail .LimitExceeded { what: "top-level bookmarks" }
+        }
+        let item = pdf.get_obj(data, mut doc, number)?
+        let title = bookmark_title(data, mut doc, item)?
+        title_bytes += title.len()
+        if title_bytes > max_title_bytes() {
+            fail .LimitExceeded { what: "bookmark title bytes" }
+        }
+        let page = bookmark_page(data, mut doc, item, page_numbers)?
+        if used_pages.insert(page) {
+            bookmarks.push(Bookmark { title, page })
+        }
+        next = linked_object(data, doc, item, "Next")?
+    }
+    if bookmarks.is_empty() {
+        fail .Unsupported { what: "document has no bookmarks" }
+    }
+    return bookmarks
+}
+
+/// Reads the link before resolution because its object number identifies the item for cycle checks.
+priv fn linked_object(
+    data: [u8],
+    doc: pdf.Doc,
+    dict: pdf.ObjId,
+    key: str,
+) -> Option<u32> fails { pdf.Error } {
+    let key_bytes = std.bytes.of_str(key)
+    let .Some(link) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key_bytes.view_of()) else {
+        return .None
+    }
+    return match (pdf.arena_get(doc.arena, link)) {
+        .Ref { num, .. } => .Some(num),
+        .Null => .None,
+        _ => { fail .Unsupported { what: "bookmark link is not an indirect reference" } },
+    }
+}
+
+priv fn bookmark_title(data: [u8], mut doc: pdf.Doc, item: pdf.ObjId) -> str fails { pdf.Error } {
+    let .Some(value) = property_id(data, mut doc, item, "Title")? else {
+        fail .Unsupported { what: "bookmark has no title" }
+    }
+    let .Some(title) = object_text(data, doc, value) else {
+        fail .Unsupported { what: "bookmark title is not text" }
+    }
+    return title
+}
+
+priv fn bookmark_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    item: pdf.ObjId,
+    page_numbers: Map<u32, u64>,
+) -> u64 fails { pdf.Error } {
+    if property_id(data, mut doc, item, "Dest")? is .Some(direct) {
+        return destination_page(doc, direct, page_numbers)?
+    }
+    let .Some(action) = property_id(data, mut doc, item, "A")? else {
+        fail .Unsupported { what: "bookmark has no destination" }
+    }
+    let .Some(kind) = property_id(data, mut doc, action, "S")? else {
+        fail .Unsupported { what: "bookmark action has no type" }
+    }
+    let goto_name = std.bytes.of_str("GoTo")
+    if pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), kind, goto_name.view_of()) == false {
+        fail .Unsupported { what: "bookmark action is not GoTo" }
+    }
+    let .Some(target) = property_id(data, mut doc, action, "D")? else {
+        fail .Unsupported { what: "bookmark action has no destination" }
+    }
+    return destination_page(doc, target, page_numbers)?
+}
+
+/// Accepts explicit arrays only. Named destinations need byte-exact name lookup and are rejected.
+priv fn destination_page(
+    doc: pdf.Doc,
+    destination: pdf.ObjId,
+    page_numbers: Map<u32, u64>,
+) -> u64 fails { pdf.Error } {
+    return match (pdf.arena_get(doc.arena, destination)) {
+        .Array { start, len } => array_page(doc, start.to_u64(), len.to_u64(), page_numbers)?,
+        .Str(_) => { fail .Unsupported { what: "named bookmark destination" } },
+        .Name(_) => { fail .Unsupported { what: "named bookmark destination" } },
+        _ => { fail .Unsupported { what: "bookmark destination is not an array" } },
+    }
+}
+
+priv fn array_page(
+    doc: pdf.Doc,
+    start: u64,
+    len: u64,
+    page_numbers: Map<u32, u64>,
+) -> u64 fails { pdf.Error } {
+    if len == 0 {
+        fail .Unsupported { what: "bookmark destination is empty" }
+    }
+    if pdf.arena_get(doc.arena, doc.arena.items()[start]) is .Ref { num, .. } {
+        let .Some(page) = page_numbers.lookup(num) else {
+            fail .Unsupported { what: "bookmark target is not a document page" }
+        }
+        return page
+    }
+    fail .Unsupported { what: "bookmark target is not a page reference" }
+}
+
+/// Expects distinct pages within the document and sorts them in place.
+priv fn chapter_ranges(mut bookmarks: Vec<Bookmark>, page_count: u64) -> Vec<Chapter> {
+    bookmarks.sort_by { a, b => compare_pages(a, b) }
+    let result: Vec<Chapter> = []
+    for i in 0..bookmarks.len() {
+        let first = bookmarks[i].page
+        if i == 0 {
+            if first > 1 {
+                result.push(Chapter { title: "Front matter", first: 1, last: first - 1 })
+            }
+        }
+        let last = if i + 1 < bookmarks.len() { bookmarks[i + 1].page - 1 } else { page_count }
+        result.push(Chapter { title: bookmarks[i].title.clone(), first, last })
+    }
+    return result
+}
+
+priv fn compare_pages(a: Bookmark, b: Bookmark) -> Ordering {
+    if a.page < b.page {
+        return .Less
+    }
+    if a.page > b.page {
+        return .Greater
+    }
+    return .Equal
+}
+
+/// Builds a three-page PDF. Pages are objects 3 to 5 and `extra` starts at object 6.
+priv fn chapter_test_pdf(catalog: str, extra: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R $catalog >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>")
+    for _ in 0..3 {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Resources << >> >>")
+    }
+    for i in 0..extra.len() {
+        objects.push(extra[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let entries = "0000000000 65535 f \n"
+    out.push_str("%PDF-1.4\n")
+    for i in 0..objects.len() {
+        let offset = std.text.show(out.len())
+        for _ in offset.len()..10 {
+            entries.push("0")
+        }
+        entries.push(offset)
+        entries.push(" 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 $size\n")
+    out.push_str(entries)
+    out.push_str("trailer\n<< /Size $size /Root 1 0 R >>\nstartxref\n$xref_at\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn chapter_summary(catalog: str, extra: Vec<str>) -> str {
+    let data = chapter_test_pdf(catalog, extra)
+    return match (try chapters(data.view_of())) {
+        .Ok(found) => chapter_list(found),
+        .Err(error) => chapter_error(error),
+    }
+}
+
+priv fn chapter_list(found: Vec<Chapter>) -> str {
+    let lines: Vec<str> = []
+    for i in 0..found.len() {
+        lines.push("${found[i].title} ${found[i].first}-${found[i].last}")
+    }
+    return std.text.join(lines, ", ")
+}
+
+priv fn chapter_error(error: pdf.Error) -> str {
+    return match (error) {
+        .Unsupported { what } => "unsupported $what",
+        .LimitExceeded { what } => "limit $what",
+        .CycleDetected { obj_num } => "cycle $obj_num",
+        _ => pdf.format_pdf_error(error),
+    }
+}
+
+/// Summarizes a document with one bookmark that carries the given target entries.
+priv fn single_bookmark(target: str) -> str {
+    return chapter_summary("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 7 0 R /Count 1 >>",
+        "<< /Title (One) /Parent 6 0 R $target >>",
+    ])
+}
+
+test "chapters sort by page and include front matter" {
+    let summary = chapter_summary("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 8 0 R /Count 2 >>",
+        "<< /Title (Later) /Parent 6 0 R /Next 8 0 R /Dest [5 0 R /Fit] >>",
+        "<< /Title (Earlier) /Parent 6 0 R /Prev 7 0 R /A << /S /GoTo /D [4 0 R /Fit] >> >>",
+    ])
+    assert(summary == "Front matter 1-1, Earlier 2-2, Later 3-3")
+}
+
+test "chapters keep the first title for a shared page" {
+    let summary = chapter_summary("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 9 0 R /Count 3 >>",
+        "<< /Title (One) /Parent 6 0 R /Next 8 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title (Same) /Parent 6 0 R /Next 9 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title (Two) /Parent 6 0 R /Dest [5 0 R /Fit] >>",
+    ])
+    assert(summary == "One 1-2, Two 3-3")
+}
+
+test "chapters ignore nested bookmarks" {
+    let summary = chapter_summary("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 7 0 R /Count 2 >>",
+        "<< /Title (Top) /Parent 6 0 R /First 8 0 R /Last 8 0 R /Count 1 /Dest [3 0 R /Fit] >>",
+        "<< /Title (Nested) /Parent 7 0 R /Dest [4 0 R /Fit] >>",
+    ])
+    assert(summary == "Top 1-3")
+}
+
+test "chapters reject missing bookmarks" {
+    assert(chapter_summary("", []) == "unsupported document has no bookmarks")
+    assert(chapter_summary("/Outlines 6 0 R", ["<< /Count 0 >>"]) == "unsupported document has no bookmarks")
+}
+
+test "chapters reject unusable destinations" {
+    assert(single_bookmark("") == "unsupported bookmark has no destination")
+    assert(single_bookmark("/Dest (intro)") == "unsupported named bookmark destination")
+    assert(single_bookmark("/Dest /intro") == "unsupported named bookmark destination")
+    assert(single_bookmark("/Dest []") == "unsupported bookmark destination is empty")
+    assert(single_bookmark("/Dest [0 /Fit]") == "unsupported bookmark target is not a page reference")
+    assert(single_bookmark("/Dest [2 0 R /Fit]") == "unsupported bookmark target is not a document page")
+    assert(single_bookmark("/A << /S /URI /URI (x) >>") == "unsupported bookmark action is not GoTo")
+}
+
+test "chapters reject bookmark cycles" {
+    assert(single_bookmark("/Dest [3 0 R /Fit] /Next 7 0 R") == "cycle 7")
+}
+
+test "chapters limit top-level bookmarks" {
+    let extra: Vec<str> = ["<< /First 7 0 R >>"]
+    for i in 0..max_bookmarks() {
+        extra.push("<< /Title (Item) /Parent 6 0 R /Next ${i + 8} 0 R /Dest [3 0 R /Fit] >>")
+    }
+    extra.push("<< /Title (Last) /Parent 6 0 R /Dest [3 0 R /Fit] >>")
+    assert(chapter_summary("/Outlines 6 0 R", extra) == "limit top-level bookmarks")
+}

@@ -1,0 +1,125 @@
+namespace layers
+
+/// Most purposes that one group or configuration may name.
+priv const MAX_LAYER_INTENTS: u64 = 64
+
+/// What a viewer shows when it opens the file.
+priv struct Layers {
+    /// Every listed group by object number, with true for shown.
+    priv states: Map<u32, bool>,
+    /// Membership dictionaries that were already evaluated.
+    priv decided: Map<pdf.ObjId, bool>,
+    /// The listed groups that are off.
+    priv hidden: Vec<Place>,
+}
+
+/// Works out the default view. Groups that the file does not list stay shown.
+/// Fails when an entry has the wrong type, because the state is then unknown.
+priv fn read_layers(data: [u8], mut source: Source, properties: Place) -> Layers fails { pdf.Error } {
+    let layers = Layers { states: Map.new(), decided: Map.new(), hidden: [] }
+    if !is_dict(source, properties) { fail .Unsupported { what: "layer properties" } }
+    let listed = lookup(data, mut source, properties, "OCGs")?
+    let groups = members(data, mut source, listed)?
+    let found = lookup(data, mut source, properties, "D")?
+    let .Some(config) = found else { return layers }
+    if !is_dict(source, config) { fail .Unsupported { what: "layer configuration" } }
+
+    let starts_on = !entry_is(data, mut source, config, "BaseState", "OFF")?
+    let on = numbers(data, mut source, config, "ON")?
+    let off = numbers(data, mut source, config, "OFF")?
+    let automatic = view_states(data, mut source, config)?
+    let purposes = intents(data, mut source, config)?
+    for group in groups {
+        let .Some(number) = number_of(group) else { continue }
+        if layers.states.contains(number) { continue }
+        let shown = !off.contains(number) && (starts_on || on.contains(number))
+        if automatic.lookup(number) is .Some(state) { shown = state }
+        // A layer for another purpose has no say in what a viewer shows.
+        if !shown && !shares_purpose(purposes, intents(data, mut source, group)?) { shown = true }
+        layers.states.insert(number, shown)
+        if !shown { layers.hidden.push(group) }
+    }
+    return layers
+}
+
+/// Tells whether an entry is present and equals `word`.
+priv fn entry_is(data: [u8], mut source: Source, place: Place, key: str, word: str) -> bool fails { pdf.Error } {
+    let found = lookup(data, mut source, place, key)?
+    let .Some(value) = found else { return false }
+    return is_word(data, source, value, word)
+}
+
+/// Collects the object numbers in a list of groups.
+priv fn numbers(data: [u8], mut source: Source, place: Place, key: str) -> Set<u32> fails { pdf.Error } {
+    let found: Set<u32> = Set.new()
+    let list = lookup(data, mut source, place, key)?
+    for group in members(data, mut source, list)? {
+        if number_of(group) is .Some(number) { found.insert(number) }
+    }
+    return found
+}
+
+/// Reads the states that the file sets automatically for viewing.
+/// A group that several entries control is shown only when all of them agree.
+priv fn view_states(data: [u8], mut source: Source, config: Place) -> Map<u32, bool> fails { pdf.Error } {
+    let states: Map<u32, bool> = Map.new()
+    let list = lookup(data, mut source, config, "AS")?
+    for usage in members(data, mut source, list)? {
+        if !names_view(data, mut source, usage, "Event")? { continue }
+        if !names_view(data, mut source, usage, "Category")? { continue }
+        let groups = lookup(data, mut source, usage, "OCGs")?
+        for group in members(data, mut source, groups)? {
+            let .Some(number) = number_of(group) else { continue }
+            let .Some(state) = view_state(data, mut source, group)? else { continue }
+            states.insert(number, state && (states.lookup(number) ?? true))
+        }
+    }
+    return states
+}
+
+/// Tells whether an entry names View, alone or in a list. An absent entry does.
+priv fn names_view(data: [u8], mut source: Source, usage: Place, key: str) -> bool fails { pdf.Error } {
+    let found = lookup(data, mut source, usage, key)?
+    let .Some(value) = found else { return true }
+    if !is_array(source, value) { return is_word(data, source, value, "View") }
+    for item in members(data, mut source, .Some(value))? {
+        if is_word(data, source, item, "View") { return true }
+    }
+    return false
+}
+
+/// Reads the state that a group recommends for viewing.
+priv fn view_state(data: [u8], mut source: Source, group: Place) -> Option<bool> fails { pdf.Error } {
+    let found = lookup(data, mut source, group, "Usage")?
+    let .Some(usage) = found else { return .None }
+    let viewing = lookup(data, mut source, usage, "View")?
+    let .Some(view_usage) = viewing else { return .None }
+    let state = lookup(data, mut source, view_usage, "ViewState")?
+    let .Some(value) = state else { return .None }
+    return .Some(!is_word(data, source, value, "OFF"))
+}
+
+/// Reads the purposes of a group or configuration. Viewing is the default.
+priv fn intents(data: [u8], mut source: Source, place: Place) -> Vec<str> fails { pdf.Error } {
+    let found = lookup(data, mut source, place, "Intent")?
+    let .Some(value) = found else { return ["View"] }
+    let items: Vec<Place> = [value]
+    if is_array(source, value) { items = members(data, mut source, .Some(value))? }
+    if items.len() > MAX_LAYER_INTENTS { fail .LimitExceeded { what: "layer purposes" } }
+    let names: Vec<str> = []
+    for item in items {
+        if pdf.arena_get(source.doc.arena, item.id) is .Name(span) {
+            charge(mut source, span.len)?
+            names.push(pdf.span_to_str_lossy(data, source.doc.arena.pool(), source.doc.objstm_pool.view_of(), span))
+        }
+    }
+    return names
+}
+
+priv fn shares_purpose(config: Vec<str>, group: Vec<str>) -> bool {
+    if config.contains("All") { return true }
+    for name in group {
+        if name == "All" || config.contains(name) { return true }
+    }
+    return false
+}

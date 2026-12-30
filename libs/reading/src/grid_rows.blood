@@ -1,0 +1,126 @@
+namespace reading
+
+// Writes the cells of a drawn table as text rows.
+
+/// Writes the rows that hold words. Narrow columns without any are the space
+/// between separately drawn boxes.
+priv fn grid_table(
+    items: [Word], grid: Grid, cells: GridCells, shapes: [RowShape], range: RowRange, mut budget: u64,
+) -> PageTable {
+    let table = PageTable { rows: [], members: [], top: grid.rows[range.start], left: grid.columns[0] }
+    let shown: Vec<bool> = []
+    for c in 0..cells.columns {
+        shown.push(grid.columns[c + 1] - grid.columns[c] > LINE_GAP)
+    }
+    let used: u64 = 0
+    for r in range.start..range.end {
+        if shapes[r].filled > 0 { used += 1 }
+        for c in 0..cells.columns {
+            let cell = r * cells.columns + c
+            if cells.starts[cell + 1] > cells.starts[cell] { shown[c] = true }
+        }
+    }
+    for r in range.start..range.end {
+        let shape = shapes[r]
+        if shape.filled > 0 {
+            let words = row_words(cells, r)
+            for i in 0..words.len() {
+                table.members.push(words[i])
+            }
+            let size = shape.lines * cells.columns
+            let entries: Vec<Vec<Vec<u64>>> = []
+            if shape.apart && shape.filled > 1 && shape.lines > 1 && size <= budget {
+                entries = row_entries(items, grid, cells, r, used <= 2)
+            }
+            if entries.is_empty() {
+                entries.push(row_cells(cells, r))
+            } else {
+                budget -= size
+            }
+            for e in 0..entries.len() {
+                table.rows.push(entry_row(items, entries[e].view_of(), shown.view_of()))
+            }
+        }
+    }
+    return table
+}
+
+/// Lists the words of every cell in one drawn row.
+priv fn row_cells(cells: GridCells, row: u64) -> Vec<Vec<u64>> {
+    let result: Vec<Vec<u64>> = []
+    for cell in (row * cells.columns)..((row + 1) * cells.columns) {
+        let words: Vec<u64> = []
+        for i in cells.starts[cell]..cells.starts[cell + 1] {
+            words.push(cells.words[i])
+        }
+        result.push(words)
+    }
+    return result
+}
+
+/// Splits a drawn row whose text lines are entries of their own, since many
+/// tables have no lines between body rows. Returns nothing for wrapped cells.
+///
+/// Every text line must fill two cells. Then a column with one number on every
+/// line shows separate entries. So do three lines without a lowercase start.
+/// `few` means that the drawn rows alone do not make a list.
+priv fn row_entries(items: [Word], grid: Grid, cells: GridCells, row: u64, few: bool) -> Vec<Vec<Vec<u64>>> {
+    let lines = lines_by_position(items, row_words(cells, row))
+    let entries: Vec<Vec<Vec<u64>>> = []
+    let numbers: Vec<u64> = Vec.filled(cells.columns, 0u64)
+    let continued = false
+    for i in 0..lines.len() {
+        let entry: Vec<Vec<u64>> = []
+        for _ in 0..cells.columns {
+            entry.push([])
+        }
+        for w in 0..lines[i].len() {
+            let column = cell_at(grid.columns.view_of(), word_spot(items, lines[i][w]).x)
+            entry[cells.roots[row * cells.columns + column] % cells.columns].push(lines[i][w])
+        }
+        let filled: u64 = 0
+        for c in 0..cells.columns {
+            if !entry[c].is_empty() {
+                filled += 1
+                if entry[c].len() == 1 && has_digit(items[entry[c][0]].text) { numbers[c] += 1 }
+                if starts_lowercase(items[entry[c][0]].text) { continued = true }
+            }
+        }
+        if filled < 2 { return [] }
+        entries.push(entry)
+    }
+    let numbered = numbers.contains(lines.len())
+    let separate = if lines.len() > 2 { numbered || (few && !continued) } else { numbered && few }
+    if !separate { return [] }
+    return entries
+}
+
+priv fn has_digit(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 48 && text.byte(i) <= 57 { return true }
+    }
+    return false
+}
+
+priv fn starts_lowercase(text: str) -> bool {
+    return !text.is_empty() && text.byte(0) >= 97 && text.byte(0) <= 122
+}
+
+/// Joins the words of each shown cell in reading order. At least one has words.
+priv fn entry_row(items: [Word], cells: [Vec<u64>], shown: [bool]) -> Row {
+    let row = Row { cells: [], line: std.u64.MAX }
+    for c in 0..cells.len() {
+        if shown[c] {
+            let parts: Vec<str> = []
+            for sorted in lines_by_position(items, cells[c].view_of()) {
+                let line = in_reading_order(items, sorted.view_of())
+                for w in 0..line.len() {
+                    parts.push(items[line[w]].text.clone())
+                    row.line = std.num.min(row.line, items[line[w]].line)
+                }
+            }
+            row.cells.push(std.text.join(parts, " "))
+        }
+    }
+    return row
+}

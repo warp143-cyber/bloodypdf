@@ -1,0 +1,245 @@
+namespace reading
+
+/// What a page appears to hold, judged only from its facts.
+///
+/// `kind` is one of `text`, `mixed`, `scan`, `empty` or `artwork`.
+/// `blank_candidate` is a hint for review and never a reason to remove a page.
+/// `ocr` lists the visible parts of images, in placement order, that may hold unread text.
+pub struct Classification {
+    pub kind: str
+    pub blank_candidate: bool
+    pub ocr: Vec<Rect>
+}
+
+/// Classifies one page. Images beside text stay OCR candidates because the
+/// facts cannot show whether the text already covers what the image says.
+pub fn classify(page: PageFacts) -> Classification {
+    let visible = page_area(page)
+    let ocr = visible_images(page, visible)
+    let has_text = has_visible_text(page, visible)
+    let has_other = page.painted || page.annotations > 0
+    let is_empty = !has_text && ocr.is_empty() && !has_other
+    let blank_candidate = is_empty && has_area(visible) && !has_unplaced_text(page)
+    Classification {
+        kind: page_kind(has_text, !ocr.is_empty(), has_other),
+        blank_candidate: blank_candidate,
+        ocr: ocr,
+    }
+}
+
+priv fn page_kind(has_text: bool, has_images: bool, has_other: bool) -> str {
+    if has_text && has_images { return "mixed" }
+    if has_text { return "text" }
+    if has_images { return "scan" }
+    if has_other { return "artwork" }
+    "empty"
+}
+
+/// Caps page sizes at the largest `i64` so the conversion cannot trap.
+priv fn page_area(page: PageFacts) -> Rect {
+    let limit: u64 = 9223372036854775807
+    Rect {
+        left: 0,
+        top: 0,
+        right: std.num.min(page.width, limit).to_i64(),
+        bottom: std.num.min(page.height, limit).to_i64(),
+    }
+}
+
+priv fn has_area(area: Rect) -> bool {
+    area.left < area.right && area.top < area.bottom
+}
+
+/// Returns the shared part of two areas, or nothing when they only touch.
+priv fn clip(area: Rect, visible: Rect) -> Option<Rect> {
+    let shared = Rect {
+        left: std.num.max(area.left, visible.left),
+        top: std.num.max(area.top, visible.top),
+        right: std.num.min(area.right, visible.right),
+        bottom: std.num.min(area.bottom, visible.bottom),
+    }
+    if !has_area(shared) { return .None }
+    .Some(shared)
+}
+
+/// Keeps each visible area once. A set keeps this linear on pages with many images.
+priv fn visible_images(page: PageFacts, visible: Rect) -> Vec<Rect> {
+    let areas: Vec<Rect> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..page.images.len() {
+        if clip(page.images[i].bounds, visible) is .Some(area) {
+            let key = "${area.left},${area.top},${area.right},${area.bottom}"
+            if seen.insert(move key) { areas.push(area) }
+        }
+    }
+    areas
+}
+
+priv fn has_visible_text(page: PageFacts, visible: Rect) -> bool {
+    for i in 0..page.glyphs.len() {
+        let glyph = page.glyphs[i]
+        if !is_class_space(glyph.scalar) && clip(glyph.bounds, visible) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Finds text whose bounds have no area. It may still be drawn, so the page is not called blank.
+priv fn has_unplaced_text(page: PageFacts) -> bool {
+    for i in 0..page.glyphs.len() {
+        let glyph = page.glyphs[i]
+        if !is_class_space(glyph.scalar) && !has_area(glyph.bounds) { return true }
+    }
+    false
+}
+
+/// Matches Unicode white space and zero width marks. Other control codes and
+/// zero count as text because they can stand for drawn glyphs with no mapping.
+priv fn is_class_space(scalar: u32) -> bool {
+    // Tab through carriage return, then space, next line and no-break space.
+    if scalar >= 9 && scalar <= 13 { return true }
+    if scalar == 32 || scalar == 133 || scalar == 160 { return true }
+    // U+1680, then U+2000 through U+200F.
+    if scalar == 5760 { return true }
+    if scalar >= 8192 && scalar <= 8207 { return true }
+    // U+2028, U+2029, U+202F, U+205F and U+2060.
+    if scalar == 8232 || scalar == 8233 || scalar == 8239 { return true }
+    if scalar == 8287 || scalar == 8288 { return true }
+    // U+3000 and U+FEFF.
+    scalar == 12288 || scalar == 65279
+}
+
+priv fn test_rect(left: i64, top: i64, right: i64, bottom: i64) -> Rect {
+    Rect { left: left, top: top, right: right, bottom: bottom }
+}
+
+priv fn test_glyph(scalar: u32, bounds: Rect) -> Glyph {
+    Glyph { scalar: scalar, bounds: bounds }
+}
+
+priv fn test_image(bounds: Rect, ordinal: u64) -> Placement {
+    Placement { bounds: bounds, ordinal: ordinal }
+}
+
+/// Builds a page 1000 wide and 2000 high.
+priv fn test_page(move glyphs: Vec<Glyph>, move images: Vec<Placement>, painted: bool, annotations: u64) -> PageFacts {
+    PageFacts {
+        width: 1000,
+        height: 2000,
+        glyphs: glyphs,
+        images: images,
+        painted: painted,
+        annotations: annotations,
+    }
+}
+
+test "visible text without images is text" {
+    let found = classify(test_page([test_glyph(65, test_rect(10, 10, 20, 20))], [], false, 0))
+    assert(found.kind == "text")
+    assert(!found.blank_candidate)
+    assert(found.ocr.is_empty())
+}
+
+test "paint and annotations do not change a text page" {
+    let found = classify(test_page([test_glyph(65, test_rect(10, 10, 20, 20))], [], true, 2))
+    assert(found.kind == "text")
+    assert(!found.blank_candidate)
+}
+
+test "text beside an image is mixed and keeps the image for ocr" {
+    let photo = test_rect(100, 100, 900, 900)
+    let found = classify(test_page([test_glyph(65, test_rect(10, 10, 20, 20))], [test_image(photo, 0)], true, 0))
+    assert(found.kind == "mixed")
+    assert(!found.blank_candidate)
+    assert(found.ocr.len() == 1)
+    assert(found.ocr[0] == photo)
+}
+
+test "an image with only spaces is a scan" {
+    let full = test_rect(0, 0, 1000, 2000)
+    let found = classify(test_page([test_glyph(32, test_rect(10, 10, 20, 20))], [test_image(full, 0)], false, 0))
+    assert(found.kind == "scan")
+    assert(!found.blank_candidate)
+    assert(found.ocr.len() == 1)
+}
+
+test "images are clipped to the visible page" {
+    let found = classify(test_page([], [test_image(test_rect(-50, -60, 1200, 2300), 0)], false, 0))
+    assert(found.kind == "scan")
+    assert(found.ocr.len() == 1)
+    assert(found.ocr[0] == test_rect(0, 0, 1000, 2000))
+}
+
+test "repeated image areas appear once in placement order" {
+    let lower = test_rect(0, 1000, 500, 1500)
+    let upper = test_rect(0, 0, 500, 500)
+    // The third image equals the second one after clipping.
+    let found = classify(test_page([], [
+        test_image(lower, 0),
+        test_image(upper, 1),
+        test_image(test_rect(-100, 0, 500, 500), 2),
+        test_image(lower, 3),
+    ], false, 0))
+    assert(found.ocr.len() == 2)
+    assert(found.ocr[0] == lower)
+    assert(found.ocr[1] == upper)
+}
+
+test "images off the page or without area are not ocr candidates" {
+    let found = classify(test_page([], [
+        test_image(test_rect(1000, 0, 1500, 500), 0),
+        test_image(test_rect(10, 10, 10, 500), 1),
+        test_image(test_rect(500, 10, 100, 500), 2),
+    ], false, 0))
+    assert(found.kind == "empty")
+    assert(found.ocr.is_empty())
+}
+
+test "paint or annotations alone are artwork and not blank" {
+    let painted = classify(test_page([], [], true, 0))
+    assert(painted.kind == "artwork")
+    assert(!painted.blank_candidate)
+    assert(painted.ocr.is_empty())
+    let annotated = classify(test_page([], [], false, 1))
+    assert(annotated.kind == "artwork")
+    assert(!annotated.blank_candidate)
+}
+
+test "nothing or only spaces is a blank candidate" {
+    let bare = classify(test_page([], [], false, 0))
+    assert(bare.kind == "empty")
+    assert(bare.blank_candidate)
+    let spot = test_rect(10, 10, 20, 20)
+    let spaced = classify(test_page([
+        test_glyph(32, spot),
+        test_glyph(13, spot),
+        test_glyph(10, spot),
+        test_glyph(160, spot),
+        test_glyph(8203, spot),
+    ], [], false, 0))
+    assert(spaced.kind == "empty")
+    assert(spaced.blank_candidate)
+}
+
+test "text wholly off the page is not visible" {
+    let found = classify(test_page([test_glyph(65, test_rect(-20, 10, 0, 20))], [], false, 0))
+    assert(found.kind == "empty")
+    assert(found.blank_candidate)
+}
+
+test "text without usable bounds stops a blank claim" {
+    let found = classify(test_page([test_glyph(65, test_rect(10, 10, 10, 10))], [], false, 0))
+    assert(found.kind == "empty")
+    assert(!found.blank_candidate)
+}
+
+test "glyphs without a character mapping still count" {
+    let found = classify(test_page([test_glyph(0, test_rect(10, 10, 20, 20))], [], false, 0))
+    assert(found.kind == "text")
+    assert(!found.blank_candidate)
+}
+
+test "a page without area is not a blank candidate" {
+    let found = classify(PageFacts { width: 0, height: 2000, glyphs: [], images: [] })
+    assert(found.kind == "empty")
+    assert(!found.blank_candidate)
+}

@@ -1,0 +1,106 @@
+namespace layers
+
+/// The changes that hide layers from the reader.
+priv struct Marks {
+    /// Groups and membership dictionaries that get the reserved name.
+    priv named: Set<pdf.ObjId>,
+    /// The objects that contain them, by number.
+    priv owners: Map<u32, pdf.ObjId>,
+    /// Images and forms that become empty forms.
+    priv emptied: Set<u32>,
+    /// Nodes, streams and resource dictionaries that were already visited.
+    priv seen: Set<pdf.ObjId>,
+    /// False once any part could not be checked.
+    priv complete: bool,
+}
+
+priv fn new_marks() -> Marks {
+    return Marks { named: Set.new(), owners: Map.new(), emptied: Set.new(), seen: Set.new(), complete: true }
+}
+
+priv fn mark_name(mut marks: Marks, place: Place) {
+    marks.named.insert(place.id)
+    marks.owners.insert(place.owner.number, place.owner.root)
+}
+
+/// Visits every page and every form or pattern that it can draw. Resources are
+/// read on each tree node, which covers the pages that inherit them.
+/// Damaged parts are skipped, so one bad object does not expose other layers.
+priv fn walk_pages(data: [u8], mut source: Source, mut layers: Layers, mut marks: Marks, pages: Place) {
+    let queue: Vec<Place> = [pages]
+    let next: u64 = 0
+    while next < queue.len() && source.work <= MAX_LAYER_WORK {
+        let place = queue[next]
+        next += 1
+        if !marks.seen.insert(place.id) { continue }
+        for kid in reach(data, mut source, mut marks, place, "Kids") { queue.push(kid) }
+        let resources = find(data, mut source, mut marks, place, "Resources")
+        let .Some(dict) = resources else { continue }
+        for key in ["Properties", "XObject", "Pattern"] {
+            for item in reach(data, mut source, mut marks, dict, key) {
+                match (try check_resource(data, mut source, mut layers, mut marks, item)) {
+                    .Ok(inside) => { if inside { queue.push(item) } }
+                    .Err(_) => { marks.complete = false }
+                }
+            }
+        }
+    }
+    if next < queue.len() { marks.complete = false }
+}
+
+/// Marks a hidden property or drawing. Returns true for a shown stream, whose
+/// own resources can contain more layers.
+priv fn check_resource(
+    data: [u8],
+    mut source: Source,
+    mut layers: Layers,
+    mut marks: Marks,
+    item: Place,
+) -> bool fails { pdf.Error } {
+    if !(pdf.arena_get(source.doc.arena, item.id) is .Stream { .. }) {
+        if !is_shown(data, mut source, mut layers, item)? { mark_name(mut marks, item) }
+        return false
+    }
+    if marks.emptied.contains(item.owner.number) { return false }
+    if lookup(data, mut source, item, "OC")? is .Some(layer) {
+        if !is_shown(data, mut source, mut layers, layer)? {
+            marks.emptied.insert(item.owner.number)
+            return false
+        }
+    }
+    return true
+}
+
+/// Reads one entry and records a failure instead of passing it on.
+priv fn find(data: [u8], mut source: Source, mut marks: Marks, place: Place, key: str) -> Option<Place> {
+    return match (try lookup(data, mut source, place, key)) {
+        .Ok(found) => found,
+        .Err(_) => {
+            marks.complete = false
+            .None
+        }
+    }
+}
+
+/// Resolves the values of the array or dictionary at `key`, except on a repeat
+/// visit. Each value that cannot be read is recorded and left out.
+priv fn reach(data: [u8], mut source: Source, mut marks: Marks, place: Place, key: str) -> Vec<Place> {
+    let found: Vec<Place> = []
+    let holder = find(data, mut source, mut marks, place, key)
+    let .Some(list) = holder else { return found }
+    if !marks.seen.insert(list.id) { return found }
+    let ids = match (try values(mut source, list)) {
+        .Ok(listed) => move listed,
+        .Err(_) => {
+            marks.complete = false
+            return found
+        }
+    }
+    for id in ids {
+        match (try follow(data, mut source, id, list.owner)) {
+            .Ok(item) => { if item is .Some(target) { found.push(target) } }
+            .Err(_) => { marks.complete = false }
+        }
+    }
+    return found
+}

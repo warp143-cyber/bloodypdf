@@ -1,0 +1,28 @@
+namespace desktop
+
+/// The platform decoder operates on a finished PDF so crops and page order
+/// agree with the document shown in the workspace. It never opens a path.
+pub fn export_image(
+    doc: Document, selected: u64, path: str, format: u64
+) -> str needs { NativeUI, std.sys.Fs, output.Publication, output.CancelGate } {
+    if selected >= history_count(doc.history) { return "Select a page to export" }
+    if path.is_empty() { return english("workspace.ready") }
+    let result = document_prepare(doc, .None)
+    let .Ready { bytes, .. } = result else { return "Could not prepare the selected page" }
+    let length = NativeUI.image_start(bytes.view_of(), selected, format)
+    if length == 0 { return "Could not render the selected page" }
+    if length > 536870912 {
+        let empty = std.bytes.Bytes.zeroed(0)
+        NativeUI.image_copy(mut empty.slice_mut(0, 0))
+        return "Image is too large"
+    }
+    let image = std.bytes.Bytes.zeroed(length)
+    NativeUI.image_copy(mut image.slice_mut(0, length))
+    if NativeUI.cancelled() != 0 { return english("workspace.ready") }
+    if output.save(path, doc.ids.view_of(), image.view_of(), []) is .Some(reason) {
+        if reason == "cancelled" { return english("workspace.ready") }
+        return "Could not export $path ($reason)"
+    }
+    let page = selected + 1
+    "Exported page $page ($length B)"
+}

@@ -1,0 +1,715 @@
+namespace reading
+
+/// One table row. `line` is the smallest source line among its words.
+pub struct Row { pub cells: Vec<str>, pub line: u64 }
+
+/// One table and the indexes of the words it holds.
+priv struct PageTable { pub rows: Vec<Row>, pub members: Vec<u64>, pub top: i64, pub left: i64 }
+
+priv struct CellSpan { pub text: str, pub left: i64, pub right: i64, pub words: u64 }
+
+/// Words sharing a vertical position, whatever source line they came from.
+priv struct VisualRow {
+    pub cells: Vec<CellSpan>,
+    pub members: Vec<u64>,
+    pub top: i64,
+    pub bottom: i64,
+    pub line: u64,
+}
+
+/// Half-open range of visual rows forming one table. The row at `reference` lies
+/// inside the range and has a cell in every column.
+@derive(Copy) priv struct TableRun { pub start: u64, pub end: u64, pub reference: u64 }
+
+/// Returns the rows of every table on a single page, from top to bottom. `rules`
+/// holds the straight lines drawn on that page.
+///
+/// Words between lines that form a grid keep the cells of that grid. The rest go
+/// through a geometric heuristic. There, two rows are enough for a table when
+/// both fill the same three or more columns, and other tables need three rows.
+/// Wrapped cells, spanning cells and column gaps narrower than the text height
+/// are not recognised without lines. Lists and prose, alone or side by side, are
+/// rejected, so tables that look like either are missed.
+pub fn table_rows(items: [Word], rules: [Rect]) -> Vec<Row> {
+    let result: Vec<Row> = []
+    for table in move page_tables(items, rules) {
+        for row in move table.rows {
+            result.push(row)
+        }
+    }
+    return result
+}
+
+/// Renders the words of a single page with its tables as Markdown tables.
+/// Other text keeps its source order and line breaks and is not escaped.
+/// A table appears where its first word occurs in the source order.
+pub fn markdown(items: [Word], rules: [Rect]) -> str {
+    let tables = page_tables(items, rules)
+    // Zero means that a word is in no table, so table numbers start at one.
+    let owners: Vec<u64> = Vec.filled(items.len(), 0u64)
+    for t in 0..tables.len() {
+        for m in 0..tables[t].members.len() {
+            owners[tables[t].members[m]] = t + 1
+        }
+    }
+    let written: Vec<bool> = Vec.filled(tables.len(), false)
+    let out = ""
+    // Zero means no text line is open, since source lines start at one.
+    let line: u64 = 0
+    for i in 0..items.len() {
+        if owners[i] > 0 {
+            let owner = owners[i] - 1
+            if !written[owner] {
+                written[owner] = true
+                if line != 0 {
+                    out.push("\n")
+                }
+                if !out.is_empty() {
+                    out.push("\n")
+                }
+                push_table(mut out, tables[owner].rows.view_of())
+                line = 0
+            }
+        } else {
+            if line != 0 && line == items[i].line {
+                out.push(" ")
+            } else if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push(items[i].text)
+            line = items[i].line
+        }
+    }
+    return out
+}
+
+/// Reads the tables drawn with lines, then infers tables from the other words.
+priv fn page_tables(items: [Word], rules: [Rect]) -> Vec<PageTable> {
+    let taken: Vec<bool> = Vec.filled(items.len(), false)
+    let tables = ruled_tables(items, rules, mut taken)
+    let loose: Vec<u64> = []
+    for i in 0..items.len() {
+        if !taken[i] { loose.push(i) }
+    }
+    let rows: Vec<VisualRow> = []
+    for group in move row_groups(items, loose.view_of()) {
+        rows.push(visual_row(items, move group))
+    }
+    let runs = table_runs(rows.view_of())
+    for r in 0..runs.len() {
+        tables.push(inferred_table(rows.view_of(), runs[r]))
+    }
+    tables.sort_by { a, b => compare_tables(a, b) }
+    return tables
+}
+
+priv fn compare_tables(a: PageTable, b: PageTable) -> Ordering {
+    if a.top != b.top { return a.top.cmp(b.top) }
+    return a.left.cmp(b.left)
+}
+
+priv fn inferred_table(rows: [VisualRow], run: TableRun) -> PageTable {
+    let table = PageTable { rows: [], members: [], top: rows[run.start].top, left: rows[run.start].cells[0].left }
+    for i in run.start..run.end {
+        table.rows.push(Row { cells: filled_cells(rows, run, i), line: rows[i].line })
+        for m in 0..rows[i].members.len() {
+            table.members.push(rows[i].members[m])
+        }
+    }
+    return table
+}
+
+priv fn table_min(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+priv fn table_max(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+/// Measures a non-empty row of words sorted by x and splits it at significant gaps.
+priv fn visual_row(items: [Word], move members: Vec<u64>) -> VisualRow {
+    let first = items[members[0]].bounds
+    let top = first.top
+    let bottom = first.bottom
+    let line = items[members[0]].line
+    let height: i64 = 0
+    for i in 0..members.len() {
+        let bounds = items[members[i]].bounds
+        top = table_min(top, bounds.top)
+        bottom = table_max(bottom, bounds.bottom)
+        height = table_max(height, bounds.bottom - bounds.top)
+        line = std.num.min(line, items[members[i]].line)
+    }
+    let gap = table_max(height, 3000)
+    let cells: Vec<CellSpan> = []
+    let start: u64 = 0
+    let right = first.right
+    for i in 1..members.len() {
+        let bounds = items[members[i]].bounds
+        if bounds.left - right >= gap {
+            cells.push(cell_span(items, members.view_of(), start, i))
+            start = i
+        }
+        right = table_max(right, bounds.right)
+    }
+    cells.push(cell_span(items, members.view_of(), start, members.len()))
+    return VisualRow { cells, members, top, bottom, line }
+}
+
+/// Joins the non-empty member range `start..end` into one cell.
+priv fn cell_span(items: [Word], members: [u64], start: u64, end: u64) -> CellSpan {
+    let text = ""
+    let left = items[members[start]].bounds.left
+    let right = items[members[start]].bounds.right
+    let order = in_reading_order(items, members[start..end])
+    for i in start..end {
+        if i > start {
+            text.push(" ")
+        }
+        text.push(items[order[i - start]].text)
+        right = table_max(right, items[members[i]].bounds.right)
+    }
+    return CellSpan { text, left, right, words: end - start }
+}
+
+priv fn table_runs(rows: [VisualRow]) -> Vec<TableRun> {
+    let runs: Vec<TableRun> = []
+    let start: u64 = 0
+    while start < rows.len() {
+        let run = table_run(rows, start)
+        if is_table(rows, run) {
+            runs.push(run)
+            start = run.end
+        } else if run.end - start < 3 {
+            // Only short runs are rescanned, which keeps the search linear.
+            start += 1
+        } else {
+            start = run.end
+        }
+    }
+    return runs
+}
+
+/// Finds the run that begins at `start`, or a single row when nothing fits.
+/// The window shrinks so that a wider row just below a table cannot hide it.
+/// Its fixed size bounds the work spent on references that do not fit.
+priv fn table_run(rows: [VisualRow], start: u64) -> TableRun {
+    let nearby: u64 = 4
+    while nearby >= 2 {
+        let reference = widest_row(rows, start, std.num.min(start + nearby, rows.len()))
+        let end = run_end(rows, start, reference)
+        if end > reference && end - start >= 2 {
+            return TableRun { start, end, reference }
+        }
+        nearby -= 1
+    }
+    return TableRun { start, end: start + 1, reference: start }
+}
+
+/// Returns the first row with the most cells in `start..end`. The row at `start`
+/// loses ties because a header is often aligned differently from its values.
+priv fn widest_row(rows: [VisualRow], start: u64, end: u64) -> u64 {
+    let widest = start
+    for i in (start + 1)..end {
+        let count = rows[i].cells.len()
+        let most = rows[widest].cells.len()
+        if count > most || (widest == start && count == most) {
+            widest = i
+        }
+    }
+    return widest
+}
+
+/// Returns the end of the adjacent rows from `start` that fit `reference`.
+/// The result does not pass `reference` when a row before it does not fit.
+priv fn run_end(rows: [VisualRow], start: u64, reference: u64) -> u64 {
+    let end = start
+    while end < rows.len() && (end == start || rows_adjacent(rows[end - 1], rows[end])) && fits_columns(rows[end], rows[reference], end == start) {
+        end += 1
+    }
+    return end
+}
+
+priv fn rows_adjacent(above: VisualRow, below: VisualRow) -> bool {
+    let height = table_max(above.bottom - above.top, 3000)
+    return below.top - above.bottom <= height * 4
+}
+
+/// Accepts rows with empty cells when at least half of the columns are filled.
+/// That floor also keeps the work proportional to the number of words.
+priv fn fits_columns(row: VisualRow, reference: VisualRow, heading: bool) -> bool {
+    let columns = reference.cells.len()
+    let count = row.cells.len()
+    if count < 2 || count > columns || count * 2 < columns {
+        return false
+    }
+    let next: u64 = 0
+    for column in 0..columns {
+        if next < count && cell_fits(row, next, reference, column, heading) {
+            next += 1
+        }
+    }
+    return next == count
+}
+
+/// Headings may overlap a column without sharing its alignment. A sparse heading
+/// must then overlap that column alone, since its cell count gives no position.
+priv fn cell_fits(row: VisualRow, index: u64, reference: VisualRow, column: u64, heading: bool) -> bool {
+    if anchors_match(row.cells[index], reference.cells[column], anchor_tolerance(reference)) {
+        return true
+    }
+    if !heading || !spans_overlap(row.cells[index], reference.cells[column]) {
+        return false
+    }
+    let columns = reference.cells.len()
+    if row.cells.len() == columns || column + 1 == columns {
+        return true
+    }
+    return !spans_overlap(row.cells[index], reference.cells[column + 1])
+}
+
+priv fn spans_overlap(a: CellSpan, b: CellSpan) -> bool {
+    return a.left < b.right && b.left < a.right
+}
+
+priv fn anchor_tolerance(reference: VisualRow) -> i64 {
+    return table_max((reference.bottom - reference.top) / 2, 2000)
+}
+
+/// Matches left, right or centre alignment.
+priv fn anchors_match(a: CellSpan, b: CellSpan, tolerance: i64) -> bool {
+    let left = a.left - b.left
+    let right = a.right - b.right
+    return within(left, tolerance) || within(right, tolerance) || within(left + right, tolerance * 2)
+}
+
+priv fn within(difference: i64, tolerance: i64) -> bool {
+    return difference <= tolerance && difference >= 0 - tolerance
+}
+
+priv fn is_table(rows: [VisualRow], run: TableRun) -> bool {
+    let columns = rows[run.reference].cells.len()
+    let count = run.end - run.start
+    if columns < 2 || count < 2 {
+        return false
+    }
+    if count == 2 && (columns == 2 || rows[run.start].cells.len() != rows[run.start + 1].cells.len()) {
+        return false
+    }
+    return !is_marked_list(rows, run) && !is_column_prose(rows, run)
+}
+
+/// Recognises one list or several side by side, where every other column holds
+/// only markers. Lists may differ in length, so missing cells are ignored.
+priv fn is_marked_list(rows: [VisualRow], run: TableRun) -> bool {
+    let columns = rows[run.reference].cells.len()
+    if columns % 2 != 0 {
+        return false
+    }
+    for i in run.start..run.end {
+        // A sparse first row may hold one title above each list.
+        let title = i == run.start && rows[i].cells.len() < columns
+        if !title {
+            let cells = filled_cells(rows, run, i)
+            for column in 0..columns {
+                if column % 2 == 0 && !cells[column].is_empty() && !is_list_marker(cells[column]) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+priv fn is_list_marker(text: str) -> bool {
+    if text == "•" || text == "◦" || text == "▪" || text == "-" || text == "–" || text == "*" {
+        return true
+    }
+    return text.len() <= 4 && (text.ends_with(".") || text.ends_with(")"))
+}
+
+/// Side-by-side prose averages at least three words in every column.
+/// A table normally has at least one column of short values.
+priv fn is_column_prose(rows: [VisualRow], run: TableRun) -> bool {
+    let columns = rows[run.reference].cells.len()
+    for column in 0..columns {
+        let words: u64 = 0
+        let full_rows: u64 = 0
+        for i in run.start..run.end {
+            if rows[i].cells.len() == columns {
+                words += rows[i].cells[column].words
+                full_rows += 1
+            }
+        }
+        if words < full_rows * 3 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Returns one string per column, with empty strings for missing cells.
+priv fn filled_cells(rows: [VisualRow], run: TableRun, index: u64) -> Vec<str> {
+    let columns = rows[run.reference].cells.len()
+    let count = rows[index].cells.len()
+    let cells: Vec<str> = []
+    let next: u64 = 0
+    for column in 0..columns {
+        if next < count && cell_fits(rows[index], next, rows[run.reference], column, index == run.start) {
+            cells.push(rows[index].cells[next].text.clone())
+            next += 1
+        } else {
+            cells.push("")
+        }
+    }
+    return cells
+}
+
+priv fn push_table(mut out: str, rows: [Row]) {
+    for i in 0..rows.len() {
+        out.push("|")
+        for c in 0..rows[i].cells.len() {
+            out.push(" ")
+            out.push(escape_cell(rows[i].cells[c]))
+            out.push(" |")
+        }
+        out.push("\n")
+        if i == 0 {
+            out.push("|")
+            for _ in 0..rows[i].cells.len() {
+                out.push(" --- |")
+            }
+            out.push("\n")
+        }
+    }
+}
+
+/// Backslashes go first so the ones added for pipes are not escaped again.
+priv fn escape_cell(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("|", "\\|")
+    return escaped.replace("\r", " ").replace("\n", " ")
+}
+
+/// Builds a word seven points tall from coordinates in whole points.
+priv fn table_word(text: str, left: i64, right: i64, top: i64, line: u64) -> Word {
+    let bounds = Rect { left: left * 1000, top: top * 1000, right: right * 1000, bottom: (top + 7) * 1000 }
+    return Word { text: text.clone(), bounds, line }
+}
+
+test "columns split across source lines form one table" {
+    let items: Vec<Word> = [table_word("Product", 50, 90, 100, 1)]
+    let top: i64 = 114
+    for i in 1..=10 {
+        items.push(table_word("Item", 50, 70, top, i + 1))
+        items.push(table_word("${i}", 73, 80, top, i + 1))
+        top += 14
+    }
+    items.push(table_word("Units", 200, 226, 100, 12))
+    top = 114
+    for i in 1..=10 {
+        items.push(table_word("${i * 5}", 212, 226, top, i + 12))
+        top += 14
+    }
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 11)
+    assert(rows[0].cells.len() == 2)
+    assert(rows[0].cells[0] == "Product")
+    assert(rows[0].cells[1] == "Units")
+    assert(rows[0].line == 1)
+    assert(rows[10].cells[0] == "Item 10")
+    assert(rows[10].cells[1] == "50")
+    assert(rows[10].line == 11)
+}
+
+test "markdown keeps surrounding text and escapes cells" {
+    let items: Vec<Word> = [
+        table_word("Stock", 50, 80, 40, 1),
+        table_word("report", 83, 115, 40, 1),
+        table_word("Product", 50, 90, 100, 2),
+        table_word("Units", 200, 226, 100, 2),
+        table_word("a|b", 50, 70, 114, 3),
+        table_word("5", 200, 206, 114, 3),
+        table_word("c\\d", 50, 70, 128, 4),
+        table_word("6", 200, 206, 128, 4),
+        table_word("End|note", 50, 95, 180, 5),
+    ]
+    let expected = "Stock report\n\n| Product | Units |\n| --- | --- |\n| a\\|b | 5 |\n| c\\\\d | 6 |\n\nEnd|note"
+    assert(markdown(items.view_of(), []) == expected)
+}
+
+test "sparse row keeps its column positions" {
+    let items: Vec<Word> = [
+        table_word("Name", 50, 80, 100, 1),
+        table_word("Size", 150, 170, 100, 1),
+        table_word("Units", 250, 276, 100, 1),
+        table_word("Bolt", 50, 72, 114, 2),
+        table_word("M4", 150, 163, 114, 2),
+        table_word("12", 250, 262, 114, 2),
+        table_word("Nut", 50, 68, 128, 3),
+        table_word("30", 250, 262, 128, 3),
+    ]
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 3)
+    assert(rows[2].cells.len() == 3)
+    assert(rows[2].cells[0] == "Nut")
+    assert(rows[2].cells[1] == "")
+    assert(rows[2].cells[2] == "30")
+}
+
+test "ordinary paragraph is not a table" {
+    let items: Vec<Word> = [
+        table_word("Plain", 50, 75, 100, 1),
+        table_word("text", 78, 96, 100, 1),
+        table_word("wraps", 50, 78, 114, 2),
+        table_word("over", 81, 101, 114, 2),
+        table_word("three", 50, 75, 128, 3),
+        table_word("lines", 78, 100, 128, 3),
+    ]
+    assert(table_rows(items.view_of(), []).is_empty())
+    assert(markdown(items.view_of(), []) == "Plain text\nwraps over\nthree lines")
+}
+
+test "numbered list is not a table" {
+    let items: Vec<Word> = [
+        table_word("1.", 50, 57, 100, 1),
+        table_word("Open", 70, 95, 100, 1),
+        table_word("2.", 50, 57, 114, 2),
+        table_word("Read", 70, 95, 114, 2),
+        table_word("3.", 50, 57, 128, 3),
+        table_word("Close", 70, 97, 128, 3),
+    ]
+    assert(table_rows(items.view_of(), []).is_empty())
+    assert(markdown(items.view_of(), []) == "1. Open\n2. Read\n3. Close")
+}
+
+test "side by side prose keeps its source order" {
+    let items: Vec<Word> = []
+    let line: u64 = 1
+    for side in 0..2 {
+        let left: i64 = 50
+        if side == 1 {
+            left = 250
+        }
+        let top: i64 = 100
+        for _ in 0..3 {
+            let x = left
+            for _ in 0..5 {
+                items.push(table_word("word", x, x + 22, top, line))
+                x += 25
+            }
+            top += 14
+            line += 1
+        }
+    }
+    assert(table_rows(items.view_of(), []).is_empty())
+    let row = "word word word word word"
+    assert(markdown(items.view_of(), []) == "$row\n$row\n$row\n$row\n$row\n$row")
+}
+
+test "unaligned gaps are not a table" {
+    let items: Vec<Word> = [
+        table_word("Left", 50, 70, 100, 1),
+        table_word("one", 150, 168, 100, 1),
+        table_word("Left", 50, 70, 114, 2),
+        table_word("two", 220, 238, 114, 2),
+        table_word("Left", 50, 70, 128, 3),
+        table_word("three", 300, 325, 128, 3),
+    ]
+    assert(table_rows(items.view_of(), []).is_empty())
+}
+
+test "two matching lines are too few for a two column table" {
+    let items: Vec<Word> = [
+        table_word("Invoice", 50, 85, 100, 1),
+        table_word("42", 200, 212, 100, 1),
+        table_word("Date", 50, 72, 114, 2),
+        table_word("Monday", 200, 238, 114, 2),
+    ]
+    assert(table_rows(items.view_of(), []).is_empty())
+}
+
+test "header without a label column stays in the table" {
+    let items: Vec<Word> = [
+        table_word("2023", 150, 170, 100, 1),
+        table_word("2024", 250, 270, 100, 1),
+        table_word("Revenue", 50, 85, 114, 2),
+        table_word("10", 158, 170, 114, 2),
+        table_word("12", 258, 270, 114, 2),
+        table_word("Cost", 50, 70, 128, 3),
+        table_word("5", 164, 170, 128, 3),
+        table_word("6", 264, 270, 128, 3),
+    ]
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 3)
+    assert(rows[0].cells.len() == 3)
+    assert(rows[0].cells[0] == "")
+    assert(rows[0].cells[1] == "2023")
+    assert(rows[0].cells[2] == "2024")
+    assert(rows[2].cells[0] == "Cost")
+    let expected = "|  | 2023 | 2024 |\n| --- | --- | --- |\n| Revenue | 10 | 12 |\n| Cost | 5 | 6 |\n"
+    assert(markdown(items.view_of(), []) == expected)
+}
+
+test "sparse header may overlap a column without sharing its alignment" {
+    let items: Vec<Word> = [
+        table_word("Percentage", 140, 178, 100, 1),
+        table_word("Total", 250, 270, 100, 1),
+        table_word("Revenue", 50, 85, 114, 2),
+        table_word("10", 158, 170, 114, 2),
+        table_word("12", 258, 270, 114, 2),
+        table_word("Cost", 50, 70, 128, 3),
+        table_word("5", 164, 170, 128, 3),
+        table_word("6", 264, 270, 128, 3),
+    ]
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 3)
+    assert(rows[0].cells[0] == "")
+    assert(rows[0].cells[1] == "Percentage")
+    assert(rows[0].cells[2] == "Total")
+}
+
+test "sparse first body row keeps the full header" {
+    let items: Vec<Word> = [
+        table_word("Name", 50, 80, 100, 1),
+        table_word("Size", 150, 170, 100, 1),
+        table_word("Units", 250, 276, 100, 1),
+        table_word("Nut", 50, 68, 114, 2),
+        table_word("30", 250, 262, 114, 2),
+        table_word("Bolt", 50, 72, 128, 3),
+        table_word("M4", 150, 163, 128, 3),
+        table_word("12", 250, 262, 128, 3),
+    ]
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 3)
+    assert(rows[0].cells[1] == "Size")
+    assert(rows[1].cells[0] == "Nut")
+    assert(rows[1].cells[1] == "")
+    assert(rows[1].cells[2] == "30")
+    assert(rows[2].cells[1] == "M4")
+}
+
+test "wider unaligned row below does not hide a table" {
+    let items: Vec<Word> = [
+        table_word("Product", 50, 90, 100, 1),
+        table_word("Units", 200, 226, 100, 1),
+        table_word("Bolt", 50, 72, 114, 2),
+        table_word("5", 200, 206, 114, 2),
+        table_word("Nut", 50, 68, 128, 3),
+        table_word("6", 200, 206, 128, 3),
+        table_word("x", 110, 116, 142, 4),
+        table_word("y", 150, 156, 142, 4),
+        table_word("z", 300, 306, 142, 4),
+    ]
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 3)
+    assert(rows[0].cells.len() == 2)
+    assert(rows[2].cells[0] == "Nut")
+}
+
+test "two rows with different cell counts are not a table" {
+    let items: Vec<Word> = [
+        table_word("Invoice", 50, 85, 100, 1),
+        table_word("42", 150, 162, 100, 1),
+        table_word("Paid", 250, 270, 100, 1),
+        table_word("Date", 50, 72, 114, 2),
+        table_word("Monday", 150, 188, 114, 2),
+    ]
+    assert(table_rows(items.view_of(), []).is_empty())
+}
+
+priv fn push_list_item(mut items: Vec<Word>, marker: str, text: str, left: i64, top: i64, line: u64) {
+    items.push(table_word(marker, left, left + 7, top, line))
+    items.push(table_word(text, left + 20, left + 45, top, line))
+}
+
+test "side by side numbered lists keep their source order" {
+    let items: Vec<Word> = []
+    push_list_item(mut items, "1.", "Open", 50, 100, 1)
+    push_list_item(mut items, "2.", "Read", 50, 114, 2)
+    push_list_item(mut items, "3.", "Close", 50, 128, 3)
+    push_list_item(mut items, "4.", "Shut", 250, 100, 4)
+    push_list_item(mut items, "5.", "Lock", 250, 114, 5)
+    push_list_item(mut items, "6.", "Leave", 250, 128, 6)
+    assert(table_rows(items.view_of(), []).is_empty())
+    assert(markdown(items.view_of(), []) == "1. Open\n2. Read\n3. Close\n4. Shut\n5. Lock\n6. Leave")
+}
+
+test "titled lists of different lengths are not a table" {
+    let items: Vec<Word> = [table_word("Pros", 50, 70, 86, 1)]
+    push_list_item(mut items, "1.", "Fast", 50, 100, 2)
+    push_list_item(mut items, "2.", "Small", 50, 114, 3)
+    push_list_item(mut items, "3.", "Cheap", 50, 128, 4)
+    items.push(table_word("Cons", 250, 272, 86, 5))
+    push_list_item(mut items, "1.", "Loud", 250, 100, 6)
+    push_list_item(mut items, "2.", "Fragile", 250, 114, 7)
+    assert(table_rows(items.view_of(), []).is_empty())
+    assert(markdown(items.view_of(), []) == "Pros\n1. Fast\n2. Small\n3. Cheap\nCons\n1. Loud\n2. Fragile")
+}
+
+test "numbered rows with ordinary values are a table" {
+    let items: Vec<Word> = [
+        table_word("1.", 50, 57, 100, 1),
+        table_word("Bolt", 70, 92, 100, 1),
+        table_word("M4", 150, 163, 100, 1),
+        table_word("12", 250, 262, 100, 1),
+        table_word("2.", 50, 57, 114, 2),
+        table_word("Nut", 70, 88, 114, 2),
+        table_word("M5", 150, 163, 114, 2),
+        table_word("30", 250, 262, 114, 2),
+    ]
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 2)
+    assert(rows[1].cells.len() == 4)
+    assert(rows[1].cells[2] == "M5")
+}
+
+/// Builds three rows on each side of a page, with the left side first.
+priv fn paired_phrases(length: u64) -> Vec<Word> {
+    let items: Vec<Word> = []
+    let line: u64 = 1
+    for side in 0..2 {
+        let left: i64 = 50
+        if side == 1 {
+            left = 250
+        }
+        let top: i64 = 100
+        for _ in 0..3 {
+            let x = left
+            for _ in 0..length {
+                items.push(table_word("word", x, x + 22, top, line))
+                x += 25
+            }
+            top += 14
+            line += 1
+        }
+    }
+    return items
+}
+
+test "narrow side by side prose keeps its source order" {
+    let items = paired_phrases(3)
+    assert(table_rows(items.view_of(), []).is_empty())
+    let row = "word word word"
+    assert(markdown(items.view_of(), []) == "$row\n$row\n$row\n$row\n$row\n$row")
+}
+
+test "two word cells still form a table" {
+    let items = paired_phrases(2)
+    let rows = table_rows(items.view_of(), [])
+    assert(rows.len() == 3)
+    assert(rows[0].cells.len() == 2)
+    assert(rows[0].cells[1] == "word word")
+}
+
+test "empty input has no rows or text" {
+    let items: Vec<Word> = []
+    assert(table_rows(items.view_of(), []).is_empty())
+    assert(markdown(items.view_of(), []) == "")
+}

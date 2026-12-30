@@ -1,0 +1,555 @@
+namespace reader
+
+// Renders validated options over page facts. Output never ends with an added newline.
+
+/// `pages` holds every page of the document in order, so index 0 is page 1.
+/// None means an unknown command, a page or cursor out of range, a bad search
+/// query or limit, an OCR region without a known reason, or output above the cap.
+/// Partial output is never returned.
+pub fn render(opts: Options, pages: [reading.PageFacts]) -> Option<str> {
+    if opts.command == "search" {
+        return search_json(opts, pages)
+    }
+    let first: u64 = 0
+    let last: u64 = pages.len()
+    if opts.page is .Some(number) {
+        if number == 0 || number > pages.len() { return .None }
+        first = number - 1
+        last = number
+    }
+    if opts.command == "text" {
+        return text_pages(opts, pages, first, last)
+    }
+    if opts.command == "markdown" {
+        return markdown_pages(opts, pages, first, last)
+    }
+    if !is_json_command(opts.command) { return .None }
+    json_pages(opts, pages, first, last)
+}
+
+priv fn is_json_command(command: str) -> bool {
+    command == "words" || command == "chars" || command == "tables" || command == "images" || command == "classify"
+}
+
+/// 128 MiB. Checked after every appended item, so overshoot is at most one item.
+priv fn fits(size: u64) -> bool {
+    size <= 134217728
+}
+
+/// Every page keeps its form feed, so blank pages still count.
+priv fn text_pages(opts: Options, pages: [reading.PageFacts], first: u64, last: u64) -> Option<str> {
+    let form_feed = std.text.from_utf8_slice([12]) catch { std.Malformed { .. } => return .None }
+    let out: str = ""
+    for i in first..last {
+        if i > first { out.push(form_feed) }
+        let items = page_words(opts, pages[i])
+        out.push(reading.plain_text(items.view_of()))
+        if !fits(out.len()) { return .None }
+    }
+    .Some(out)
+}
+
+/// Pages without words are skipped, so they add no stray blank lines.
+priv fn markdown_pages(opts: Options, pages: [reading.PageFacts], first: u64, last: u64) -> Option<str> {
+    let out: str = ""
+    for i in first..last {
+        let items = page_words(opts, pages[i])
+        let part = reading.markdown(items.view_of(), pages[i].rules.view_of())
+        if !part.is_empty() {
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(part)
+        }
+        if !fits(out.len()) { return .None }
+    }
+    .Some(out)
+}
+
+/// The words of a page or region in the order the caller asked for.
+priv fn page_words(opts: Options, page: reading.PageFacts) -> Vec<reading.Word> {
+    let items = reading.words(page, opts.window)
+    if opts.order == "position" { return reading.by_position(items.view_of()) }
+    items
+}
+
+priv fn json_pages(opts: Options, pages: [reading.PageFacts], first: u64, last: u64) -> Option<str> {
+    let out: str = "{\"pages\":["
+    for i in first..last {
+        if i > first { out.push(",") }
+        push_page_head(mut out, pages[i], i + 1)
+        if !push_page_body(mut out, opts, pages[i]) { return .None }
+        out.push("}")
+    }
+    out.push("]}")
+    if !fits(out.len()) { return .None }
+    .Some(out)
+}
+
+priv fn push_page_head(mut out: str, page: reading.PageFacts, number: u64) {
+    out.push("{\"page\":")
+    out.push("$number")
+    out.push(",\"width\":")
+    out.push("${page.width}")
+    out.push(",\"height\":")
+    out.push("${page.height}")
+}
+
+/// False means the output cap was passed, the command has no page body or an
+/// OCR region has no known reason.
+priv fn push_page_body(mut out: str, opts: Options, page: reading.PageFacts) -> bool {
+    if opts.command == "words" { return push_words(mut out, page_words(opts, page).view_of()) }
+    if opts.command == "chars" { return push_chars(mut out, page, opts.window) }
+    if opts.command == "tables" { return push_tables(mut out, page, opts.window) }
+    if opts.command == "images" { return push_images(mut out, page) }
+    if opts.command == "classify" { return push_class(mut out, page) }
+    false
+}
+
+priv fn push_words(mut out: str, items: [reading.Word]) -> bool {
+    out.push(",\"words\":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"text\":")
+        push_quoted(mut out, items[i].text)
+        out.push(",\"line\":")
+        out.push("${items[i].line}")
+        out.push(",\"bounds\":")
+        push_box(mut out, items[i].bounds)
+        out.push("}")
+        if !fits(out.len()) { return false }
+    }
+    out.push("]")
+    true
+}
+
+/// Glyphs keep stream order. A region keeps each glyph that overlaps it.
+priv fn push_chars(mut out: str, page: reading.PageFacts, window: Option<reading.Rect>) -> bool {
+    out.push(",\"chars\":[")
+    let count: u64 = 0
+    for i in 0..page.glyphs.len() {
+        if in_region(page.glyphs[i].bounds, window) {
+            if count > 0 { out.push(",") }
+            out.push("{\"scalar\":")
+            out.push("${page.glyphs[i].scalar}")
+            out.push(",\"bounds\":")
+            push_box(mut out, page.glyphs[i].bounds)
+            out.push("}")
+            count += 1
+            if !fits(out.len()) { return false }
+        }
+    }
+    out.push("]")
+    true
+}
+
+priv fn in_region(bounds: reading.Rect, window: Option<reading.Rect>) -> bool {
+    if window is .Some(area) {
+        return reading.intersects(bounds, area)
+    }
+    true
+}
+
+priv fn push_tables(mut out: str, page: reading.PageFacts, window: Option<reading.Rect>) -> bool {
+    let items = reading.words(page, window)
+    let rows = reading.table_rows(items.view_of(), page.rules.view_of())
+    out.push(",\"rows\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        push_cells(mut out, rows[i].cells.view_of())
+        if !fits(out.len()) { return false }
+    }
+    out.push("]")
+    true
+}
+
+priv fn push_cells(mut out: str, cells: [str]) {
+    out.push("[")
+    for i in 0..cells.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, cells[i])
+    }
+    out.push("]")
+}
+
+priv fn push_images(mut out: str, page: reading.PageFacts) -> bool {
+    out.push(",\"images\":[")
+    for i in 0..page.images.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"ordinal\":")
+        out.push("${page.images[i].ordinal}")
+        out.push(",\"bounds\":")
+        push_box(mut out, page.images[i].bounds)
+        out.push("}")
+        if !fits(out.len()) { return false }
+    }
+    out.push("]")
+    true
+}
+
+priv fn push_class(mut out: str, page: reading.PageFacts) -> bool {
+    let found = reading.classify(page)
+    out.push(",\"kind\":")
+    push_quoted(mut out, found.kind)
+    out.push(",\"blank_candidate\":")
+    if found.blank_candidate {
+        out.push("true")
+    } else {
+        out.push("false")
+    }
+    out.push(",\"ocr\":[")
+    for i in 0..found.ocr.len() {
+        if i > 0 { out.push(",") }
+        push_box(mut out, found.ocr[i])
+        if !fits(out.len()) { return false }
+    }
+    out.push("]")
+    push_ocr_reasons(mut out, found.kind, found.ocr.len())
+}
+
+/// Writes one reason per OCR region, in the same order as `ocr`.
+/// False means the output cap was passed or the page kind has no known reason.
+priv fn push_ocr_reasons(mut out: str, kind: str, count: u64) -> bool {
+    out.push(",\"ocr_reasons\":[")
+    if count > 0 {
+        let .Some(reason) = ocr_reason(kind) else { return false }
+        for i in 0..count {
+            if i > 0 { out.push(",") }
+            push_quoted(mut out, reason)
+            if !fits(out.len()) { return false }
+        }
+    }
+    out.push("]")
+    true
+}
+
+/// Reasons describe the page around a region. The facts cannot show whether
+/// the text on a mixed page already covers what an image says.
+priv fn ocr_reason(kind: str) -> Option<str> {
+    if kind == "scan" { return .Some("image_without_text") }
+    if kind == "mixed" { return .Some("image_on_text_page") }
+    .None
+}
+
+/// Inputs are checked here, so a None from `reading.search` can only mean exhausted.
+priv fn search_json(opts: Options, pages: [reading.PageFacts]) -> Option<str> {
+    if opts.query.is_empty() { return .None }
+    if opts.limit < opts.query.len() || opts.limit > 65536 { return .None }
+    if opts.cursor_page == 0 || opts.cursor_page > pages.len() { return .None }
+    let texts: Vec<str> = []
+    for i in 0..pages.len() {
+        let items = reading.words(pages[i], .None)
+        texts.push(reading.plain_text(items.view_of()))
+    }
+    let start = opts.cursor_page - 1
+    if opts.cursor_byte > texts[start].len() { return .None }
+    if !texts[start].is_char_boundary(opts.cursor_byte) { return .None }
+    let .Some(hit) = reading.search(texts.view_of(), opts.query, opts.limit, opts.cursor_page, opts.cursor_byte) else {
+        return .Some("{\"next\":null}")
+    }
+    let out: str = "{\"page\":"
+    out.push("${hit.page}")
+    out.push(",\"offset\":")
+    out.push("${hit.offset}")
+    out.push(",\"excerpt\":")
+    push_quoted(mut out, hit.excerpt)
+    out.push(",\"next\":")
+    push_cursor(mut out, hit.next_page, hit.next_offset, pages.len())
+    out.push("}")
+    if !fits(out.len()) { return .None }
+    .Some(out)
+}
+
+/// A next page outside the document has nothing left to read and encodes as null.
+priv fn push_cursor(mut out: str, page: u64, offset: u64, page_count: u64) {
+    if page == 0 || page > page_count {
+        out.push("null")
+        return
+    }
+    out.push("\"")
+    out.push("$page")
+    out.push(":")
+    out.push("$offset")
+    out.push("\"")
+}
+
+priv fn push_box(mut out: str, r: reading.Rect) {
+    out.push("[")
+    out.push("${r.left}")
+    out.push(",")
+    out.push("${r.top}")
+    out.push(",")
+    out.push("${r.right}")
+    out.push(",")
+    out.push("${r.bottom}")
+    out.push("]")
+}
+
+/// Escaped bytes are all ASCII, so every slice falls on a UTF-8 boundary.
+priv fn push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if needs_escape(b) {
+            out.push(text[start..i])
+            push_escape(mut out, b)
+            start = i + 1
+        }
+    }
+    out.push(text[start..text.len()])
+    out.push("\"")
+}
+
+priv fn needs_escape(b: u8) -> bool {
+    b < 32 || b == 34 || b == 92 || b == 127
+}
+
+priv fn push_escape(mut out: str, b: u8) {
+    match b {
+        34 => out.push("\\\"")
+        92 => out.push("\\\\")
+        8 => out.push("\\b")
+        9 => out.push("\\t")
+        10 => out.push("\\n")
+        12 => out.push("\\f")
+        13 => out.push("\\r")
+        _ => {
+            let digits = "0123456789abcdef"
+            let high = b.to_u64() / 16
+            let low = b.to_u64() % 16
+            out.push("\\u00")
+            out.push(digits[high..high + 1])
+            out.push(digits[low..low + 1])
+        }
+    }
+}
+
+priv fn sample_options(command: str) -> Options {
+    Options {
+        command: command.clone(),
+        path: "a.pdf",
+        page: .None,
+        window: .None,
+        order: "stored",
+        query: "",
+        limit: 240,
+        cursor_page: 1,
+        cursor_byte: 0,
+    }
+}
+
+priv fn sample_search(query: str, page: u64, offset: u64) -> Options {
+    let opts = sample_options("search")
+    opts.query = query.clone()
+    opts.cursor_page = page
+    opts.cursor_byte = offset
+    opts
+}
+
+priv fn sample_box(left: i64, right: i64) -> reading.Rect {
+    reading.Rect { left: left, top: 1000, right: right, bottom: 11000 }
+}
+
+/// Two touching glyphs that form one word on one line.
+priv fn sample_page(a: u32, b: u32) -> reading.PageFacts {
+    reading.PageFacts {
+        width: 612000,
+        height: 792000,
+        glyphs: [
+            reading.Glyph { scalar: a, bounds: sample_box(1000, 7000) },
+            reading.Glyph { scalar: b, bounds: sample_box(7000, 13000) },
+        ],
+        images: [reading.Placement { bounds: sample_box(20000, 30000), ordinal: 1 }],
+    }
+}
+
+priv fn page_with(move glyphs: Vec<reading.Glyph>, move images: Vec<reading.Placement>) -> reading.PageFacts {
+    reading.PageFacts { width: 612000, height: 792000, glyphs: glyphs, images: images }
+}
+
+priv fn blank_page() -> reading.PageFacts {
+    page_with([], [])
+}
+
+test "words cite page line and bounds" {
+    let got = render(sample_options("words"), [sample_page(65, 66)]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"words\":[{\"text\":\"AB\",\"line\":1,\"bounds\":[1000,1000,13000,11000]}]}]}")
+}
+
+test "selected page keeps its document number" {
+    let opts = sample_options("words")
+    opts.page = .Some(2)
+    let got = render(opts, [sample_page(65, 66), blank_page()]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":2,\"width\":612000,\"height\":792000,\"words\":[]}]}")
+}
+
+test "all pages are listed in order" {
+    let got = render(sample_options("images"), [blank_page(), blank_page()]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"images\":[]},{\"page\":2,\"width\":612000,\"height\":792000,\"images\":[]}]}")
+}
+
+test "chars list scalars and bounds" {
+    let got = render(sample_options("chars"), [sample_page(65, 233)]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"chars\":[{\"scalar\":65,\"bounds\":[1000,1000,7000,11000]},{\"scalar\":233,\"bounds\":[7000,1000,13000,11000]}]}]}")
+}
+
+test "chars region drops glyphs that only touch it" {
+    let opts = sample_options("chars")
+    opts.window = .Some(sample_box(7000, 9000))
+    let got = render(opts, [sample_page(65, 66)]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"chars\":[{\"scalar\":66,\"bounds\":[7000,1000,13000,11000]}]}]}")
+}
+
+test "images list ordinal and bounds" {
+    let got = render(sample_options("images"), [sample_page(65, 66)]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"images\":[{\"ordinal\":1,\"bounds\":[20000,1000,30000,11000]}]}]}")
+}
+
+test "tables on a blank page have no rows" {
+    let got = render(sample_options("tables"), [blank_page()]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"rows\":[]}]}")
+}
+
+test "table cells are quoted and escaped" {
+    let out: str = ""
+    push_cells(mut out, ["a", "", "b\"c\n"])
+    assert(out == "[\"a\",\"\",\"b\\\"c\\n\"]")
+}
+
+test "classify reports a blank candidate" {
+    let got = render(sample_options("classify"), [blank_page()]) ?? ""
+    assert(got.starts_with("{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"kind\":\""))
+    assert(got.contains(",\"blank_candidate\":true,\"ocr\":["))
+    assert(got.ends_with("]}]}"))
+}
+
+test "classify explains an image on a text page" {
+    let got = render(sample_options("classify"), [sample_page(65, 66)]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"kind\":\"mixed\",\"blank_candidate\":false,\"ocr\":[[20000,1000,30000,11000]],\"ocr_reasons\":[\"image_on_text_page\"]}]}")
+}
+
+test "classify gives one reason per kept region" {
+    // The repeated and off-page images add neither a region nor a reason.
+    let got = render(sample_options("classify"), [page_with([], [
+        reading.Placement { bounds: sample_box(1000, 2000), ordinal: 1 },
+        reading.Placement { bounds: sample_box(3000, 4000), ordinal: 2 },
+        reading.Placement { bounds: sample_box(1000, 2000), ordinal: 3 },
+        reading.Placement { bounds: sample_box(612000, 613000), ordinal: 4 },
+    ])]) ?? ""
+    assert(got == "{\"pages\":[{\"page\":1,\"width\":612000,\"height\":792000,\"kind\":\"scan\",\"blank_candidate\":false,\"ocr\":[[1000,1000,2000,11000],[3000,1000,4000,11000]],\"ocr_reasons\":[\"image_without_text\",\"image_without_text\"]}]}")
+}
+
+test "classify keeps empty reasons on pages without ocr regions" {
+    let blank = render(sample_options("classify"), [blank_page()]) ?? ""
+    assert(blank.ends_with("\"kind\":\"empty\",\"blank_candidate\":true,\"ocr\":[],\"ocr_reasons\":[]}]}"))
+    let text = render(sample_options("classify"), [page_with(
+        [reading.Glyph { scalar: 65, bounds: sample_box(1000, 7000) }],
+        [reading.Placement { bounds: sample_box(612000, 613000), ordinal: 1 }],
+    )]) ?? ""
+    assert(text.ends_with("\"kind\":\"text\",\"blank_candidate\":false,\"ocr\":[],\"ocr_reasons\":[]}]}"))
+    let artwork = render(sample_options("classify"), [
+        reading.PageFacts { width: 612000, height: 792000, glyphs: [], images: [], painted: true },
+    ]) ?? ""
+    assert(artwork.ends_with("\"kind\":\"artwork\",\"blank_candidate\":false,\"ocr\":[],\"ocr_reasons\":[]}]}"))
+}
+
+test "classify reasons follow each page" {
+    let got = render(sample_options("classify"), [
+        sample_page(65, 66),
+        page_with([], [reading.Placement { bounds: sample_box(1000, 2000), ordinal: 1 }]),
+        blank_page(),
+    ]) ?? ""
+    assert(got.contains("\"ocr_reasons\":[\"image_on_text_page\"]},{\"page\":2,"))
+    assert(got.contains("\"ocr_reasons\":[\"image_without_text\"]},{\"page\":3,"))
+    assert(got.ends_with("\"ocr_reasons\":[]}]}"))
+}
+
+test "ocr regions on an unexpected page kind fail" {
+    for kind in ["text", "empty", "artwork", "other", ""] {
+        assert(ocr_reason(kind).is_none())
+        let out: str = ""
+        assert(!push_ocr_reasons(mut out, kind, 1))
+    }
+}
+
+test "text joins pages with one form feed" {
+    let got = render(sample_options("text"), [sample_page(65, 66), sample_page(67, 68)]) ?? ""
+    assert(got.len() == 5)
+    assert(got.starts_with("AB"))
+    assert(got.byte(2) == 12)
+    assert(got.ends_with("CD"))
+}
+
+test "markdown joins pages with a blank line and skips empty pages" {
+    let got = render(sample_options("markdown"), [sample_page(65, 66), blank_page(), sample_page(67, 68), blank_page()]) ?? ""
+    assert(got.contains("AB\n\n"))
+    assert(!got.contains("\n\n\n"))
+    assert(got.ends_with("CD"))
+}
+
+test "pages out of range and unknown commands fail" {
+    let zero = sample_options("text")
+    zero.page = .Some(0)
+    assert(render(zero, [blank_page()]).is_none())
+    let past = sample_options("words")
+    past.page = .Some(2)
+    assert(render(past, [blank_page()]).is_none())
+    assert(render(sample_options("other"), [blank_page()]).is_none())
+}
+
+test "search cites page and offset" {
+    let got = render(sample_search("CD", 1, 0), [sample_page(65, 66), sample_page(67, 68)]) ?? ""
+    assert(got.starts_with("{\"page\":2,\"offset\":0,\"excerpt\":\"CD\",\"next\":"))
+}
+
+test "search without a match is exhausted" {
+    let got = render(sample_search("zz", 1, 0), [sample_page(65, 66)]) ?? ""
+    assert(got == "{\"next\":null}")
+}
+
+test "search at the end of the text is exhausted" {
+    let got = render(sample_search("AB", 1, 2), [sample_page(65, 66)]) ?? ""
+    assert(got == "{\"next\":null}")
+}
+
+test "search rejects bad cursors" {
+    assert(render(sample_search("A", 0, 0), [sample_page(65, 66)]).is_none())
+    assert(render(sample_search("A", 2, 0), [sample_page(65, 66)]).is_none())
+    assert(render(sample_search("A", 1, 3), [sample_page(65, 66)]).is_none())
+    assert(render(sample_search("A", 1, 1), [sample_page(233, 65)]).is_none())
+}
+
+test "search rejects bad queries and limits" {
+    assert(render(sample_search("", 1, 0), [sample_page(65, 66)]).is_none())
+    let short = sample_search("AB", 1, 0)
+    short.limit = 1
+    assert(render(short, [sample_page(65, 66)]).is_none())
+    let long = sample_search("AB", 1, 0)
+    long.limit = 65537
+    assert(render(long, [sample_page(65, 66)]).is_none())
+}
+
+test "next cursor is page and byte or null" {
+    let inside: str = ""
+    push_cursor(mut inside, 2, 17, 2)
+    assert(inside == "\"2:17\"")
+    let past: str = ""
+    push_cursor(mut past, 3, 0, 2)
+    assert(past == "null")
+    let zero: str = ""
+    push_cursor(mut zero, 0, 0, 2)
+    assert(zero == "null")
+}
+
+test "quoted text escapes controls and keeps utf8" {
+    let out: str = ""
+    push_quoted(mut out, "é\"\\\n日本🙂")
+    assert(out == "\"é\\\"\\\\\\n日本🙂\"")
+    let control: str = ""
+    push_escape(mut control, 31)
+    assert(control == "\\u001f")
+}
+
+test "output cap is 128 MiB" {
+    assert(fits(134217728))
+    assert(!fits(134217729))
+}

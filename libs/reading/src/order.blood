@@ -1,0 +1,195 @@
+namespace reading
+
+// Puts words in the order they are seen on the page, whatever order the file stores them in.
+
+/// Returns the words by position, with lines numbered from 1. Lines run from top
+/// to bottom and words from left to right, grouped the same way as table rows.
+/// A stored line with right to left words keeps its reading order.
+/// Sideways words follow the upright ones in their stored order.
+pub fn by_position(items: [Word]) -> Vec<Word> {
+    let members: Vec<u64> = []
+    for i in 0..items.len() {
+        members.push(i)
+    }
+    let lines = lines_by_position(items, members.view_of())
+    let sorted: Vec<Word> = []
+    for i in 0..lines.len() {
+        let line = in_reading_order(items, lines[i].view_of())
+        for w in 0..line.len() {
+            let word = items[line[w]].clone()
+            word.line = i + 1
+            sorted.push(word)
+        }
+    }
+    return sorted
+}
+
+/// Returns words sorted from left to right in the order that they are read. Neighbours from
+/// one stored line are already in that order, which matters when some run right to left.
+priv fn in_reading_order(items: [Word], places: [u64]) -> Vec<u64> {
+    let ordered: Vec<u64> = []
+    let start: u64 = 0
+    while start < places.len() {
+        let end = start
+        let mixed = false
+        while end < places.len() && items[places[end]].line == items[places[start]].line {
+            mixed = mixed || is_right_to_left(items[places[end]].text)
+            end += 1
+        }
+        let part = places[start..end].to_vec()
+        if mixed { part.sort() }
+        for i in 0..part.len() { ordered.push(part[i]) }
+        start = end
+    }
+    return ordered
+}
+
+priv fn is_right_to_left(text: str) -> bool {
+    for scalar in text.chars() {
+        if script_of(scalar) is .RightToLeft { return true }
+    }
+    return false
+}
+
+/// Groups the listed words into visual lines. Only words with exactly the same
+/// bounds fall back to the stored order.
+priv fn lines_by_position(items: [Word], members: [u64]) -> Vec<Vec<u64>> {
+    let upright: Vec<u64> = []
+    let sideways: Vec<u64> = []
+    for i in 0..members.len() {
+        if is_sideways(items[members[i]]) { sideways.push(members[i]) } else { upright.push(members[i]) }
+    }
+    upright.sort_by { a, b => compare_places(items[a].bounds, items[b].bounds, a, b) }
+    let lines = row_groups(items, upright.view_of())
+    sideways.sort()
+    for i in 0..sideways.len() {
+        if i == 0 || items[sideways[i]].line != items[sideways[i - 1]].line { lines.push([]) }
+        lines[lines.len() - 1].push(sideways[i])
+    }
+    return lines
+}
+
+/// True for words written along the page edge or upside down.
+priv fn is_sideways(word: Word) -> bool {
+    return word.turn != 0
+}
+
+priv fn compare_places(a: Rect, b: Rect, first: u64, second: u64) -> Ordering {
+    if a.top != b.top { return a.top.cmp(b.top) }
+    if a.bottom != b.bottom { return a.bottom.cmp(b.bottom) }
+    if a.left != b.left { return a.left.cmp(b.left) }
+    if a.right != b.right { return a.right.cmp(b.right) }
+    return first.cmp(second)
+}
+
+/// Splits the listed words into visual rows from top to bottom, each running
+/// from left to right. Words at equal positions keep the order of the list.
+priv fn row_groups(items: [Word], members: [u64]) -> Vec<Vec<u64>> {
+    let count = members.len()
+    let keys: Vec<u64> = []
+    for i in 0..count {
+        keys.push(position_key(items[members[i]].bounds.top, i, count))
+    }
+    keys.sort()
+    let rows: Vec<Vec<u64>> = []
+    let places: Vec<u64> = []
+    for i in 0..count {
+        let place = keys[i] % count
+        // Comparing with the topmost word prevents drift into the next row.
+        if places.len() > 0 && !shares_row(items[members[places[0]]].bounds, items[members[place]].bounds) {
+            rows.push(left_to_right(items, members, places.view_of()))
+            places.clear()
+        }
+        places.push(place)
+    }
+    if places.len() > 0 {
+        rows.push(left_to_right(items, members, places.view_of()))
+    }
+    return rows
+}
+
+/// Sorts places in `members` by x and returns the word indexes they stand for.
+priv fn left_to_right(items: [Word], members: [u64], places: [u64]) -> Vec<u64> {
+    let count = members.len()
+    let keys: Vec<u64> = []
+    for i in 0..places.len() {
+        keys.push(position_key(items[members[places[i]]].bounds.left, places[i], count))
+    }
+    keys.sort()
+    let row: Vec<u64> = []
+    for i in 0..keys.len() {
+        row.push(members[keys[i] % count])
+    }
+    return row
+}
+
+/// Packs a coordinate and a word index so an integer sort orders by position
+/// and then by source order. The index is recovered with `key % count`.
+priv fn position_key(coordinate: i64, index: u64, count: u64) -> u64 {
+    return (bounded_place(coordinate) + 1000000000).to_u64() * count + index
+}
+
+/// Limits a coordinate to a million points, so sums and areas cannot overflow.
+priv fn bounded_place(coordinate: i64) -> i64 {
+    let limit: i64 = 1000000000
+    return table_max(0 - limit, table_min(coordinate, limit))
+}
+
+/// Vertical overlap must cover half of the shorter word.
+priv fn shares_row(a: Rect, b: Rect) -> bool {
+    let overlap = table_min(a.bottom, b.bottom) - table_max(a.top, b.top)
+    let shorter = table_min(a.bottom - a.top, b.bottom - b.top)
+    return overlap >= 0 && overlap * 2 >= shorter
+}
+
+test "the same look gives the same text whatever the stored order" {
+    let quarterly = table_word("Quarterly", 55, 101, 48, 1)
+    let market = table_word("Market", 320, 353, 48, 2)
+    let update = table_word("update", 55, 89, 88, 3)
+    let summary = table_word("summary", 320, 366, 88, 4)
+    let down: Vec<Word> = [quarterly.clone(), update.clone(), market.clone(), summary.clone()]
+    let across: Vec<Word> = [summary.clone(), market.clone(), quarterly.clone(), update.clone()]
+    assert(plain_text(by_position(down.view_of()).view_of()) == "Quarterly Market\nupdate summary")
+    assert(plain_text(by_position(across.view_of()).view_of()) == "Quarterly Market\nupdate summary")
+}
+
+test "position order numbers lines from one and keeps bounds" {
+    let items: Vec<Word> = [
+        table_word("below", 50, 80, 120, 7),
+        table_word("right", 90, 120, 101, 9),
+        table_word("left", 50, 70, 100, 12),
+    ]
+    let sorted = by_position(items.view_of())
+    assert(sorted.len() == 3)
+    assert(sorted[0].text == "left" && sorted[0].line == 1)
+    assert(sorted[1].text == "right" && sorted[1].line == 1)
+    assert(sorted[2].text == "below" && sorted[2].line == 2)
+    assert(sorted[1].bounds.left == 90000 && sorted[1].bounds.top == 101000)
+}
+
+test "words with one top but different heights group the same way in any order" {
+    let bounds = Rect { left: 50000, top: 100000, right: 60000, bottom: 130000 }
+    let tall = Word { text: "tall", bounds, line: 1 }
+    let short = table_word("short", 70, 90, 100, 2)
+    let lower = table_word("lower", 95, 120, 110, 3)
+    let one: Vec<Word> = [tall.clone(), short.clone(), lower.clone()]
+    let two: Vec<Word> = [lower.clone(), short.clone(), tall.clone()]
+    assert(plain_text(by_position(one.view_of()).view_of()) == plain_text(by_position(two.view_of()).view_of()))
+}
+
+test "turned words follow the upright ones in their stored order" {
+    let items: Vec<Word> = [
+        table_word("up", 10, 20, 50, 1),
+        table_word("side", 10, 20, 20, 1),
+        table_word("below", 50, 80, 120, 2),
+        table_word("above", 50, 80, 100, 3),
+    ]
+    items[0].turn = 3
+    items[1].turn = 3
+    assert(plain_text(by_position(items.view_of()).view_of()) == "above\nbelow\nup side")
+}
+
+test "position order accepts no words" {
+    let items: Vec<Word> = []
+    assert(by_position(items.view_of()).is_empty())
+}

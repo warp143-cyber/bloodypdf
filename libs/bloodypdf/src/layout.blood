@@ -1,0 +1,397 @@
+namespace bloodypdf
+
+/// Physical sheet choice. Custom dimensions are in points.
+@derive(Copy)
+pub enum PaperSize {
+    A4
+    A3
+    Letter
+    Custom { width: f64, height: f64 }
+}
+
+/// Declared keeps the paper's own orientation. Auto follows the photo.
+@derive(Copy)
+pub enum SheetOrientation {
+    Declared
+    Auto
+    Portrait
+    Landscape
+}
+
+/// Fit shows the whole photo. Fill covers the slot and crops the excess.
+/// Original keeps the physical size. Stretch ignores the aspect ratio.
+@derive(Copy)
+pub enum PhotoFit {
+    Fit
+    Fill
+    Original
+    Stretch
+}
+
+@derive(Copy)
+pub enum PhotoAlign {
+    TopLeft
+    Top
+    TopRight
+    Left
+    Center
+    Right
+    BottomLeft
+    Bottom
+    BottomRight
+}
+
+/// Width and height in points.
+@derive(Copy)
+pub struct LayoutSize {
+    width: f64
+    height: f64
+}
+
+/// Points measured right and down from the top left of the sheet.
+@derive(Copy)
+pub struct LayoutRect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+/// The margin is in points and applies to all four sheet edges.
+@derive(Copy)
+pub struct LayoutOptions {
+    pub paper: PaperSize = .A4
+    pub orientation: SheetOrientation = .Auto
+    pub margin: f64 = 0.0
+    pub fit: PhotoFit = .Fit
+    pub align: PhotoAlign = .Center
+}
+
+/// `image` is the full photo before clipping and may extend past the sheet.
+/// `clip` is the visible part of it.
+pub struct PhotoPlacement {
+    media: LayoutSize
+    image: LayoutRect
+    clip: LayoutRect
+}
+
+/// Two adjacent slots on one sheet. An odd last photo leaves `right` empty.
+pub struct PairPlacement {
+    left: PhotoPlacement
+    right: Option<PhotoPlacement>
+}
+
+pub fn mm_to_points(mm: f64) -> f64 {
+    mm * 72.0 / 25.4
+}
+
+pub fn points_to_mm(points: f64) -> f64 {
+    points * 25.4 / 72.0
+}
+
+/// Resolves the sheet in points. Only Auto uses the photo's shape, and a
+/// square photo keeps the declared orientation. Invalid sizes return .None.
+pub fn sheet_size(paper: PaperSize, orientation: SheetOrientation, photo: LayoutSize) -> Option<LayoutSize> {
+    let declared = paper_dimensions(paper)
+    if !is_valid_size(declared) || !is_valid_size(photo) { return .None }
+    let wide = declared.width > declared.height
+    match (orientation) {
+        .Declared => {}
+        .Auto => {
+            if photo.width > photo.height { wide = true }
+            if photo.width < photo.height { wide = false }
+        }
+        .Portrait => { wide = false }
+        .Landscape => { wide = true }
+    }
+    let short = lesser_of(declared.width, declared.height)
+    let long = greater_of(declared.width, declared.height)
+    if wide { return .Some(LayoutSize { width: long, height: short }) }
+    .Some(LayoutSize { width: short, height: long })
+}
+
+/// Places one photo inside the margins. `photo` is its physical size in points
+/// after rotation and cropping. Invalid input or an empty area returns .None.
+pub fn place_photo(photo: LayoutSize, options: LayoutOptions) -> Option<PhotoPlacement> {
+    let media = sheet_size(options.paper, options.orientation, photo) ?? return .None
+    let area = usable_area(media, options.margin) ?? return .None
+    place_in_slot(photo, media, area, options)
+}
+
+/// Places photos in the left and right halves of the area inside the margins.
+/// The halves touch. Auto orientation follows the left photo.
+pub fn place_pair(left: LayoutSize, right: Option<LayoutSize>, options: LayoutOptions) -> Option<PairPlacement> {
+    let media = sheet_size(options.paper, options.orientation, left) ?? return .None
+    let area = usable_area(media, options.margin) ?? return .None
+    let half = area.width / 2.0
+    let left_slot = LayoutRect { x: area.x, y: area.y, width: half, height: area.height }
+    let right_slot = LayoutRect { x: area.x + half, y: area.y, width: half, height: area.height }
+    let first = place_in_slot(left, media, left_slot, options) ?? return .None
+    let second: Option<PhotoPlacement> = .None
+    if right is .Some(photo) {
+        let placed = place_in_slot(photo, media, right_slot, options) ?? return .None
+        second = .Some(placed)
+    }
+    .Some(PairPlacement { left: first, right: second })
+}
+
+priv fn paper_dimensions(paper: PaperSize) -> LayoutSize {
+    match (paper) {
+        .A4 => LayoutSize { width: mm_to_points(210.0), height: mm_to_points(297.0) }
+        .A3 => LayoutSize { width: mm_to_points(297.0), height: mm_to_points(420.0) }
+        .Letter => LayoutSize { width: 612.0, height: 792.0 }
+        .Custom { width, height } => LayoutSize { width: width, height: height }
+    }
+}
+
+priv fn usable_area(media: LayoutSize, margin: f64) -> Option<LayoutRect> {
+    if !is_finite_length(margin) || margin < 0.0 { return .None }
+    let area = LayoutRect {
+        x: margin,
+        y: margin,
+        width: media.width - margin * 2.0,
+        height: media.height - margin * 2.0,
+    }
+    if !is_valid_rect(area) { return .None }
+    .Some(area)
+}
+
+priv fn place_in_slot(
+    photo: LayoutSize,
+    media: LayoutSize,
+    slot: LayoutRect,
+    options: LayoutOptions,
+) -> Option<PhotoPlacement> {
+    if !is_valid_size(photo) || !is_valid_rect(slot) { return .None }
+    let drawn = drawn_size(photo, slot, options.fit)
+    let image = LayoutRect {
+        x: slot.x + (slot.width - drawn.width) * align_across(options.align),
+        y: slot.y + (slot.height - drawn.height) * align_down(options.align),
+        width: drawn.width,
+        height: drawn.height,
+    }
+    let clip = overlap_of(image, slot)
+    if !is_valid_rect(image) || !is_valid_rect(clip) { return .None }
+    .Some(PhotoPlacement { media: media, image: image, clip: clip })
+}
+
+priv fn drawn_size(photo: LayoutSize, slot: LayoutRect, fit: PhotoFit) -> LayoutSize {
+    let across = slot.width / photo.width
+    let down = slot.height / photo.height
+    match (fit) {
+        .Fit => scaled_size(photo, lesser_of(across, down))
+        .Fill => scaled_size(photo, greater_of(across, down))
+        .Original => scaled_size(photo, 1.0)
+        .Stretch => LayoutSize { width: slot.width, height: slot.height }
+    }
+}
+
+priv fn scaled_size(size: LayoutSize, scale: f64) -> LayoutSize {
+    LayoutSize { width: size.width * scale, height: size.height * scale }
+}
+
+/// Share of the horizontal slack placed left of the photo.
+priv fn align_across(align: PhotoAlign) -> f64 {
+    match (align) {
+        .TopLeft => 0.0
+        .Left => 0.0
+        .BottomLeft => 0.0
+        .Top => 0.5
+        .Center => 0.5
+        .Bottom => 0.5
+        .TopRight => 1.0
+        .Right => 1.0
+        .BottomRight => 1.0
+    }
+}
+
+/// Share of the vertical slack placed above the photo.
+priv fn align_down(align: PhotoAlign) -> f64 {
+    match (align) {
+        .TopLeft => 0.0
+        .Top => 0.0
+        .TopRight => 0.0
+        .Left => 0.5
+        .Center => 0.5
+        .Right => 0.5
+        .BottomLeft => 1.0
+        .Bottom => 1.0
+        .BottomRight => 1.0
+    }
+}
+
+priv fn overlap_of(a: LayoutRect, b: LayoutRect) -> LayoutRect {
+    let x = greater_of(a.x, b.x)
+    let y = greater_of(a.y, b.y)
+    let right = lesser_of(a.x + a.width, b.x + b.width)
+    let bottom = lesser_of(a.y + a.height, b.y + b.height)
+    LayoutRect { x: x, y: y, width: right - x, height: bottom - y }
+}
+
+priv fn lesser_of(a: f64, b: f64) -> f64 {
+    if a < b { return a }
+    b
+}
+
+priv fn greater_of(a: f64, b: f64) -> f64 {
+    if a > b { return a }
+    b
+}
+
+/// Infinity and NaN both give NaN here, which never equals zero.
+priv fn is_finite_length(value: f64) -> bool {
+    value - value == 0.0
+}
+
+priv fn is_valid_size(size: LayoutSize) -> bool {
+    is_finite_length(size.width) && is_finite_length(size.height) && size.width > 0.0 && size.height > 0.0
+}
+
+priv fn is_valid_rect(rect: LayoutRect) -> bool {
+    let size = LayoutSize { width: rect.width, height: rect.height }
+    is_valid_size(size) && is_finite_length(rect.x) && is_finite_length(rect.y)
+}
+
+priv fn size_from_mm(width: f64, height: f64) -> LayoutSize {
+    LayoutSize { width: mm_to_points(width), height: mm_to_points(height) }
+}
+
+priv fn is_near_mm(points: f64, mm: f64) -> bool {
+    let gap = points_to_mm(points) - mm
+    gap < 0.000001 && gap > -0.000001
+}
+
+priv fn is_size_mm(size: LayoutSize, width: f64, height: f64) -> bool {
+    is_near_mm(size.width, width) && is_near_mm(size.height, height)
+}
+
+priv fn is_rect_mm(rect: LayoutRect, x: f64, y: f64, width: f64, height: f64) -> bool {
+    let size = LayoutSize { width: rect.width, height: rect.height }
+    is_near_mm(rect.x, x) && is_near_mm(rect.y, y) && is_size_mm(size, width, height)
+}
+
+/// Example I uses a 120 by 120 mm sheet with 10 mm margins.
+priv fn example_i_options(fit: PhotoFit, align: PhotoAlign) -> LayoutOptions {
+    LayoutOptions {
+        paper: .Custom { width: mm_to_points(120.0), height: mm_to_points(120.0) },
+        orientation: .Declared,
+        margin: mm_to_points(10.0),
+        fit: fit,
+        align: align,
+    }
+}
+
+/// Checks the 200 by 100 mm photo of example I against expected rectangles.
+priv fn example_i_matches(options: LayoutOptions, image: [f64], clip: [f64]) -> bool {
+    let placed = place_photo(size_from_mm(200.0, 100.0), options) ?? return false
+    if !is_size_mm(placed.media, 120.0, 120.0) { return false }
+    if !is_rect_mm(placed.image, image[0], image[1], image[2], image[3]) { return false }
+    is_rect_mm(placed.clip, clip[0], clip[1], clip[2], clip[3])
+}
+
+priv fn sheet_matches_mm(paper: PaperSize, orientation: SheetOrientation, width: f64, height: f64) -> bool {
+    let sheet = sheet_size(paper, orientation, size_from_mm(200.0, 100.0)) ?? return false
+    is_size_mm(sheet, width, height)
+}
+
+test "A46 paper keeps its declared orientation" {
+    let custom: PaperSize = .Custom { width: mm_to_points(200.0), height: mm_to_points(100.0) }
+    assert(sheet_matches_mm(.A4, .Declared, 210.0, 297.0))
+    assert(sheet_matches_mm(.A3, .Declared, 297.0, 420.0))
+    assert(sheet_matches_mm(custom, .Declared, 200.0, 100.0))
+    let .Some(letter) = sheet_size(.Letter, .Declared, size_from_mm(200.0, 100.0)) else {
+        assert(false)
+        return
+    }
+    assert(letter.width == 612.0)
+    assert(letter.height == 792.0)
+}
+
+test "A47 and A48 orientation follows the photo unless overridden" {
+    assert(sheet_matches_mm(.A4, .Auto, 297.0, 210.0))
+    assert(sheet_matches_mm(.A4, .Portrait, 210.0, 297.0))
+    assert(sheet_matches_mm(.A4, .Landscape, 297.0, 210.0))
+}
+
+test "auto orientation handles tall and square photos" {
+    let paper: PaperSize = .Custom { width: 200.0, height: 100.0 }
+    let .Some(tall) = sheet_size(paper, .Auto, LayoutSize { width: 10.0, height: 20.0 }) else {
+        assert(false)
+        return
+    }
+    let .Some(square) = sheet_size(paper, .Auto, LayoutSize { width: 10.0, height: 10.0 }) else {
+        assert(false)
+        return
+    }
+    assert(tall.width == 100.0 && tall.height == 200.0)
+    assert(square.width == 200.0 && square.height == 100.0)
+}
+
+test "A49 centered fit keeps the margin" {
+    let expected: Vec<f64> = [10.0, 35.0, 100.0, 50.0]
+    assert(example_i_matches(example_i_options(.Fit, .Center), expected, expected))
+}
+
+test "A50 fill crops 50 mm from each side" {
+    let image: Vec<f64> = [-40.0, 10.0, 200.0, 100.0]
+    let clip: Vec<f64> = [10.0, 10.0, 100.0, 100.0]
+    assert(example_i_matches(example_i_options(.Fill, .Center), image, clip))
+}
+
+test "A51 two photos share one sheet from left to right" {
+    let wide = size_from_mm(200.0, 100.0)
+    let tall = size_from_mm(100.0, 200.0)
+    let .Some(pair) = place_pair(wide, .Some(tall), example_i_options(.Fit, .Center)) else {
+        assert(false)
+        return
+    }
+    let .Some(right) = pair.right else {
+        assert(false)
+        return
+    }
+    assert(is_size_mm(pair.left.media, 120.0, 120.0))
+    assert(is_size_mm(right.media, 120.0, 120.0))
+    assert(is_rect_mm(pair.left.image, 10.0, 47.5, 50.0, 25.0))
+    assert(is_rect_mm(right.image, 60.0, 10.0, 50.0, 100.0))
+}
+
+test "two-up fill stays inside each slot and allows an odd photo" {
+    let wide = size_from_mm(200.0, 100.0)
+    let .Some(pair) = place_pair(wide, .None, example_i_options(.Fill, .Center)) else {
+        assert(false)
+        return
+    }
+    assert(is_rect_mm(pair.left.clip, 10.0, 10.0, 50.0, 100.0))
+    assert(pair.right is .None)
+}
+
+test "A52 original size is clipped but not scaled" {
+    let image: Vec<f64> = [10.0, 10.0, 200.0, 100.0]
+    let clip: Vec<f64> = [10.0, 10.0, 100.0, 100.0]
+    assert(example_i_matches(example_i_options(.Original, .TopLeft), image, clip))
+}
+
+test "A53 stretch fills the usable area" {
+    let expected: Vec<f64> = [10.0, 10.0, 100.0, 100.0]
+    assert(example_i_matches(example_i_options(.Stretch, .Center), expected, expected))
+}
+
+test "A96 alignment moves the photo inside the margins" {
+    let top: Vec<f64> = [10.0, 10.0, 100.0, 50.0]
+    let bottom: Vec<f64> = [10.0, 60.0, 100.0, 50.0]
+    assert(example_i_matches(example_i_options(.Fit, .TopLeft), top, top))
+    assert(example_i_matches(example_i_options(.Fit, .BottomRight), bottom, bottom))
+}
+
+test "invalid layout input returns none" {
+    let photo = LayoutSize { width: 10.0, height: 10.0 }
+    let empty = LayoutSize { width: 0.0, height: 10.0 }
+    let zero = 0.0
+    let endless = LayoutSize { width: 1.0 / zero, height: 10.0 }
+    assert(place_photo(empty, LayoutOptions {}) is .None)
+    assert(place_photo(endless, LayoutOptions {}) is .None)
+    assert(place_photo(photo, LayoutOptions { margin: -1.0 }) is .None)
+    assert(place_photo(photo, LayoutOptions { paper: .Letter, margin: 306.0 }) is .None)
+    assert(place_photo(photo, LayoutOptions { paper: .Custom { width: -5.0, height: 5.0 } }) is .None)
+    assert(place_pair(photo, .Some(empty), LayoutOptions {}) is .None)
+}

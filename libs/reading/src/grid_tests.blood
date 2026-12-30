@@ -1,0 +1,232 @@
+namespace reading
+
+/// A hairline across the page. Coordinates are whole points.
+priv fn flat_rule(left: i64, right: i64, at: i64) -> Rect {
+    return Rect { left: left * 1000, top: at * 1000 - 250, right: right * 1000, bottom: at * 1000 + 250 }
+}
+
+/// A hairline down the page. Coordinates are whole points.
+priv fn tall_rule(at: i64, top: i64, bottom: i64) -> Rect {
+    return Rect { left: at * 1000 - 250, top: top * 1000, right: at * 1000 + 250, bottom: bottom * 1000 }
+}
+
+/// Draws every listed line across the full width and height.
+priv fn full_grid(columns: [i64], rows: [i64]) -> Vec<Rect> {
+    let rules: Vec<Rect> = []
+    for i in 0..rows.len() {
+        rules.push(flat_rule(columns[0], columns[columns.len() - 1], rows[i]))
+    }
+    for i in 0..columns.len() {
+        rules.push(tall_rule(columns[i], rows[0], rows[rows.len() - 1]))
+    }
+    return rules
+}
+
+/// Writes words of equal width on one line, starting a new source line.
+priv fn write_line(mut items: Vec<Word>, text: str, left: i64, top: i64) {
+    let line = if items.is_empty() { 1 } else { items[items.len() - 1].line + 1 }
+    let x = left
+    for part in text.split(" ") {
+        items.push(table_word(part, x, x + 20, top, line))
+        x += 24
+    }
+}
+
+/// Shows rows as text, with a bar between cells and a slash between rows.
+priv fn shown_rows(items: [Word], rules: [Rect]) -> str {
+    let lines: Vec<str> = []
+    let rows = table_rows(items, rules)
+    for i in 0..rows.len() {
+        lines.push(std.text.join(rows[i].cells, "|"))
+    }
+    return std.text.join(lines, "/")
+}
+
+/// Two rows of two cells between lines at 50, 210 and 370 across and 65, 95 and 125 down.
+priv fn fruit_words() -> Vec<Word> {
+    let items: Vec<Word> = []
+    write_line(mut items, "Item", 60, 77)
+    write_line(mut items, "Count", 220, 77)
+    write_line(mut items, "Apples", 60, 107)
+    write_line(mut items, "27", 220, 107)
+    return items
+}
+
+test "two rows by two columns drawn with lines are a table" {
+    let items = fruit_words()
+    let rules = full_grid([50i64, 210, 370], [65i64, 95, 125])
+    assert(shown_rows(items.view_of(), []) == "")
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27")
+    let expected = "| Item | Count |\n| --- | --- |\n| Apples | 27 |\n"
+    assert(markdown(items.view_of(), rules.view_of()) == expected)
+}
+
+test "ruled rows may be tall and hold many words" {
+    let items: Vec<Word> = []
+    write_line(mut items, "Name of item", 60, 70)
+    write_line(mut items, "Place it lives", 220, 70)
+    write_line(mut items, "Blue ink pen", 60, 140)
+    write_line(mut items, "On the desk", 220, 140)
+    write_line(mut items, "Red note book", 60, 210)
+    write_line(mut items, "In the drawer", 220, 210)
+    let rules = full_grid([50i64, 210, 370], [60i64, 130, 200, 270])
+    let expected = "Name of item|Place it lives/Blue ink pen|On the desk/Red note book|In the drawer"
+    assert(shown_rows(items.view_of(), rules.view_of()) == expected)
+}
+
+test "wrapped lines join inside their ruled cell" {
+    let items: Vec<Word> = []
+    write_line(mut items, "Item", 60, 70)
+    write_line(mut items, "Place", 220, 70)
+    write_line(mut items, "Blue ink", 60, 100)
+    write_line(mut items, "pen", 60, 110)
+    write_line(mut items, "On the", 220, 100)
+    write_line(mut items, "desk", 220, 110)
+    write_line(mut items, "Ruler", 60, 140)
+    write_line(mut items, "On the shelf", 220, 140)
+    write_line(mut items, "by the door", 220, 150)
+    let rules = full_grid([50i64, 210, 370], [60i64, 90, 130, 170])
+    let expected = "Item|Place/Blue ink pen|On the desk/Ruler|On the shelf by the door"
+    assert(shown_rows(items.view_of(), rules.view_of()) == expected)
+}
+
+test "sparse and numbered ruled rows keep their columns" {
+    let items: Vec<Word> = []
+    write_line(mut items, "1.", 60, 70)
+    write_line(mut items, "Open", 110, 70)
+    write_line(mut items, "2.", 60, 90)
+    write_line(mut items, "yes", 210, 90)
+    write_line(mut items, "3.", 60, 110)
+    let rules = full_grid([50i64, 100, 200, 300], [60i64, 80, 100, 120])
+    assert(shown_rows(items.view_of(), rules.view_of()) == "1.|Open|/2.||yes/3.||")
+}
+
+test "cells drawn as separate boxes form one table" {
+    let items = fruit_words()
+    for gap in 0i64..=6 {
+        let rules: Vec<Rect> = []
+        for left in [50i64, 212] {
+            for top in [65i64, 97] {
+                for rule in full_grid([left, left + 162 - gap], [top, top + 32 - gap]) {
+                    rules.push(rule)
+                }
+            }
+        }
+        assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27")
+    }
+}
+
+test "broken lines and thick bars form one table" {
+    let items = fruit_words()
+    let rules: Vec<Rect> = []
+    for y in [65i64, 95, 125] {
+        for step in 0i64..32 {
+            rules.push(flat_rule(50 + step * 10, 57 + step * 10, y))
+        }
+    }
+    for x in [50i64, 210, 370] {
+        rules.push(Rect { left: x * 1000 - 1000, top: 65000, right: x * 1000 + 1000, bottom: 125000 })
+    }
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27")
+}
+
+test "a grid without its outer border is a table" {
+    let items = fruit_words()
+    write_line(mut items, "Pears", 60, 137)
+    write_line(mut items, "7", 220, 137)
+    let rules = [flat_rule(50, 370, 95), flat_rule(50, 370, 125), tall_rule(210, 65, 155)]
+    assert(shown_rows(items.view_of(), rules) == "Item|Count/Apples|27/Pears|7")
+}
+
+test "a spanning cell fills only its first position" {
+    let items: Vec<Word> = []
+    write_line(mut items, "Fruit", 60, 80)
+    write_line(mut items, "Stock now", 160, 70)
+    write_line(mut items, "Shop", 160, 90)
+    write_line(mut items, "Store", 260, 90)
+    write_line(mut items, "Pear", 60, 110)
+    write_line(mut items, "3", 160, 110)
+    write_line(mut items, "4", 260, 110)
+    let rules = [
+        flat_rule(50, 350, 60), flat_rule(150, 350, 80), flat_rule(50, 350, 100), flat_rule(50, 350, 120),
+        tall_rule(50, 60, 120), tall_rule(150, 60, 120), tall_rule(250, 80, 120), tall_rule(350, 60, 120),
+    ]
+    assert(shown_rows(items.view_of(), rules) == "Fruit|Stock now|/|Shop|Store/Pear|3|4")
+}
+
+/// Two ruled rows, headings that span the table, then two more ruled rows.
+priv fn sectioned_words() -> Vec<Word> {
+    let items: Vec<Word> = []
+    write_line(mut items, "Item", 60, 66)
+    write_line(mut items, "Count", 220, 66)
+    write_line(mut items, "Pear", 60, 86)
+    write_line(mut items, "3", 220, 86)
+    write_line(mut items, "Dry goods", 60, 106)
+    write_line(mut items, "Rice", 60, 126)
+    write_line(mut items, "4", 220, 126)
+    write_line(mut items, "Oats", 60, 146)
+    write_line(mut items, "5", 220, 146)
+    return items
+}
+
+test "a section heading between ruled rows stays in the table" {
+    let items = sectioned_words()
+    let rules: Vec<Rect> = []
+    for y in [60i64, 80, 100, 120, 140, 160] {
+        rules.push(flat_rule(50, 370, y))
+    }
+    for x in [50i64, 210, 370] {
+        rules.push(tall_rule(x, 60, 100))
+        rules.push(tall_rule(x, 120, 160))
+    }
+    let expected = "Item|Count/Pear|3/Dry goods|/Rice|4/Oats|5"
+    assert(shown_rows(items.view_of(), rules.view_of()) == expected)
+    rules.push(tall_rule(50, 60, 160))
+    assert(shown_rows(items.view_of(), rules.view_of()) == expected)
+}
+
+test "two section headings in a row stay in the table" {
+    let items: Vec<Word> = []
+    write_line(mut items, "Item", 60, 66)
+    write_line(mut items, "Count", 220, 66)
+    write_line(mut items, "Dry goods", 60, 86)
+    write_line(mut items, "Grains here", 60, 106)
+    write_line(mut items, "Rice", 60, 126)
+    write_line(mut items, "4", 220, 126)
+    let rules: Vec<Rect> = []
+    for y in [60i64, 80, 100, 120, 140] {
+        rules.push(flat_rule(50, 370, y))
+    }
+    for x in [50i64, 210, 370] {
+        rules.push(tall_rule(x, 60, 80))
+        rules.push(tall_rule(x, 120, 140))
+    }
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Dry goods|/Grains here|/Rice|4")
+}
+
+test "a caption between two equal grids keeps them apart" {
+    let items = fruit_words()
+    write_line(mut items, "Second table", 60, 150)
+    write_line(mut items, "Item", 60, 192)
+    write_line(mut items, "Count", 220, 192)
+    write_line(mut items, "Plums", 60, 222)
+    write_line(mut items, "8", 220, 222)
+    let rules = full_grid([50i64, 210, 370], [65i64, 95, 125])
+    for rule in full_grid([50i64, 210, 370], [180i64, 210, 240]) {
+        rules.push(rule)
+    }
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27/Item|Count/Plums|8")
+    assert(markdown(items.view_of(), rules.view_of()).contains("\nSecond table\n"))
+}
+
+test "unruled body rows stay separate under a ruled header" {
+    let items: Vec<Word> = []
+    write_line(mut items, "Item", 60, 66)
+    write_line(mut items, "Count", 220, 66)
+    write_line(mut items, "Pear", 60, 86)
+    write_line(mut items, "3", 220, 86)
+    write_line(mut items, "Rice", 60, 100)
+    write_line(mut items, "4", 220, 100)
+    let rules = full_grid([50i64, 210, 370], [60i64, 80, 120])
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Pear|3/Rice|4")
+}

@@ -1,0 +1,105 @@
+namespace desktop
+
+/// Bare numbers in a desktop size field are decimal megabytes. KB and MB work
+/// in any letter case and take a fraction. An explicit B quantity stays whole.
+pub fn desktop_limit(text: str) -> Option<u64> {
+    let value = text.trim()
+    let size = value.len()
+    if size < 2 { return decimal_bytes(value, 6) }
+    let last = value.byte(size - 1)
+    if last != 66 && last != 98 { return decimal_bytes(value, 6) }
+    // Each cut follows a matched ASCII byte, so it is always a character boundary.
+    let prefix = value.byte(size - 2)
+    if prefix == 75 || prefix == 107 { return unit_bytes(value[0..size - 2], "KB", 3) }
+    if prefix == 77 || prefix == 109 { return unit_bytes(value[0..size - 2], "MB", 6) }
+    if last == 98 { return .None }
+    let number = value[0..size - 1].trim()
+    bloodypdf.parse_limit("$number B")
+}
+
+/// Thousands groups win over a decimal comma: `2,000 KB` is 2,000,000 bytes.
+priv fn unit_bytes(text: str, unit: str, max_places: u64) -> Option<u64> {
+    let number = text.trim()
+    // A leading zero before a comma is a decimal, never a thousands group.
+    if number.starts_with("0,") { return decimal_bytes(number, max_places) }
+    if bloodypdf.parse_limit("$number $unit") is .Some(bytes) { return .Some(bytes) }
+    decimal_bytes(number, max_places)
+}
+
+/// Shifts the decimal separator right by `max_places` digits, without rounding.
+priv fn decimal_bytes(value: str, max_places: u64) -> Option<u64> {
+    let digits: str = ""
+    let fraction = false
+    let places: u64 = 0
+    for i in 0..value.len() {
+        let ch = value.byte(i)
+        if ch == 46 || ch == 44 {
+            if fraction || digits.is_empty() { return .None }
+            fraction = true
+        } else {
+            if ch < 48 || ch > 57 { return .None }
+            if fraction {
+                places += 1
+                if places > max_places { return .None }
+            }
+            digits.push_byte(ch)
+        }
+    }
+    if digits.is_empty() || (fraction && places == 0) { return .None }
+    for i in places..max_places { digits.push("0") }
+    digits.push(" B")
+    bloodypdf.parse_limit(digits)
+}
+
+test "desktop target accepts megabytes or explicit decimal units" {
+    assert(desktop_limit("2") == .Some(2000000))
+    assert(desktop_limit("1.9") == .Some(1900000))
+    assert(desktop_limit(" 1,9 ") == .Some(1900000))
+    assert(desktop_limit("0.000001") == .Some(1))
+    assert(desktop_limit("500 KB") == .Some(500000))
+    assert(desktop_limit("2,000 KB") == .Some(2000000))
+    assert(desktop_limit("2MB") == .Some(2000000))
+}
+
+test "ambiguous malformed and excessively precise desktop targets fail closed" {
+    for item in ["0", "1.2.3", "1.2,3", "2.", "0.0000009", "-5", "1e3", "1T", "18446744073710"] {
+        assert(desktop_limit(item) is .None)
+    }
+}
+
+test "desktop units ignore case and accept spacing and fractions" {
+    for item in ["1.9MB", "1.9 mb", "1,9 Mb", " 1.900000  mB ", "1900 kb", "1,900 KB", "1900.000Kb", "1,900,000  B"] {
+        assert(desktop_limit(item) == .Some(1900000))
+    }
+    assert(desktop_limit("0,500 MB") == .Some(500000))
+    assert(desktop_limit("0,100 KB") == .Some(100))
+    assert(desktop_limit("0.001 KB") == .Some(1))
+    assert(desktop_limit("1,5 kb") == .Some(1500))
+    assert(desktop_limit("0.000001 MB") == .Some(1))
+}
+
+test "explicit units read a valid thousands group before a decimal comma" {
+    assert(desktop_limit("2,000 mb") == .Some(2000000000))
+    assert(desktop_limit("2.000 MB") == .Some(2000000))
+    assert(desktop_limit("2,0000 MB") == .Some(2000000))
+    assert(desktop_limit("2,000") == .Some(2000000))
+}
+
+test "malformed desktop units fail closed" {
+    for item in [
+        "", "B", "MB", " kb", "0 MB", "0.0 KB", "1.5 B", "1,5 B", "5 b", "2. MB", ".5 MB", ",5 KB",
+        "1.0001 KB", "1.0000001 MB", "1.2.3 MB", "1,234.5 KB", "1.234,5 KB", "1e3 KB", "-1 MB", "+1 MB",
+        "1 K B", "1 KB MB", "1 5 MB", "2 MiB", "2 GB", "é", "éB", "éMB", "2é MB",
+    ] {
+        assert(desktop_limit(item) is .None)
+    }
+}
+
+test "desktop units reject overflow without rounding" {
+    for item in ["18446744073709.551615 MB", "18446744073709551.615 kb", "18446744073709551615 B"] {
+        assert(desktop_limit(item) == .Some(std.u64.MAX))
+    }
+    for item in ["18446744073709.551616 MB", "18446744073709551.616 kb", "18446744073709551616 B", "18446744073710 MB"] {
+        assert(desktop_limit(item) is .None)
+    }
+}

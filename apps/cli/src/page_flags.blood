@@ -1,0 +1,112 @@
+namespace cli
+
+/// Shown when --rotate or --crop is given together with a PDF. Both keep changing photos only.
+priv const UNCHANGED_PAGES: str = "imported PDF pages are not changed by --rotate or --crop, use prepare --page-rotate or --page-crop"
+
+/// Flags that belong to the next input only.
+priv fn is_page_flag(text: str) -> bool {
+    return text == "--pages" || text == "--page-rotate" || text == "--page-crop"
+}
+
+/// Reads page flags in any order, each at most once, and the input that must follow them.
+/// Returns how many arguments were consumed, or zero for a usage error.
+priv fn read_paged_source(mut options: Options, args: [str], start: u64) -> u64 {
+    let selection: Option<str> = .None
+    let view = bloodypdf.PageView {}
+    let i = start
+    while i < args.len() && is_page_flag(args[i]) {
+        if args.len() - i < 2 || !is_value(args[i + 1]) { return 0 }
+        let value = args[i + 1].clone()
+        if args[i] == "--pages" {
+            if selection.is_some() { return 0 }
+            selection = .Some(value)
+        } else if args[i] == "--page-rotate" {
+            if view.turns != 0 { return 0 }
+            view.turns = bloodypdf.parse_turns(value) ?? return 0
+            // No turn is the default, so 0 is not a choice here.
+            if view.turns == 0 { return 0 }
+        } else {
+            if view.crop.is_some() { return 0 }
+            view.crop = .Some(bloodypdf.parse_crop(value) ?? return 0)
+        }
+        i += 2
+    }
+    if i >= args.len() || !add_source(mut options, args[i], selection, view, false) { return 0 }
+    return i + 1 - start
+}
+
+/// Tells whether --rotate or --crop was given although an input is not a photo.
+priv fn leaves_pages_unchanged(settings: bloodypdf.PhotoSettings, sources: [bloodypdf.Source]) -> bool {
+    if settings.turns == 0 && settings.crop is .None { return false }
+    for i in 0..sources.len() {
+        if !bloodypdf.is_photo(sources[i].bytes.view_of()) { return true }
+    }
+    return false
+}
+
+/// Describes the inputs as `name pages turns x,y,width,height`, or "rejected".
+priv fn page_flags_of(flags: [str]) -> str {
+    let args: Vec<str> = ["prepare"]
+    for i in 0..flags.len() { args.push(flags[i].clone()) }
+    args.push("--output")
+    args.push("o.pdf")
+    let .Some(options) = parse_args(args.view_of()) else { return "rejected" }
+    let inputs: Vec<str> = []
+    for i in 0..options.inputs.len() {
+        let input = options.inputs[i]
+        let pages = input.selection.clone() ?? "all"
+        let area = "whole"
+        if input.view.crop is .Some(crop) { area = "${crop.x},${crop.y},${crop.width},${crop.height}" }
+        inputs.push("${input.name} $pages ${input.view.turns} $area")
+    }
+    return std.text.join(inputs, "; ")
+}
+
+test "page flags apply to the next input only" {
+    assert(page_flags_of(["--page-rotate", "90", "a.pdf", "b.pdf"]) == "a.pdf all 1 whole; b.pdf all 0 whole")
+    assert(page_flags_of(["a.jpg", "--page-crop", "1,2,3,4", "b.jpg"]) == "a.jpg all 0 whole; b.jpg all 0 1,2,3,4")
+    assert(page_flags_of([
+        "--pages", "2", "--page-rotate", "180", "a.pdf", "--page-rotate", "270", "--pages", "5", "a.pdf",
+    ]) == "a.pdf 2 2 whole; a.pdf 5 3 whole")
+}
+
+test "page flags keep their order free" {
+    let expected = "a.pdf 2-3 1 0,0,9,8"
+    assert(page_flags_of(["--pages", "2-3", "--page-rotate", "90", "--page-crop", "0,0,9,8", "a.pdf"]) == expected)
+    assert(page_flags_of(["--page-crop", "0,0,9,8", "--pages", "2-3", "--page-rotate", "90", "a.pdf"]) == expected)
+    assert(page_flags_of(["--page-rotate", "90", "--page-crop", "0,0,9,8", "--pages", "2-3", "a.pdf"]) == expected)
+}
+
+test "page flags need one valid value each and an input" {
+    assert(page_flags_of(["a.pdf", "--page-rotate", "90"]) == "rejected")
+    assert(page_flags_of(["--page-rotate", "90", "--json", "a.pdf"]) == "rejected")
+    assert(page_flags_of(["--page-rotate", "90", "--pages", "1", "--page-rotate", "90", "a.pdf"]) == "rejected")
+    assert(page_flags_of(["--page-crop", "0,0,1,1", "--page-crop", "0,0,1,1", "a.pdf"]) == "rejected")
+    assert(page_flags_of(["--pages", "1", "--pages", "1", "a.pdf"]) == "rejected")
+    let turns: Vec<str> = ["0", "45", "-90", "360", "", "90.0"]
+    for i in 0..turns.len() { assert(page_flags_of(["--page-rotate", turns[i].clone(), "a.pdf"]) == "rejected") }
+    let areas: Vec<str> = ["1,2,3", "1,2,3,4,5", "1,2,0,4", "1,2,3,0", "-1,0,1,1", "1.5,0,1,1", "0,0,4294967296,1"]
+    for i in 0..areas.len() { assert(page_flags_of(["--page-crop", areas[i].clone(), "a.pdf"]) == "rejected") }
+}
+
+test "page flags stay out of split and settings" {
+    assert(rejects(["split", "--page-rotate", "90", "a.pdf", "--before", "2", "--output-dir", "o"]))
+    assert(rejects(["split", "a.pdf", "--before", "2", "--output-dir", "o", "--page-rotate", "90"]))
+    assert(!valid_settings(["--page-rotate", "90"]))
+    assert(!valid_settings(["--page-crop", "0,0,1,1"]))
+}
+
+test "only photo turns and crops leave imported pages unchanged" {
+    let photo: Vec<bloodypdf.Source> = [bloodypdf.Source { name: "a.jpg", bytes: [0xFF, 0xD8, 0xFF] }]
+    let mixed: Vec<bloodypdf.Source> = [
+        bloodypdf.Source { name: "a.jpg", bytes: [0xFF, 0xD8, 0xFF] },
+        bloodypdf.Source { name: "a.pdf", bytes: std.bytes.of_str("%PDF-1.4") },
+    ]
+    let plain = bloodypdf.PhotoSettings {}
+    let turned = bloodypdf.PhotoSettings { turns: 1 }
+    let cropped = bloodypdf.PhotoSettings { crop: .Some(bloodypdf.CropRect { x: 0, y: 0, width: 1, height: 1 }) }
+    assert(!leaves_pages_unchanged(plain, mixed.view_of()))
+    assert(leaves_pages_unchanged(turned, mixed.view_of()))
+    assert(leaves_pages_unchanged(cropped, mixed.view_of()))
+    assert(!leaves_pages_unchanged(turned, photo.view_of()))
+}

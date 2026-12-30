@@ -1,0 +1,106 @@
+namespace layers
+
+/// Deepest accepted nesting of a visibility expression.
+priv const MAX_LAYER_EXPRESSION: u64 = 32
+
+/// A shared subexpression costs the same work each time it occurs. Reuse its
+/// result only at the same depth so that nesting limits still apply.
+@derive(Copy)
+priv struct ExpressionResult {
+    priv depth: u64,
+    priv work: u64,
+    priv shown: bool,
+}
+
+/// Tells whether content that belongs to `place` is shown. Anything other than
+/// a listed group or a membership dictionary does not control visibility.
+priv fn is_shown(data: [u8], mut source: Source, mut layers: Layers, place: Place) -> bool fails { pdf.Error } {
+    if group_state(layers, place) is .Some(state) { return state }
+    if !is_dict(source, place) { return true }
+    if layers.decided.lookup(place.id) is .Some(known) { return known }
+    let shown = true
+    if entry_is(data, mut source, place, "Type", "OCMD")? {
+        shown = membership(data, mut source, layers, place)?
+    }
+    layers.decided.insert(place.id, shown)
+    return shown
+}
+
+priv fn group_state(layers: Layers, place: Place) -> Option<bool> {
+    let .Some(number) = number_of(place) else { return .None }
+    return layers.states.lookup(number)
+}
+
+/// Evaluates a membership dictionary. An expression replaces the policy.
+/// Without any group the dictionary has no effect.
+priv fn membership(data: [u8], mut source: Source, layers: Layers, place: Place) -> bool fails { pdf.Error } {
+    let expression = lookup(data, mut source, place, "VE")?
+    if expression is .Some(array) {
+        let results: Map<pdf.ObjId, ExpressionResult> = Map.new()
+        return evaluate(data, mut source, layers, array, 0, mut results)?
+    }
+
+    let found = lookup(data, mut source, place, "OCGs")?
+    let .Some(list) = found else { return true }
+    let groups: Vec<Place> = [list]
+    if !is_dict(source, list) { groups = members(data, mut source, .Some(list))? }
+    let on: u64 = 0
+    let off: u64 = 0
+    for group in groups {
+        if !is_dict(source, group) { continue }
+        if group_state(layers, group) ?? true { on += 1 } else { off += 1 }
+    }
+    if on + off == 0 { return true }
+
+    let policy = lookup(data, mut source, place, "P")?
+    let .Some(name) = policy else { return on > 0 }
+    if is_word(data, source, name, "AnyOn") { return on > 0 }
+    if is_word(data, source, name, "AllOn") { return off == 0 }
+    if is_word(data, source, name, "AnyOff") { return off > 0 }
+    if is_word(data, source, name, "AllOff") { return on == 0 }
+    fail .Unsupported { what: "layer policy" }
+}
+
+/// Evaluates `[/Not x]`, `[/And x ...]` or `[/Or x ...]`, where each operand is
+/// a group or another expression. Shared operands count as work every time.
+priv fn evaluate(
+    data: [u8],
+    mut source: Source,
+    layers: Layers,
+    array: Place,
+    depth: u64,
+    mut results: Map<pdf.ObjId, ExpressionResult>,
+) -> bool fails { pdf.Error } {
+    if depth >= MAX_LAYER_EXPRESSION { fail .DepthLimitExceeded }
+    if results.lookup(array.id) is .Some(known) {
+        if known.depth == depth {
+            charge(mut source, known.work)?
+            return known.shown
+        }
+    }
+    let start = source.work
+    let items = members(data, mut source, .Some(array))?
+    if items.len() < 2 { fail .Unsupported { what: "layer expression" } }
+    let is_not = is_word(data, source, items[0], "Not")
+    let is_and = is_word(data, source, items[0], "And")
+    let is_or = is_word(data, source, items[0], "Or")
+    if !is_not && !is_and && !is_or { fail .Unsupported { what: "layer expression" } }
+    if is_not && items.len() != 2 { fail .Unsupported { what: "layer expression" } }
+
+    let all = true
+    let any = false
+    for i in 1..items.len() {
+        let value = if is_dict(source, items[i]) {
+            group_state(layers, items[i]) ?? true
+        } else {
+            evaluate(data, mut source, layers, items[i], depth + 1, mut results)?
+        }
+        all = all && value
+        any = any || value
+    }
+    let shown = if is_not { !any } else if is_and { all } else { any }
+    if results.len() < 4096 {
+        results.insert(array.id, ExpressionResult { depth, work: source.work - start, shown })
+    }
+    return shown
+}

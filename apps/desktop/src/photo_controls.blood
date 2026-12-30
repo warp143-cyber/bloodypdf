@@ -1,0 +1,296 @@
+namespace desktop
+
+/// Each sheet refers to original assets by ID. A move or duplicate operates
+/// on the sheet, and returning to one-up recovers both original images.
+@derive(Copy)
+priv struct PhotoPair {
+    left: u64
+    right: u64
+}
+
+/// Apply only a complete, validated dialog event. The command line and the
+/// native editors share one set of units, defaults and validation rules.
+priv fn photo_settings(text: str) -> Option<bloodypdf.PhotoSettings> {
+    if text.is_empty() { return .Some(bloodypdf.PhotoSettings {}) }
+    if text.len() > 2048 { return .None }
+    let fields = text.split("\t")
+    let flags = bloodypdf.PhotoFlags {}
+    let at: u64 = 0
+    while at < fields.len() {
+        let key = fields[at].clone()
+        let n = bloodypdf.photo_flag_arity(key) ?? return .None
+        if at + n >= fields.len() { return .None }
+        let value = if n == 0 { "" } else { fields[at + 1].clone() }
+        if !bloodypdf.set_photo_flag(mut flags, key, value) { return .None }
+        at += 1 + n
+    }
+    .Some(flags.settings)
+}
+
+/// True when the current order still shows a photo. Deleted pages do not count.
+priv fn has_visible_photo(doc: Document) -> bool {
+    let order = history_order(doc.history)
+    for i in 0..order.len() {
+        if doc.pages[order[i]].is_photo { return true }
+    }
+    false
+}
+
+/// The status followed by each shared photo warning. Returns .None when the
+/// settings carry no warning or no photo remains in the document.
+priv fn warned_status(doc: Document, status: str) -> Option<str> {
+    let settings = photo_settings(doc.history.photo_options) ?? return .None
+    let warnings = bloodypdf.photo_warnings(settings)
+    if warnings.is_empty() || !has_visible_photo(doc) { return .None }
+    let text = status.clone()
+    for i in 0..warnings.len() {
+        text.push("    ")
+        text.push(warnings[i])
+    }
+    .Some(text)
+}
+
+/// Offer a lower sample density only when a photo remains and the setting can be reduced.
+priv fn can_lower_dpi(doc: Document) -> bool {
+    let settings = photo_settings(doc.history.photo_options) ?? return false
+    if settings.dpi is .Some(value) && value <= 1 { return false }
+    if settings.layout.is_none() && settings.per_sheet == 1 && settings.source_dpi <= 1 { return false }
+    has_visible_photo(doc)
+}
+
+priv fn pair_id(mut doc: Document, left: u64, right: u64) -> u64 {
+    for i in 0..doc.pages.len() {
+        if doc.pages[i].pair is .Some(parts) {
+            if parts.left == left && parts.right == right { return i }
+        }
+    }
+    let id = doc.pages.len()
+    let source = doc.pages[left].source
+    doc.pages.push(DocumentPage {
+        source, number: 1, is_photo: true, pair: .Some(PhotoPair { left, right })
+    })
+    id
+}
+
+priv fn regroup(mut doc: Document, order: [u64], per_sheet: u32) -> Vec<u64> {
+    let flat: Vec<u64> = Vec.new()
+    for i in 0..order.len() {
+        if doc.pages[order[i]].pair is .Some(parts) {
+            flat.push(parts.left)
+            flat.push(parts.right)
+        } else {
+            flat.push(order[i])
+        }
+    }
+    if per_sheet == 1 { return flat }
+    let sheets: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < flat.len() {
+        let left = flat[i]
+        i += 1
+        if can_pair(doc.pages[left]) && i < flat.len() && can_pair(doc.pages[flat[i]]) {
+            sheets.push(pair_id(mut doc, left, flat[i]))
+            i += 1
+        } else {
+            sheets.push(left)
+        }
+    }
+    sheets
+}
+
+/// Adds an imported page without changing the earlier sheets. Under two-up, a
+/// photo joins the last sheet when that sheet holds a single photo.
+priv fn append_page(mut doc: Document, mut order: Vec<u64>, id: u64, per_sheet: u32) {
+    if per_sheet != 1 && doc.pages[id].is_photo && order.len() > 0 {
+        let last = order.len() - 1
+        let left = order[last]
+        if can_pair(doc.pages[left]) {
+            let sheet = pair_id(mut doc, left, id)
+            order[last] = sheet
+            return
+        }
+    }
+    order.push(id)
+}
+
+/// A pair holds two assets. A single photo or a PDF page counts as one.
+priv fn asset_count(doc: Document, id: u64) -> u64 {
+    if doc.pages[id].pair is .Some(_) { 2 } else { 1 }
+}
+
+/// Flattened position of the first asset on the selected page. A selection past
+/// the end means the last page. An empty order gives 0.
+priv fn asset_offset(doc: Document, order: [u64], selected: u64) -> u64 {
+    if order.len() == 0 { return 0 }
+    let page = if selected < order.len() { selected } else { order.len() - 1 }
+    let offset: u64 = 0
+    for i in 0..page { offset += asset_count(doc, order[i]) }
+    offset
+}
+
+/// Index of the page that contains a flattened position. A position past the
+/// end means the last page. An empty order gives 0.
+priv fn sheet_at(doc: Document, order: [u64], offset: u64) -> u64 {
+    if order.len() == 0 { return 0 }
+    let end: u64 = 0
+    for i in 0..order.len() {
+        end += asset_count(doc, order[i])
+        if offset < end { return i }
+    }
+    order.len() - 1
+}
+
+priv fn add_photo(mut doc: Document) -> bool {
+    let bytes = sample_png()
+    let reason = append_source(mut doc, "photo.png", move bytes)
+    reason is .None
+}
+
+// Page ids: a = 0, b = 1, [ab] = 2, c = 3, d = 4, [cd] = 5, e = 6.
+// The last sheet is moved to the front, giving [e][ab][cd].
+priv fn moved_two_up() -> Document {
+    let doc = new_document()
+    doc.history.photo_options = "--per-sheet\t2"
+    for i in 0..5 { assert(add_photo(mut doc)) }
+    assert(has_order(doc.history, [2, 5, 6]))
+    assert(history_move(mut doc.history, 2, 0))
+    assert(has_order(doc.history, [6, 2, 5]))
+    doc
+}
+
+test "adding a PDF keeps moved two-up sheets" {
+    let doc = moved_two_up()
+    assert(add_sample(mut doc, "S.pdf", 2))
+    assert(has_order(doc.history, [6, 2, 5, 7, 8]))
+    assert(doc.history.photo_options == "--per-sheet\t2")
+    let runs = document_runs(doc)
+    assert(runs.len() == 6)
+    // Sources follow the import order: a = 0, b = 1, c = 2, d = 3, e = 4, S = 5.
+    assert(has_run(runs[0], 4, "photo") && runs[0].single_sheet)
+    assert(has_run(runs[1], 0, "photo") && has_run(runs[2], 1, "photo"))
+    assert(has_run(runs[3], 2, "photo") && has_run(runs[4], 3, "photo"))
+    assert(has_run(runs[5], 5, "1,2"))
+    // A photo never pairs across the PDF. The next one completes the new sheet.
+    assert(add_photo(mut doc))
+    assert(has_order(doc.history, [6, 2, 5, 7, 8, 9]))
+    assert(add_photo(mut doc))
+    assert(has_order(doc.history, [6, 2, 5, 7, 8, 11]))
+}
+
+test "a new photo pairs only with a trailing single photo" {
+    let doc = moved_two_up()
+    assert(add_photo(mut doc))
+    assert(has_order(doc.history, [6, 2, 5, 7]))
+    assert(history_duplicate(mut doc.history, 3))
+    assert(add_photo(mut doc))
+    assert(has_order(doc.history, [6, 2, 5, 7, 9]))
+    let .Some(parts) = doc.pages[9].pair else {
+        assert(false)
+        return
+    }
+    assert(parts.left == 7 && parts.right == 8)
+}
+
+test "one-up imports never pair photos" {
+    let doc = new_document()
+    assert(add_photo(mut doc) && add_photo(mut doc))
+    assert(has_order(doc.history, [0, 1]))
+    assert(doc.pages.len() == 2)
+}
+
+test "selection maps between sheets and assets" {
+    let doc = moved_two_up()
+    assert(add_sample(mut doc, "S.pdf", 1))
+    // [e][ab][ab][S][cd] with one sheet repeated.
+    let order: Vec<u64> = [6, 2, 2, 7, 5]
+    let starts: Vec<u64> = [0, 1, 3, 5, 6]
+    for i in 0..order.len() {
+        assert(asset_offset(doc, order.view_of(), i) == starts[i])
+        assert(sheet_at(doc, order.view_of(), starts[i]) == i)
+    }
+    // The right slot belongs to the same sheet as the left slot.
+    assert(sheet_at(doc, order.view_of(), 2) == 1)
+    assert(sheet_at(doc, order.view_of(), 4) == 2)
+    assert(sheet_at(doc, order.view_of(), 7) == 4)
+    let flat = regroup(mut doc, order.view_of(), 1)
+    assert(flat.len() == 8)
+    for i in 0..flat.len() { assert(asset_offset(doc, flat.view_of(), i) == i) }
+}
+
+test "selection mapping clamps and accepts an empty order" {
+    let doc = moved_two_up()
+    let order = history_order(doc.history)
+    assert(asset_offset(doc, order.view_of(), 3) == 3)
+    assert(asset_offset(doc, order.view_of(), std.u64.MAX) == 3)
+    assert(sheet_at(doc, order.view_of(), 5) == 2)
+    assert(sheet_at(doc, order.view_of(), std.u64.MAX) == 2)
+    assert(asset_offset(doc, [], 4) == 0)
+    assert(sheet_at(doc, [], 4) == 0)
+}
+
+test "photo dialog refuses partial settings and keeps crop coordinates" {
+    assert(photo_settings("--paper\tA4\t--dpi") is .None)
+    assert(photo_settings("--dpi\t0") is .None)
+    let settings = photo_settings("--rotate\t90\t--crop\t1,2,30,40") ?? bloodypdf.PhotoSettings {}
+    assert(settings.turns == 1)
+    let crop = settings.crop ?? bloodypdf.CropRect { x: 0, y: 0, width: 0, height: 0 }
+    assert(crop.x == 1 && crop.y == 2 && crop.width == 30 && crop.height == 40)
+}
+
+test "status shows each shared warning once" {
+    let doc = new_document()
+    assert(add_photo(mut doc))
+    assert(warned_status(doc, "Saved") is .None)
+    doc.history.photo_options = "--preset\tlossy\t--grayscale"
+    let before = warned_status(doc, "original 3 B") ?? ""
+    assert(before == "original 3 B    Detail may be lost")
+    // Every update starts from the plain status, so repeats never accumulate.
+    let after = warned_status(doc, "Saved    original 3 B") ?? ""
+    assert(after == "Saved    original 3 B    Detail may be lost")
+    let failed = warned_status(doc, "Could not save copy.pdf (write_failed)") ?? ""
+    assert(failed == "Could not save copy.pdf (write_failed)    Detail may be lost")
+    doc.history.photo_options = "--preset\tlossless"
+    assert(warned_status(doc, "Saved") is .None)
+    doc.history.photo_options = "--grayscale\t--dpi\t150"
+    assert(warned_status(doc, "Saved") is .None)
+}
+
+test "photo warning follows the photos in the current order" {
+    let doc = new_document()
+    assert(warned_status(doc, "Ready") is .None)
+    assert(add_photo(mut doc))
+    assert(add_sample(mut doc, "S.pdf", 1))
+    let order = history_order(doc.history)
+    assert(history_layout(mut doc.history, order.view_of(), "--preset\tlossy"))
+    let warned = "Ready    Detail may be lost"
+    assert((warned_status(doc, "Ready") ?? "") == warned)
+    // Only the PDF page remains. The preset is still lossy.
+    assert(history_delete(mut doc.history, 0))
+    assert(has_order(doc.history, [1]))
+    assert(doc.history.photo_options == "--preset\tlossy")
+    assert(warned_status(doc, "Ready") is .None && !can_lower_dpi(doc))
+    assert(history_undo(mut doc.history))
+    assert((warned_status(doc, "Ready") ?? "") == warned && can_lower_dpi(doc))
+    assert(history_redo(mut doc.history))
+    assert(warned_status(doc, "Ready") is .None)
+    // An empty document has no warning either.
+    assert(history_delete(mut doc.history, 0))
+    assert(history_count(doc.history) == 0)
+    assert(warned_status(doc, "Ready") is .None)
+    assert(history_undo(mut doc.history))
+    assert(warned_status(doc, "Ready") is .None)
+    assert(history_undo(mut doc.history))
+    assert((warned_status(doc, "Ready") ?? "") == warned)
+}
+
+test "undo clears the warning and redo restores it" {
+    let doc = new_document()
+    assert(add_photo(mut doc))
+    let order = history_order(doc.history)
+    assert(history_layout(mut doc.history, order.view_of(), "--preset\tlossy"))
+    assert((warned_status(doc, "Ready") ?? "") == "Ready    Detail may be lost")
+    assert(history_undo(mut doc.history))
+    assert(warned_status(doc, "Ready") is .None)
+    assert(history_redo(mut doc.history))
+    assert((warned_status(doc, "Ready") ?? "") == "Ready    Detail may be lost")
+}

@@ -1,0 +1,156 @@
+namespace cli
+
+// JSON replies for `--json`. Each function returns one object with no trailing newline.
+
+/// Exit 0. `size` is the measured length of the finished file. No limit encodes as null.
+/// `warnings` keep their order and encode as an array of strings.
+pub fn saved_json(path: str, count: u64, size: u64, limit: Option<u64>, warnings: [str]) -> str {
+    let out: str = "{\"outcome\":\"saved\",\"path\":"
+    push_quoted(mut out, path)
+    out.push(",\"page_count\":")
+    out.push("$count")
+    out.push(",\"actual_bytes\":")
+    out.push("$size")
+    out.push(",\"limit_bytes\":")
+    if limit is .Some(bytes) {
+        out.push("$bytes")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"warnings\":[")
+    for i in 0..warnings.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, warnings[i])
+    }
+    out.push("]}")
+    out
+}
+
+/// Exit 2. `size` is the best attempted size.
+pub fn miss_json(size: u64, limit: u64) -> str {
+    let out: str = "{\"outcome\":\"limit_missed\",\"actual_bytes\":"
+    out.push("$size")
+    out.push(",\"limit_bytes\":")
+    out.push("$limit")
+    out.push("}")
+    out
+}
+
+/// Exit 3 for `invalid_input`, exit 4 for `output_error`.
+pub fn error_json(outcome: str, reason: str, path: str) -> str {
+    let out: str = "{\"outcome\":"
+    push_quoted(mut out, outcome)
+    out.push(",\"reason\":")
+    push_quoted(mut out, reason)
+    out.push(",\"path\":")
+    push_quoted(mut out, path)
+    out.push("}")
+    out
+}
+
+/// Escaped bytes are all ASCII, so every slice falls on a UTF-8 boundary.
+priv fn push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if needs_escape(b) {
+            out.push(text[start..i])
+            push_escape(mut out, b)
+            start = i + 1
+        }
+    }
+    out.push(text[start..text.len()])
+    out.push("\"")
+}
+
+priv fn needs_escape(b: u8) -> bool {
+    b < 32 || b == 34 || b == 92 || b == 127
+}
+
+priv fn push_escape(mut out: str, b: u8) {
+    match b {
+        34 => out.push("\\\"")
+        92 => out.push("\\\\")
+        8 => out.push("\\b")
+        9 => out.push("\\t")
+        10 => out.push("\\n")
+        12 => out.push("\\f")
+        13 => out.push("\\r")
+        _ => {
+            let digits = "0123456789abcdef"
+            let high = b.to_u64() / 16
+            let low = b.to_u64() % 16
+            out.push("\\u00")
+            out.push(digits[high..high + 1])
+            out.push(digits[low..low + 1])
+        }
+    }
+}
+
+priv fn escaped_byte(b: u8) -> str {
+    let out: str = ""
+    push_escape(mut out, b)
+    out
+}
+
+test "saved reply has exact keys" {
+    let got = saved_json("upload copy.pdf", 5, 1999999, .Some(2000000), [])
+    assert(got == "{\"outcome\":\"saved\",\"path\":\"upload copy.pdf\",\"page_count\":5,\"actual_bytes\":1999999,\"limit_bytes\":2000000,\"warnings\":[]}")
+}
+
+test "saved reply without limit uses null" {
+    let got = saved_json("a.pdf", 1, 0, .None, [])
+    assert(got == "{\"outcome\":\"saved\",\"path\":\"a.pdf\",\"page_count\":1,\"actual_bytes\":0,\"limit_bytes\":null,\"warnings\":[]}")
+}
+
+test "saved reply carries one warning" {
+    let got = saved_json("a.pdf", 1, 9, .None, ["Detail may be lost"])
+    assert(got == "{\"outcome\":\"saved\",\"path\":\"a.pdf\",\"page_count\":1,\"actual_bytes\":9,\"limit_bytes\":null,\"warnings\":[\"Detail may be lost\"]}")
+}
+
+test "saved reply orders and escapes several warnings" {
+    let got = saved_json("a.pdf", 1, 9, .None, ["Detail may be lost", "a\"b\\c\nd", "é"])
+    assert(got == "{\"outcome\":\"saved\",\"path\":\"a.pdf\",\"page_count\":1,\"actual_bytes\":9,\"limit_bytes\":null,\"warnings\":[\"Detail may be lost\",\"a\\\"b\\\\c\\nd\",\"é\"]}")
+}
+
+test "miss reply has exact keys" {
+    let got = miss_json(48211, 1000)
+    assert(got == "{\"outcome\":\"limit_missed\",\"actual_bytes\":48211,\"limit_bytes\":1000}")
+}
+
+test "error replies name reason and path" {
+    let missing = error_json("invalid_input", "file_missing", "absent.pdf")
+    assert(missing == "{\"outcome\":\"invalid_input\",\"reason\":\"file_missing\",\"path\":\"absent.pdf\"}")
+    let failed = error_json("output_error", "write_failed", "out.pdf")
+    assert(failed == "{\"outcome\":\"output_error\",\"reason\":\"write_failed\",\"path\":\"out.pdf\"}")
+}
+
+test "paths escape quotes backslashes and newlines" {
+    let got = error_json("invalid_input", "file_missing", "\"a\\b\n\"")
+    assert(got == "{\"outcome\":\"invalid_input\",\"reason\":\"file_missing\",\"path\":\"\\\"a\\\\b\\n\\\"\"}")
+}
+
+test "paths preserve utf8 around escapes" {
+    let got = error_json("invalid_input", "file_missing", "é\"日本🙂")
+    assert(got == "{\"outcome\":\"invalid_input\",\"reason\":\"file_missing\",\"path\":\"é\\\"日本🙂\"}")
+}
+
+test "control bytes have json escapes" {
+    assert(escaped_byte(0) == "\\u0000")
+    assert(escaped_byte(8) == "\\b")
+    assert(escaped_byte(9) == "\\t")
+    assert(escaped_byte(12) == "\\f")
+    assert(escaped_byte(13) == "\\r")
+    assert(escaped_byte(31) == "\\u001f")
+    assert(escaped_byte(127) == "\\u007f")
+}
+
+test "every control byte needs escape" {
+    for b in 0..32 {
+        assert(needs_escape(b.to_u8()))
+    }
+    assert(needs_escape(127))
+    assert(!needs_escape(32))
+    assert(!needs_escape(195))
+}

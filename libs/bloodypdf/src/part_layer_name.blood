@@ -1,0 +1,213 @@
+namespace bloodypdf
+
+/// Longest generated layer name in UTF-16 bytes, counting the byte order mark.
+priv const MAX_LAYER_NAME_BYTES: u64 = 1024
+
+/// Highest number that may be added to a repeated layer name.
+priv const MAX_LAYER_NAME_SERIAL: u64 = 65536
+
+/// Replaces the name of one generated layer group and keeps its other entries.
+/// The new body is built from `data`, so it supersedes an earlier edit of `num`.
+/// Stores nothing on failure.
+priv fn rename_layer(
+    data: [u8],
+    mut doc: pdf.Doc,
+    num: u32,
+    name: str,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    check_layer_name(name)?
+    // This also rejects a group whose current name is missing or not a string.
+    let current = read_layer_name(data, mut doc, num)?
+    if current.is_none() {
+        fail .InvalidObject { obj_num: num.to_u64(), at: 0 }
+    }
+    let group = pdf.get_obj(data, mut doc, num)?
+    layer_source_check_key(data, doc, group, "Name")?
+    let body = renamed_layer_body(data, doc, group, name)?
+    put_body(mut edits, num.to_u64(), move body)?
+}
+
+/// Returns `name` on its first use and a numbered variant on each later use.
+/// `serials` holds the last number given to each name and starts empty.
+/// `reserved` must hold every source name, so that no variant can equal one.
+priv fn unique_layer_name(name: str, mut serials: Map<str, u64>, reserved: Set<str>) -> str fails { pdf.Error } {
+    let .Some(last) = serials.lookup(name) else {
+        serials.insert(name.clone(), 1)
+        return name.clone()
+    }
+    let serial = last + 1
+    while serial <= MAX_LAYER_NAME_SERIAL {
+        let candidate = "$name (${serial})"
+        if !reserved.contains(candidate) {
+            serials.insert(name.clone(), serial)
+            return candidate
+        }
+        serial += 1
+    }
+    fail .LimitExceeded { what: "repeated layer names" }
+}
+
+priv fn check_layer_name(name: str) fails { pdf.Error } {
+    let size: u64 = 2
+    for c in name.chars() {
+        let width: u64 = if c.to_u64() < 0x10000 { 2 } else { 4 }
+        size += width
+        if size > MAX_LAYER_NAME_BYTES {
+            fail .LimitExceeded { what: "layer name" }
+        }
+    }
+}
+
+/// Writes the group with `name` in place of its current name.
+priv fn renamed_layer_body(data: [u8], doc: pdf.Doc, group: pdf.ObjId, name: str) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, group) else {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    let name_key = std.bytes.of_str("Name")
+    let entries = doc.arena.entries()
+    let out = std.bytes.Bytes.new()
+    part_value_text(mut out, "<<")?
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        let key = entries[at].key
+        part_value_text(mut out, " ")?
+        copy_key(mut out, data, doc, key)?
+        part_value_text(mut out, " ")?
+        if pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), key, name_key.view_of()) {
+            write_utf16(mut out, name)?
+        } else {
+            copy_value(mut out, data, doc, entries[at].val)?
+        }
+    }
+    part_value_text(mut out, " >>")?
+    return out.into_vec()
+}
+
+/// Renames object 4 of a sample document and returns its new body.
+priv fn layer_name_renamed(group: str, name: str) -> str fails { pdf.Error } {
+    let bytes = inventory_fixture("", "", [group.clone()], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    rename_layer(bytes.view_of(), mut doc, 4, name, mut edits)?
+    if edits.replacements.get_view(4) is .Some(body) {
+        return std.text.from_utf8_slice(body.view_of()) ?? "not text"
+    }
+    return "not stored"
+}
+
+priv fn layer_name_outcome(group: str, name: str) -> str {
+    return match (try layer_name_renamed(group, name)) {
+        .Ok(_) => "renamed",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn layer_name_unique_outcome(name: str, mut serials: Map<str, u64>, reserved: Set<str>) -> str {
+    return match (try unique_layer_name(name, mut serials, reserved)) {
+        .Ok(text) => text,
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn layer_name_repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(text)
+    }
+    return out
+}
+
+test "layer rename replaces the name and keeps other entries" {
+    let group = "<< /Type /OCG /Name (A) /Intent [/View /Design] /A#20B 3 0 R /Usage << /Name (Kept) >> >>"
+    let expected = "<< /Type /OCG /Name <FEFF00C9D83DDE00> /Intent [/View /Design] /A#20B 3 0 R /Usage << /Name <4B657074> >> >>"
+    assert(layer_name_renamed(group, "É😀")? == expected)
+}
+
+test "layer rename replaces an indirect name" {
+    let bytes = inventory_fixture("", "", ["<< /Name 5 0 R /Type /OCG >>", "(A)"], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    rename_layer(bytes.view_of(), mut doc, 4, "B", mut edits)?
+    let stored = if edits.replacements.get_view(4) is .Some(found) {
+        std.text.from_utf8_slice(found.view_of()) ?? "not text"
+    } else {
+        "not stored"
+    }
+    assert(stored == "<< /Name <FEFF0042> /Type /OCG >>")
+}
+
+test "layer rename writes a readable group" {
+    let body = layer_name_renamed("<< /Type /OCG /Name (Plan) >>", "Plan (2)")?
+    let bytes = inventory_fixture("", "", [body], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let name = read_layer_name(bytes.view_of(), mut doc, 4)?
+    assert(is_text(name, "Plan (2)"))
+}
+
+test "layer rename rejects malformed groups" {
+    assert(layer_name_outcome("<< /Type /OCG /Name (A) >>", "B") == "renamed")
+    assert(layer_name_outcome("<< /Type /OCG >>", "B") == "unsupported")
+    assert(layer_name_outcome("<< /Type /OCG /Name /A >>", "B") == "unsupported")
+    assert(layer_name_outcome("<< /Type /OCG /Name null >>", "B") == "unsupported")
+    assert(layer_name_outcome("<< /Type /OCG /Name 99 0 R >>", "B") == "unsupported")
+    assert(layer_name_outcome("<< /Type /OCG /Name (A) /Name (C) >>", "B") == "unsupported")
+    assert(layer_name_outcome("<< /Type /OCMD /Name (A) >>", "B") == "object")
+    assert(layer_name_outcome("<< /Name (A) >>", "B") == "object")
+    assert(layer_name_outcome("[/OCG]", "B") == "object")
+}
+
+test "layer rename bounds the encoded name" {
+    let group = "<< /Type /OCG /Name (A) >>"
+    assert(layer_name_outcome(group, layer_name_repeated("a", 511)) == "renamed")
+    assert(layer_name_outcome(group, layer_name_repeated("a", 512)) == "limit")
+    assert(layer_name_outcome(group, layer_name_repeated("😀", 255)) == "renamed")
+    assert(layer_name_outcome(group, layer_name_repeated("😀", 256)) == "limit")
+}
+
+test "layer rename stores nothing on failure" {
+    let bytes = inventory_fixture("", "", ["<< /Type /OCG >>"], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    let outcome = match (try rename_layer(bytes.view_of(), mut doc, 4, "B", mut edits)) {
+        .Ok(_) => "renamed",
+        .Err(error) => part_test_error(error),
+    }
+    assert(outcome == "unsupported")
+    assert(edits.replacements.len() == 0)
+}
+
+test "unique layer names number repeated names" {
+    let serials: Map<str, u64> = Map.new()
+    let reserved: Set<str> = Set.new()
+    reserved.insert("Plan")
+    reserved.insert("Notes")
+    assert(unique_layer_name("Plan", mut serials, reserved)? == "Plan")
+    assert(unique_layer_name("Plan", mut serials, reserved)? == "Plan (2)")
+    assert(unique_layer_name("Notes", mut serials, reserved)? == "Notes")
+    assert(unique_layer_name("Plan", mut serials, reserved)? == "Plan (3)")
+    assert(unique_layer_name("Notes", mut serials, reserved)? == "Notes (2)")
+}
+
+test "unique layer names skip source names" {
+    let serials: Map<str, u64> = Map.new()
+    let reserved: Set<str> = Set.new()
+    reserved.insert("Plan")
+    reserved.insert("Plan (2)")
+    reserved.insert("Plan (3)")
+    assert(unique_layer_name("Plan", mut serials, reserved)? == "Plan")
+    assert(unique_layer_name("Plan", mut serials, reserved)? == "Plan (4)")
+    assert(unique_layer_name("Plan (2)", mut serials, reserved)? == "Plan (2)")
+    assert(unique_layer_name("Plan (2)", mut serials, reserved)? == "Plan (2) (2)")
+    assert(unique_layer_name("Plan", mut serials, reserved)? == "Plan (5)")
+}
+
+test "unique layer names stop at the highest number" {
+    let serials: Map<str, u64> = Map.new()
+    let reserved: Set<str> = Set.new()
+    serials.insert("Plan", MAX_LAYER_NAME_SERIAL - 1)
+    assert(layer_name_unique_outcome("Plan", mut serials, reserved) == "Plan (65536)")
+    assert(layer_name_unique_outcome("Plan", mut serials, reserved) == "limit")
+    assert(layer_name_unique_outcome("Plan", mut serials, reserved) == "limit")
+    assert(layer_name_unique_outcome("Notes", mut serials, reserved) == "Notes")
+}

@@ -1,0 +1,78 @@
+namespace cli
+
+/// Reads and normalizes one discovered input with its own budget.
+/// A symlink that replaced the file after discovery is refused by the read.
+priv fn load_batch(item: BatchItem, base: Options) -> BatchWork needs { std.sys.Fs, photocodec.PhotoDecoder } {
+    let budget = photocodec.new_budget()
+    if batch_refusal(item, budget.remaining) is .Some(reason) { return .Rejected(reason) }
+
+    // Single prepare also reports any failed file read as file_missing.
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(item.name, budget.remaining) ?? return .Rejected("file_missing")
+    let normalized = photocodec.normalize(mut budget, raw.into_vec())
+    if normalized is .Rejected { reason } { return .Rejected(reason.clone()) }
+    let .Ready { bytes, converted_photo } = normalized else { return .Rejected("decode_failed") }
+    return .Job(batch_job(item.name, base, move bytes, converted_photo))
+}
+
+/// Finds a reason to skip the item before any file access.
+priv fn batch_refusal(item: BatchItem, remaining: u64) -> Option<str> {
+    if item.problem is .Some(reason) { return .Some(reason.clone()) }
+    if item.size > remaining { return .Some("input_too_large") }
+    return .None
+}
+
+/// Applies the shared prepare options to a single source.
+priv fn batch_job(name: str, base: Options, move bytes: Vec<u8>, converted_photo: bool) -> bloodypdf.Job {
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    sources.push(bloodypdf.Source { name: name.clone(), bytes: move bytes, converted_photo: converted_photo })
+    return bloodypdf.Job {
+        sources: sources,
+        limit_bytes: base.limit,
+        quality_floor: base.floor,
+        max_edge: base.edge,
+        photos: base.photo.settings.clone(),
+        streams: base.streams ?? .Keep,
+    }
+}
+
+test "batch refusal keeps the discovery reason ahead of size" {
+    let link = BatchItem { name: "link.pdf", problem: .Some("symlink_input"), size: 11 }
+    assert((batch_refusal(link, 10) ?? "") == "symlink_input")
+    let missing = BatchItem { name: "gone.pdf", problem: .Some("file_missing") }
+    assert((batch_refusal(missing, 10) ?? "") == "file_missing")
+}
+
+test "batch refusal allows the exact budget and rejects one byte more" {
+    let exact = BatchItem { name: "exact.pdf", size: 10 }
+    assert(batch_refusal(exact, 10) is .None)
+    let large = BatchItem { name: "large.pdf", size: 11 }
+    assert((batch_refusal(large, 10) ?? "") == "input_too_large")
+}
+
+test "batch job uses only its own source and the shared options" {
+    let parsed = parse_args([
+        "prepare", "folder", "other.pdf", "--target", "2MB", "--quality-floor", "70",
+        "--max-edge", "600", "--streams", "compress", "--output", "out",
+    ])
+    let .Some(base) = parsed else {
+        assert(false)
+        return
+    }
+    let job = batch_job("folder/a.heic", base, [1, 2, 3], true)
+    assert(job.sources.len() == 1)
+    assert(job.sources[0].name == "folder/a.heic" && job.sources[0].bytes.len() == 3)
+    assert(job.sources[0].selection is .None && job.sources[0].converted_photo)
+    assert((job.limit_bytes ?? 0) == 2000000 && job.quality_floor == 70)
+    assert((job.max_edge ?? 0) == 600 && job.streams == .Compress)
+}
+
+test "batch job keeps existing streams by default" {
+    let parsed = parse_args(["prepare", "a.pdf", "--output", "out"])
+    let .Some(base) = parsed else {
+        assert(false)
+        return
+    }
+    let job = batch_job("a.pdf", base, [1], false)
+    assert(job.streams == .Keep && job.limit_bytes is .None && job.max_edge is .None)
+    assert(job.quality_floor == 55 && !job.sources[0].converted_photo)
+}

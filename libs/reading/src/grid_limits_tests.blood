@@ -1,0 +1,179 @@
+namespace reading
+
+/// Fills a box with lines of prose.
+priv fn write_prose(mut items: Vec<Word>, left: i64, top: i64, lines: u64) {
+    let y = top
+    for _ in 0..lines {
+        write_line(mut items, "some plain words here", left, y)
+        y += 14
+    }
+}
+
+test "frames underlines and divided prose are not tables" {
+    let items: Vec<Word> = []
+    write_prose(mut items, 60, 70, 6)
+    write_prose(mut items, 220, 70, 6)
+    let plain = markdown(items.view_of(), [])
+    let shapes: Vec<Vec<Rect>> = [
+        full_grid([50i64, 370], [60i64, 160]),
+        full_grid([50i64, 370], [60i64, 100, 160]),
+        full_grid([50i64, 210, 370], [60i64, 160]),
+        [tall_rule(210, 60, 160)],
+        [flat_rule(60, 150, 79), flat_rule(220, 300, 79)],
+        [flat_rule(50, 370, 66), tall_rule(210, 60, 160)],
+        [flat_rule(50, 370, 82), tall_rule(210, 60, 160)],
+    ]
+    for i in 0..shapes.len() {
+        assert(shown_rows(items.view_of(), shapes[i].view_of()) == "")
+        assert(markdown(items.view_of(), shapes[i].view_of()) == plain)
+    }
+}
+
+test "a framed page around a table keeps its prose outside" {
+    let items: Vec<Word> = []
+    write_prose(mut items, 60, 40, 6)
+    write_line(mut items, "Item", 60, 137)
+    write_line(mut items, "Count", 220, 137)
+    write_line(mut items, "Apples", 60, 167)
+    write_line(mut items, "27", 220, 167)
+    let rules = full_grid([50i64, 370], [30i64, 125, 155, 185, 300])
+    rules.push(tall_rule(210, 125, 185))
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27")
+}
+
+test "a row of form boxes is not a table" {
+    let items: Vec<Word> = []
+    let rules: Vec<Rect> = []
+    for i in 0i64..8 {
+        write_line(mut items, "A", 52 + i * 30, 66)
+        for rule in full_grid([50 + i * 30, 76 + i * 30], [60i64, 80]) {
+            rules.push(rule)
+        }
+    }
+    assert(shown_rows(items.view_of(), rules.view_of()) == "")
+}
+
+test "charts are not tables" {
+    let items: Vec<Word> = []
+    write_line(mut items, "40", 20, 66)
+    write_line(mut items, "20", 20, 116)
+    write_line(mut items, "Jan", 90, 212)
+    write_line(mut items, "Feb", 190, 212)
+    let frame = full_grid([50i64, 370], [60i64, 110, 160, 210])
+    for x in [100i64, 200, 300] {
+        frame.push(tall_rule(x, 207, 214))
+    }
+    assert(shown_rows(items.view_of(), frame.view_of()) == "")
+
+    // Bars of stacked boxes with a value in every box, standing on one axis.
+    let bars: Vec<Rect> = [flat_rule(40, 370, 210), tall_rule(40, 60, 210)]
+    for i in 0i64..4 {
+        let left = 60 + i * 80
+        for rule in full_grid([left, left + 40], [90 + i * 7, 140 + i * 5, 210]) {
+            bars.push(rule)
+        }
+        write_line(mut items, "12", left + 10, 110 + i * 7)
+        write_line(mut items, "30", left + 10, 170 + i * 5)
+    }
+    let without = shown_rows(items.view_of(), [])
+    assert(shown_rows(items.view_of(), bars.view_of()) == without)
+}
+
+test "ruled and inferred tables come out from top to bottom" {
+    let items: Vec<Word> = []
+    let top: i64 = 200
+    for name in ["Ann", "Bob", "Cid"] {
+        write_line(mut items, name, 60, top)
+        write_line(mut items, "9", 220, top)
+        top += 14
+    }
+    for word in fruit_words() {
+        items.push(word.clone())
+    }
+    let rules = full_grid([50i64, 210, 370], [65i64, 95, 125])
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27/Ann|9/Bob|9/Cid|9")
+}
+
+test "a table inside a cell keeps its own rows" {
+    let items = fruit_words()
+    write_line(mut items, "Outer", 440, 80)
+    write_line(mut items, "Lower", 60, 220)
+    write_line(mut items, "Last", 440, 220)
+    let rules = full_grid([50i64, 210, 370], [65i64, 95, 125])
+    for rule in full_grid([30i64, 420, 520], [40i64, 200, 260]) {
+        rules.push(rule)
+    }
+    assert(shown_rows(items.view_of(), rules.view_of()) == "|Outer/Lower|Last/Item|Count/Apples|27")
+}
+
+test "words outside a region leave no empty rows" {
+    let items: Vec<Word> = []
+    write_line(mut items, "Pear", 60, 86)
+    write_line(mut items, "3", 220, 86)
+    write_line(mut items, "Rice", 60, 106)
+    write_line(mut items, "4", 220, 106)
+    let rules = full_grid([50i64, 210, 370], [60i64, 80, 100, 120, 140, 160])
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Pear|3/Rice|4")
+}
+
+test "impossible lines and words do not stop the reader" {
+    let far = std.i64.MAX
+    let near = std.i64.MIN
+    let items = fruit_words()
+    let rules = full_grid([50i64, 210, 370], [65i64, 95, 125])
+    rules.push(Rect { left: near, top: near, right: far, bottom: far })
+    rules.push(Rect { left: near, top: 5, right: far, bottom: 6 })
+    rules.push(Rect { left: 5, top: near, right: 6, bottom: far })
+    rules.push(Rect { left: far, top: far, right: near, bottom: near })
+    assert(shown_rows(items.view_of(), rules.view_of()) == "Item|Count/Apples|27")
+}
+
+/// Steps a small generator, so a failing round repeats.
+priv fn next_number(mut seed: u64, limit: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 65536 % limit
+}
+
+test "random lines never lose or repeat a word" {
+    let seed: u64 = 99
+    for _ in 0..500 {
+        let rules: Vec<Rect> = []
+        for _ in 0..next_number(mut seed, 24) {
+            let start = next_number(mut seed, 12).to_i64() * 20
+            let end = start + (next_number(mut seed, 12).to_i64() + 1) * 20
+            let at = next_number(mut seed, 12).to_i64() * 20
+            if next_number(mut seed, 2) == 0 {
+                rules.push(flat_rule(start, end, at))
+            } else {
+                rules.push(tall_rule(at, start, end))
+            }
+        }
+        let items: Vec<Word> = []
+        let wanted: Vec<str> = []
+        for i in 0..next_number(mut seed, 30) {
+            let left = next_number(mut seed, 200).to_i64()
+            items.push(table_word("w$i", left, left + 8, next_number(mut seed, 200).to_i64(), i + 1))
+            wanted.push("w$i")
+        }
+        let found: Vec<str> = []
+        let text = markdown(items.view_of(), rules.view_of()).replace("\n", " ")
+        for part in text.split(" ") {
+            if part.starts_with("w") { found.push(part.clone()) }
+        }
+        wanted.sort()
+        found.sort()
+        assert(std.text.join(found, " ") == std.text.join(wanted, " "))
+    }
+}
+
+test "a grid with too many cells falls back to the word positions" {
+    let rules: Vec<Rect> = []
+    for i in 0i64..5000 {
+        rules.push(flat_rule(0, 50000, i * 10))
+        rules.push(tall_rule(i * 10, 0, 50000))
+    }
+    let items = fruit_words()
+    write_line(mut items, "Pears", 60, 137)
+    write_line(mut items, "7", 220, 137)
+    assert(shown_rows(items.view_of(), rules.view_of()) == shown_rows(items.view_of(), []))
+}

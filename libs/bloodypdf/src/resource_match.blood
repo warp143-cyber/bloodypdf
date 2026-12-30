@@ -1,0 +1,653 @@
+namespace bloodypdf
+
+/// Largest object count, including the free object 0, that one match accepts.
+priv const RESOURCE_MATCH_MAX_OBJECTS: u64 = 1000000
+
+/// Most arena nodes that one match may add to the parsed document.
+priv const RESOURCE_MATCH_MAX_NODES: u64 = 8000000
+
+/// Most payload and dictionary bytes that one match may hash or compare.
+/// A file of the largest accepted size needs about half of this.
+priv const RESOURCE_MATCH_MAX_BYTES: u64 = 2147483648
+
+/// Dictionaries with more entries or longer keys are never matched.
+priv const RESOURCE_MATCH_MAX_KEYS: u64 = 64
+priv const RESOURCE_MATCH_MAX_KEY_BYTES: u64 = 127
+
+/// Bytes that may still be hashed or compared.
+@derive(Copy)
+priv struct ResourceWork {
+    priv left: u64,
+}
+
+/// One image stream or font dictionary that may have duplicates.
+priv struct ResourceCandidate {
+    priv num: u64,
+    priv dict: pdf.ObjId,
+    /// Encoded stream bytes within the main file. Empty for fonts.
+    priv payload: pdf.ByteSpan,
+    /// Digest of the canonical dictionary text.
+    priv digest: str,
+}
+
+/// Maps each duplicate image or font to the lowest numbered equivalent object.
+/// A target is never itself a key, so the result has no chains.
+/// `doc` is the parsed form of `data`, which must have the generated part layout.
+/// That layout also guarantees that every object has generation zero.
+/// References are compared by number, except that image masks which are exact
+/// duplicates count as one mask. A mask that itself has a mask is only matched by
+/// number, so nested masks are not fully shared. Streams are not decoded.
+priv fn resource_aliases(data: [u8], mut doc: pdf.Doc) -> Map<u64, u64> fails { pdf.Error } {
+    return resource_aliases_within(data, mut doc, RESOURCE_MATCH_MAX_OBJECTS, RESOURCE_MATCH_MAX_BYTES)?
+}
+
+priv fn resource_aliases_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    max_objects: u64,
+    max_bytes: u64,
+) -> Map<u64, u64> fails { pdf.Error } {
+    if doc.declared_size > max_objects {
+        fail .LimitExceeded { what: "resource matching objects" }
+    }
+    let _ = read_part_spans(data, doc.declared_size)?
+
+    let work = ResourceWork { left: max_bytes }
+    let candidates = resource_candidates(data, mut doc, mut work)?
+    let payloads: Map<u64, str> = Map.new()
+    let no_masks: Map<u64, u64> = Map.new()
+    let aliases = resource_matches(data, doc, candidates, no_masks, mut payloads, mut work)?
+
+    let masks = resource_masks(data, doc, candidates, aliases)
+    let remaining = resource_remasked(data, doc, candidates, aliases, masks, mut work)?
+    if remaining.is_empty() {
+        return aliases
+    }
+    let later = resource_matches(data, doc, remaining, masks, mut payloads, mut work)?
+    // A target of the first pass may be a duplicate in the second. Targets of the
+    // second pass are never duplicates, so one step is enough to avoid chains.
+    for i in 0..candidates.len() {
+        let num = candidates[i].num
+        let first = aliases.lookup(num) ?? num
+        if later.lookup(first) is .Some(target) {
+            aliases.insert(num, target)
+        }
+    }
+    return aliases
+}
+
+/// Maps each duplicate to the first equivalent candidate. `candidates` must be in
+/// object order. `payloads` keeps payload digests by object number between passes.
+priv fn resource_matches(
+    data: [u8],
+    doc: pdf.Doc,
+    candidates: Vec<ResourceCandidate>,
+    masks: Map<u64, u64>,
+    mut payloads: Map<u64, str>,
+    mut work: ResourceWork,
+) -> Map<u64, u64> fails { pdf.Error } {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..candidates.len() {
+        let count = counts.lookup(candidates[i].digest) ?? 0
+        counts.insert(candidates[i].digest.clone(), count + 1)
+    }
+
+    let aliases: Map<u64, u64> = Map.new()
+    // Holds the candidate index of the first object with each pair of digests.
+    let firsts: Map<str, u64> = Map.new()
+    for i in 0..candidates.len() {
+        // A payload is only worth hashing when another dictionary matches.
+        let count = counts.lookup(candidates[i].digest) ?? 0
+        if count > 1 {
+            let payload = resource_payload_digest(data, candidates[i], mut payloads, mut work)?
+            let key = "${candidates[i].digest} $payload"
+            if firsts.lookup(key) is .Some(first) {
+                if resource_same(data, doc, candidates[first], candidates[i], masks, mut work)? {
+                    aliases.insert(candidates[i].num, candidates[first].num)
+                }
+            } else {
+                firsts.insert(move key, i)
+            }
+        }
+    }
+    return aliases
+}
+
+/// Hashes each payload at most once across both passes.
+priv fn resource_payload_digest(
+    data: [u8],
+    candidate: ResourceCandidate,
+    mut payloads: Map<u64, str>,
+    mut work: ResourceWork,
+) -> str fails { pdf.Error } {
+    if payloads.lookup(candidate.num) is .Some(known) {
+        return known
+    }
+    let span = candidate.payload
+    resource_spend(mut work, span.len)?
+    let digest = std.enc.hex_32(std.crypto.sha256(data[span.start..span.start + span.len]))
+    payloads.insert(candidate.num, digest.clone())
+    return digest
+}
+
+/// Selects the aliases between images. Only these may stand in for a mask.
+priv fn resource_masks(
+    data: [u8],
+    doc: pdf.Doc,
+    candidates: Vec<ResourceCandidate>,
+    aliases: Map<u64, u64>,
+) -> Map<u64, u64> {
+    let masks: Map<u64, u64> = Map.new()
+    for i in 0..candidates.len() {
+        if aliases.lookup(candidates[i].num) is .Some(target) {
+            if resource_is_image(data, doc, candidates[i].dict) {
+                masks.insert(candidates[i].num, target)
+            }
+        }
+    }
+    return masks
+}
+
+/// Lists the candidates without an alias, in the same order, with new digests for
+/// images that use a duplicate mask. Returns an empty list when there is no such image.
+priv fn resource_remasked(
+    data: [u8],
+    doc: pdf.Doc,
+    candidates: Vec<ResourceCandidate>,
+    aliases: Map<u64, u64>,
+    masks: Map<u64, u64>,
+    mut work: ResourceWork,
+) -> Vec<ResourceCandidate> fails { pdf.Error } {
+    let remaining: Vec<ResourceCandidate> = []
+    if masks.len() == 0 {
+        return remaining
+    }
+    let changed = false
+    for i in 0..candidates.len() {
+        let num = candidates[i].num
+        if !aliases.contains(num) {
+            let dict = candidates[i].dict
+            let digest = candidates[i].digest.clone()
+            if resource_uses_duplicate_mask(data, doc, dict, masks) {
+                let .Some(text) = resource_dictionary(data, doc, dict, masks, mut work)? else {
+                    fail .Unsupported { what: "resource mask dictionary" }
+                }
+                digest = std.enc.hex_32(std.crypto.sha256(text.view_of()))
+                changed = true
+            }
+            remaining.push(ResourceCandidate { num, dict, payload: candidates[i].payload, digest })
+        }
+    }
+    if !changed {
+        return []
+    }
+    return remaining
+}
+
+priv fn resource_uses_duplicate_mask(
+    data: [u8],
+    doc: pdf.Doc,
+    dict: pdf.ObjId,
+    masks: Map<u64, u64>,
+) -> bool {
+    if !resource_is_image(data, doc, dict) {
+        return false
+    }
+    if resource_entry(data, doc, dict, "SMask") is .Some(soft) {
+        if resource_mask_target(doc, masks, "/SMask", soft).is_some() {
+            return true
+        }
+    }
+    if resource_entry(data, doc, dict, "Mask") is .Some(stencil) {
+        return resource_mask_target(doc, masks, "/Mask", stencil).is_some()
+    }
+    return false
+}
+
+/// Returns the first equivalent mask when a mask entry refers to a duplicate.
+/// Color key arrays, other keys and other generations are left alone.
+priv fn resource_mask_target(
+    doc: pdf.Doc,
+    masks: Map<u64, u64>,
+    key: str,
+    value: pdf.ObjId,
+) -> Option<u64> {
+    if key != "/SMask" && key != "/Mask" {
+        return .None
+    }
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, value) else { return .None }
+    return redirect_target(masks, num, gen)
+}
+
+/// Collects candidates in ascending object order.
+priv fn resource_candidates(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut work: ResourceWork,
+) -> Vec<ResourceCandidate> fails { pdf.Error } {
+    let max_nodes = arena_nodes(doc) + RESOURCE_MATCH_MAX_NODES
+    let candidates: Vec<ResourceCandidate> = []
+    let no_masks: Map<u64, u64> = Map.new()
+    let num: u32 = 1
+    while num.to_u64() < doc.declared_size {
+        if arena_nodes(doc) > max_nodes {
+            fail .LimitExceeded { what: "resource matching nodes" }
+        }
+        let id = pdf.get_obj(data, mut doc, num)?
+        if resource_source(data, doc, num.to_u64(), id)? is .Some((dict, payload)) {
+            if resource_dictionary(data, doc, dict, no_masks, mut work)? is .Some(text) {
+                let digest = std.enc.hex_32(std.crypto.sha256(text.view_of()))
+                candidates.push(ResourceCandidate { num: num.to_u64(), dict, payload, digest })
+            }
+        }
+        num += 1
+    }
+    return candidates
+}
+
+/// Returns the dictionary and payload of a supported image or font.
+priv fn resource_source(
+    data: [u8],
+    doc: pdf.Doc,
+    num: u64,
+    id: pdf.ObjId,
+) -> Option<(pdf.ObjId, pdf.ByteSpan)> fails { pdf.Error } {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Dict { .. } => {
+            if !resource_is_font(data, doc, id) {
+                return .None
+            }
+            .Some((id, pdf.ByteSpan { src: .Main, start: 0, len: 0 }))
+        }
+        .Stream { dict, data_src, data_start, data_len } => {
+            let in_file = match (data_src) {
+                .Main => true,
+                _ => false,
+            }
+            if !in_file || !resource_is_image(data, doc, dict) {
+                return .None
+            }
+            if data_start > data.len() || data_len > data.len() - data_start {
+                fail .InvalidStream { obj_num: num }
+            }
+            .Some((dict, pdf.ByteSpan { src: data_src, start: data_start, len: data_len }))
+        }
+        _ => .None,
+    }
+}
+
+/// The type is optional for images, but a different one is not accepted.
+priv fn resource_is_image(data: [u8], doc: pdf.Doc, dict: pdf.ObjId) -> bool {
+    if resource_entry(data, doc, dict, "Type") is .Some(kind) {
+        if !is_name(data, doc, kind, "XObject") {
+            return false
+        }
+    }
+    let .Some(subtype) = resource_entry(data, doc, dict, "Subtype") else { return false }
+    return is_name(data, doc, subtype, "Image")
+}
+
+/// Accepts known direct subtypes only. Type3 fonts are left out on purpose.
+priv fn resource_is_font(data: [u8], doc: pdf.Doc, dict: pdf.ObjId) -> bool {
+    let .Some(kind) = resource_entry(data, doc, dict, "Type") else { return false }
+    if !is_name(data, doc, kind, "Font") {
+        return false
+    }
+    let .Some(subtype) = resource_entry(data, doc, dict, "Subtype") else { return false }
+    let supported: Vec<str> = ["Type0", "Type1", "MMType1", "TrueType", "CIDFontType0", "CIDFontType2"]
+    for i in 0..supported.len() {
+        if is_name(data, doc, subtype, supported[i]) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Writes the entries sorted by key. Nested values keep their source order.
+/// Mask references found in `masks` are written as their target.
+/// Returns `None` for repeated, empty, overlong or excluded keys.
+priv fn resource_dictionary(
+    data: [u8],
+    doc: pdf.Doc,
+    dict: pdf.ObjId,
+    masks: Map<u64, u64>,
+    mut work: ResourceWork,
+) -> Option<std.bytes.Bytes> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else { return .None }
+    if len.to_u64() > RESOURCE_MATCH_MAX_KEYS {
+        return .None
+    }
+    let entries = doc.arena.entries()
+    let keys: Vec<str> = []
+    let places: Map<str, u64> = Map.new()
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        let span = entries[at].key
+        if span.len == 0 || span.len > RESOURCE_MATCH_MAX_KEY_BYTES {
+            return .None
+        }
+        let name = std.bytes.Bytes.new()
+        copy_key(mut name, data, doc, span)?
+        let key = defaults_ascii(name)?
+        if places.contains(key) || resource_key_excluded(key) {
+            return .None
+        }
+        keys.push(key.clone())
+        places.insert(move key, at)
+    }
+    keys.sort()
+
+    let out = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        let .Some(at) = places.lookup(keys[i]) else {
+            fail .Unsupported { what: "resource dictionary key" }
+        }
+        part_value_text(mut out, keys[i])?
+        part_value_text(mut out, " ")?
+        if resource_mask_target(doc, masks, keys[i], entries[at].val) is .Some(target) {
+            part_value_text(mut out, "$target 0 R")?
+        } else {
+            copy_value(mut out, data, doc, entries[at].val)?
+        }
+        part_value_text(mut out, "\n")?
+    }
+    resource_spend(mut work, out.len())?
+    return .Some(out)
+}
+
+/// Structure tree links belong to one object, and external data is not in the file.
+priv fn resource_key_excluded(key: str) -> bool {
+    return key == "/StructParent"
+        || key == "/StructParents"
+        || key == "/F"
+        || key == "/FFilter"
+        || key == "/FDecodeParms"
+}
+
+/// Compares the complete contents, so equality never rests on a digest.
+priv fn resource_same(
+    data: [u8],
+    doc: pdf.Doc,
+    first: ResourceCandidate,
+    second: ResourceCandidate,
+    masks: Map<u64, u64>,
+    mut work: ResourceWork,
+) -> bool fails { pdf.Error } {
+    let left = first.payload
+    let right = second.payload
+    if left.len != right.len {
+        return false
+    }
+    resource_spend(mut work, left.len)?
+    if !std.bytes.eq(data[left.start..left.start + left.len], data[right.start..right.start + right.len]) {
+        return false
+    }
+    let .Some(left_text) = resource_dictionary(data, doc, first.dict, masks, mut work)? else { return false }
+    let .Some(right_text) = resource_dictionary(data, doc, second.dict, masks, mut work)? else { return false }
+    return std.bytes.eq(left_text.view_of(), right_text.view_of())
+}
+
+priv fn resource_spend(mut work: ResourceWork, bytes: u64) fails { pdf.Error } {
+    if bytes > work.left {
+        fail .LimitExceeded { what: "resource matching bytes" }
+    }
+    work.left -= bytes
+}
+
+/// Lists aliases as `duplicate>first` in object order. `extras` start at object 4.
+priv fn resource_test_run(extras: Vec<str>, max_objects: u64, max_bytes: u64) -> str fails { pdf.Error } {
+    let bodies: Vec<Vec<u8>> = []
+    for i in 0..extras.len() {
+        bodies.push(std.bytes.of_str(extras[i]))
+    }
+    let bytes = unused_test_part("", bodies)?
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let aliases = resource_aliases_within(bytes.view_of(), mut doc, max_objects, max_bytes)?
+    let found: Vec<str> = []
+    for num in 1..doc.declared_size {
+        if aliases.lookup(num) is .Some(first) {
+            found.push("$num>$first")
+        }
+    }
+    return std.text.join(found, " ")
+}
+
+priv fn resource_test_limited(extras: Vec<str>, max_objects: u64, max_bytes: u64) -> str {
+    return match (try resource_test_run(extras, max_objects, max_bytes)) {
+        .Ok(found) => found,
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn resource_test_outcome(extras: Vec<str>) -> str {
+    return resource_test_limited(extras, RESOURCE_MATCH_MAX_OBJECTS, RESOURCE_MATCH_MAX_BYTES)
+}
+
+priv fn resource_test_image(entries: str, payload: str) -> str {
+    let head = "/Type /XObject /Subtype /Image /Width 3 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8"
+    return "<< $head /Length ${payload.len()} $entries >>\nstream\n$payload\nendstream"
+}
+
+/// Matches two images that share a payload but have the given extra entries.
+priv fn resource_test_images(left: str, right: str) -> str {
+    return resource_test_outcome([resource_test_image(left, "abc"), resource_test_image(right, "abc")])
+}
+
+test "resource aliases point directly at the first image" {
+    let image = resource_test_image("", "abc")
+    let other = resource_test_image("", "abd")
+    let found = resource_test_outcome([image.clone(), other.clone(), image.clone(), image.clone(), other.clone()])
+    assert(found == "6>4 7>4 8>5")
+}
+
+test "resource aliases ignore image key order" {
+    assert(resource_test_images("/Interpolate true /Decode [1 0]", "/Decode [1 0] /Interpolate true") == "5>4")
+}
+
+test "resource aliases require equal image payloads" {
+    let changed: Vec<str> = [resource_test_image("", "abc"), resource_test_image("", "abd")]
+    assert(resource_test_outcome(changed) == "")
+    let longer: Vec<str> = [resource_test_image("", "abc"), resource_test_image("", "abcd")]
+    assert(resource_test_outcome(longer) == "")
+}
+
+test "resource aliases require equal image dictionaries" {
+    let entries: Vec<str> = [
+        "/Decode [1 0]",
+        "/Interpolate true",
+        "/SMask 1 0 R",
+        "/Mask [0 1]",
+        "/Metadata 1 0 R",
+        "/Intent /Perceptual",
+    ]
+    for i in 0..entries.len() {
+        assert(resource_test_images("", entries[i]) == "")
+        assert(resource_test_images(entries[i], entries[i]) == "5>4")
+    }
+    assert(resource_test_images("/SMask 1 0 R", "/SMask 3 0 R") == "")
+    assert(resource_test_images("/Decode [1 0]", "/Decode [0 1]") == "")
+}
+
+/// Matches two images after two equal masks, which are objects 4 and 5.
+priv fn resource_test_masked(left: str, right: str) -> str {
+    let mask = resource_test_image("", "abc")
+    return resource_test_outcome([
+        mask.clone(),
+        mask.clone(),
+        resource_test_image(left, "xyz"),
+        resource_test_image(right, "xyz"),
+    ])
+}
+
+test "resource aliases match images with equal masks" {
+    assert(resource_test_masked("/SMask 4 0 R", "/SMask 5 0 R") == "5>4 7>6")
+    assert(resource_test_masked("/SMask 5 0 R", "/SMask 4 0 R") == "5>4 7>6")
+    assert(resource_test_masked("/Mask 4 0 R", "/Mask 5 0 R") == "5>4 7>6")
+    assert(resource_test_masked("/Mask 4 0 R /SMask 5 0 R", "/SMask 4 0 R /Mask 5 0 R") == "5>4 7>6")
+
+    // The masks may also follow the images that use them.
+    let mask = resource_test_image("", "abc")
+    let found = resource_test_outcome([
+        resource_test_image("/SMask 6 0 R", "xyz"),
+        resource_test_image("/SMask 7 0 R", "xyz"),
+        mask.clone(),
+        mask.clone(),
+    ])
+    assert(found == "5>4 7>6")
+}
+
+test "resource aliases keep other differences between masked images" {
+    let decoded = resource_test_masked("/SMask 4 0 R /Decode [1 0]", "/SMask 5 0 R /Decode [0 1]")
+    assert(decoded == "5>4")
+    assert(resource_test_masked("/SMask 4 0 R", "/Mask 5 0 R") == "5>4")
+    assert(resource_test_masked("/SMask 4 0 R", "") == "5>4")
+    assert(resource_test_masked("/SMask 4 0 R", "/SMask 5 1 R") == "5>4")
+    assert(resource_test_masked("/Mask [4 4]", "/Mask [5 5]") == "5>4")
+    assert(resource_test_masked("/Metadata 4 0 R", "/Metadata 5 0 R") == "5>4")
+
+    let mask = resource_test_image("", "abc")
+    let payloads = resource_test_outcome([
+        mask.clone(),
+        mask.clone(),
+        resource_test_image("/SMask 4 0 R", "xyz"),
+        resource_test_image("/SMask 5 0 R", "xyy"),
+    ])
+    assert(payloads == "5>4")
+}
+
+test "resource aliases keep images with different masks" {
+    let mask = resource_test_image("/Decode [0 1]", "abc")
+    let others: Vec<str> = [resource_test_image("/Decode [1 0]", "abc"), resource_test_image("/Decode [0 1]", "abd")]
+    for i in 0..others.len() {
+        let found = resource_test_outcome([
+            mask.clone(),
+            others[i].clone(),
+            resource_test_image("/SMask 4 0 R", "xyz"),
+            resource_test_image("/SMask 5 0 R", "xyz"),
+        ])
+        assert(found == "")
+    }
+}
+
+test "resource aliases accept only images as masks" {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Inter >>"
+    let found = resource_test_outcome([
+        font.clone(),
+        font.clone(),
+        resource_test_image("/SMask 4 0 R", "xyz"),
+        resource_test_image("/SMask 5 0 R", "xyz"),
+    ])
+    assert(found == "5>4")
+}
+
+test "resource aliases have no chains after masks are matched" {
+    let mask = resource_test_image("", "abc")
+    // Object 7 is the target of object 8 until the masks are known to be equal.
+    let found = resource_test_outcome([
+        mask.clone(),
+        mask.clone(),
+        resource_test_image("/SMask 4 0 R", "xyz"),
+        resource_test_image("/SMask 5 0 R", "xyz"),
+        resource_test_image("/SMask 5 0 R", "xyz"),
+        resource_test_image("/SMask 4 0 R", "xyz"),
+    ])
+    assert(found == "5>4 7>6 8>6 9>6")
+}
+
+test "resource aliases follow one level of masks" {
+    let mask = resource_test_image("", "abc")
+    let found = resource_test_outcome([
+        mask.clone(),
+        mask.clone(),
+        resource_test_image("/SMask 4 0 R", "xyz"),
+        resource_test_image("/SMask 5 0 R", "xyz"),
+        resource_test_image("/SMask 6 0 R", "uvw"),
+        resource_test_image("/SMask 7 0 R", "uvw"),
+    ])
+    assert(found == "5>4 7>6")
+}
+
+test "resource aliases skip structural and external images" {
+    let entries: Vec<str> = [
+        "/StructParent 1",
+        "/StructParents 1",
+        "/F (image.raw)",
+        "/FFilter /FlateDecode",
+        "/FDecodeParms << >>",
+    ]
+    for i in 0..entries.len() {
+        assert(resource_test_images(entries[i], entries[i]) == "")
+    }
+}
+
+test "resource aliases skip repeated keys" {
+    let repeated = "/Interpolate true /Interpolate false"
+    assert(resource_test_images(repeated, repeated) == "")
+    let escaped = "/Interpolate true /Interpolat#65 false"
+    assert(resource_test_images(escaped, escaped) == "")
+}
+
+test "resource aliases skip other streams and types" {
+    let form = "<< /Type /XObject /Subtype /Form /Length 3 >>\nstream\nabc\nendstream"
+    assert(resource_test_outcome([form.clone(), form.clone()]) == "")
+    let plain = "<< /Length 3 >>\nstream\nabc\nendstream"
+    assert(resource_test_outcome([plain.clone(), plain.clone()]) == "")
+    let wrong = resource_test_image("", "abc").replace("/Type /XObject", "/Type /Other")
+    assert(resource_test_outcome([wrong.clone(), wrong.clone()]) == "")
+    let untyped = resource_test_image("", "abc").replace("/Type /XObject ", "")
+    assert(resource_test_outcome([untyped.clone(), untyped.clone()]) == "5>4")
+}
+
+test "resource aliases match fonts in any key order" {
+    let found = resource_test_outcome([
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Inter /FontDescriptor 3 0 R >>",
+        "<< /FontDescriptor 3 0 R /BaseFont /Int#65r /Subtype /Type1 /Type /Font >>",
+    ])
+    assert(found == "5>4")
+}
+
+test "resource aliases require equal font dictionaries" {
+    let font = "<< /Type /Font /Subtype /TrueType /BaseFont /Inter /Widths [500 600] /FontDescriptor 3 0 R >>"
+    let changes: Vec<str> = [
+        font.replace("/Inter", "/Other"),
+        font.replace("500 600", "600 500"),
+        font.replace("3 0 R", "1 0 R"),
+        font.replace("/TrueType", "/Type1"),
+        font.replace("/BaseFont", "/ToUnicode 1 0 R /BaseFont"),
+    ]
+    for i in 0..changes.len() {
+        assert(resource_test_outcome([font.clone(), changes[i].clone()]) == "")
+    }
+}
+
+test "resource aliases skip unsupported fonts and dictionaries" {
+    let bodies: Vec<str> = [
+        "<< /Type /Font /Subtype /Type3 /Name /A >>",
+        "<< /Type /Font /BaseFont /Inter >>",
+        "<< /Subtype /Type1 /BaseFont /Inter >>",
+        "<< /Type /Font /Subtype /Type1 /StructParent 1 >>",
+        "<< /Type /ExtGState /CA 1 >>",
+        "null",
+    ]
+    for i in 0..bodies.len() {
+        assert(resource_test_outcome([bodies[i].clone(), bodies[i].clone()]) == "")
+    }
+}
+
+test "resource aliases stop at their limits" {
+    let image = resource_test_image("", "abc")
+    // Objects 0 to 5 are present.
+    assert(resource_test_limited([image.clone(), image.clone()], 6, RESOURCE_MATCH_MAX_BYTES) == "5>4")
+    assert(resource_test_limited([image.clone(), image.clone()], 5, RESOURCE_MATCH_MAX_BYTES) == "limit")
+    assert(resource_test_limited([image.clone(), image.clone()], 6, 1) == "limit")
+}
+
+test "resource aliases reject files outside the generated layout" {
+    let bytes = inventory_fixture("", "", [], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let outcome = match (try resource_aliases(bytes.view_of(), mut doc)) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(outcome == "trailer")
+}

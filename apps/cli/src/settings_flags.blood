@@ -1,0 +1,104 @@
+namespace cli
+
+/// Checks the options of a settings preset. Save and load both rely on it.
+/// Accepts 1 to 64 tokens made only of shared prepare controls, each used once
+/// with a value that `prepare` itself accepts.
+priv fn valid_settings(flags: [str]) -> bool {
+    if flags.is_empty() || flags.len() > 64 { return false }
+
+    // The same starting state as parse_args, so repeats are detected alike.
+    let options = Options {
+        inputs: [],
+        output: "",
+        limit: .None,
+        floor: 0,
+        edge: .None,
+        before: .None,
+        json: false,
+    }
+    let i: u64 = 0
+    while i < flags.len() {
+        if !is_settings_flag(flags[i]) { return false }
+        let used = read_argument(mut options, flags, i, false)
+        if used == 0 { return false }
+        i += used
+    }
+    return true
+}
+
+/// Lists the general controls by name, so a new prepare option stays out of
+/// presets until it is added here. Photo flags follow the library's own list.
+priv fn is_settings_flag(key: str) -> bool {
+    if key == "--streams" || key == "--target" { return true }
+    if key == "--max-edge" || key == "--quality-floor" { return true }
+    return bloodypdf.photo_flag_arity(key).is_some()
+}
+
+test "settings accept each shared control alone" {
+    assert(valid_settings(["--streams", "keep"]))
+    assert(valid_settings(["--target", "2MB"]))
+    assert(valid_settings(["--max-edge", "600"]))
+    assert(valid_settings(["--quality-floor", "70"]))
+    assert(valid_settings(["--preset", "lossless"]))
+    assert(valid_settings(["--grayscale"]))
+    assert(valid_settings(["--crop", "0,0,100,200"]))
+}
+
+test "settings accept every shared control together" {
+    assert(valid_settings([
+        "--streams", "compress", "--target", "2MB", "--max-edge", "600",
+        "--quality-floor", "70", "--paper", "A4", "--orientation", "portrait",
+        "--margin-mm", "5", "--align", "center", "--fit", "fit",
+        "--per-sheet", "2", "--dpi", "300", "--source-dpi", "72",
+        "--preset", "lossy", "--grayscale", "--rotate", "90",
+        "--crop", "0,0,100,200",
+    ]))
+}
+
+test "settings reject empty and oversized lists" {
+    assert(!valid_settings([]))
+    let flags: Vec<str> = []
+    while flags.len() < 65 { flags.push("--grayscale") }
+    assert(!valid_settings(flags))
+}
+
+test "settings reject repeated controls" {
+    assert(!valid_settings(["--streams", "keep", "--streams", "compress"]))
+    assert(!valid_settings(["--target", "2MB", "--target", "2MB"]))
+    assert(!valid_settings(["--max-edge", "600", "--max-edge", "700"]))
+    assert(!valid_settings(["--quality-floor", "70", "--quality-floor", "70"]))
+    assert(!valid_settings(["--grayscale", "--grayscale"]))
+    assert(!valid_settings(["--preset", "lossy", "--dpi", "300", "--preset", "lossy"]))
+}
+
+test "settings reject missing and malformed values" {
+    assert(!valid_settings(["--target"]))
+    assert(!valid_settings(["--crop"]))
+    assert(!valid_settings(["--streams", "--grayscale"]))
+    assert(!valid_settings(["--streams", ""]))
+    assert(!valid_settings(["--streams", "auto"]))
+    assert(!valid_settings(["--quality-floor", "0"]))
+    assert(!valid_settings(["--quality-floor", "101"]))
+    assert(!valid_settings(["--max-edge", "100001"]))
+    assert(!valid_settings(["--crop", "0,0,0,200"]))
+    assert(!valid_settings(["--grayscale", "true"]))
+}
+
+test "settings reject paths and command specific options" {
+    assert(!valid_settings(["a.pdf"]))
+    assert(!valid_settings(["-"]))
+    assert(!valid_settings(["--"]))
+    assert(!valid_settings([""]))
+    assert(!valid_settings(["--streams", "keep", "a.pdf"]))
+    assert(!valid_settings(["--streams", "keep", "--pages", "2", "a.pdf"]))
+    assert(!valid_settings(["--streams", "keep", "--output", "o.pdf"]))
+    assert(!valid_settings(["--streams", "keep", "--output-dir", "parts"]))
+    assert(!valid_settings(["--streams", "keep", "--before", "3"]))
+    assert(!valid_settings(["--streams", "keep", "--json"]))
+    assert(!valid_settings(["--streams", "keep", "--jobs", "2"]))
+    assert(!valid_settings(["--streams", "keep", "--recursive"]))
+    assert(!valid_settings(["--streams", "keep", "--settings", "other.json"]))
+    assert(!valid_settings(["--streams", "keep", "--unknown", "value"]))
+    assert(!valid_settings(["--Streams", "keep"]))
+    assert(!valid_settings(["--streams=keep"]))
+}

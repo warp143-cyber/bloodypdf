@@ -1,0 +1,258 @@
+namespace bloodypdf
+
+/// One save candidate, discarded after each quality attempt. Page numbers are
+/// recorded before writing. Object numbers are assigned by the writer later.
+priv struct MergePlan {
+    priv layers: LayerPlan,
+    priv link_sources: Map<u64, u64>,
+    priv linked_pages: Vec<LinkedPages>,
+    priv labels: MergedLabels,
+    priv marks: Vec<OutlineItem>,
+    priv files: Vec<EmbeddedItem>,
+    priv inventories: Map<u64, SourceInventory>,
+    priv file_sources: Vec<u64>,
+    priv remaining: Map<u64, u64>,
+    priv covered: Set<str>,
+    priv forms: Vec<MergeFormRun>,
+    priv has_annotations: bool,
+    priv has_bookmarks: bool,
+    priv missing_labels: bool,
+    priv missing_files: bool,
+    priv metadata: bool,
+    priv signatures: bool,
+    priv structure: bool,
+    priv named: bool,
+}
+
+priv fn new_merge_plan() -> MergePlan {
+    return MergePlan {
+        link_sources: Map.new(), linked_pages: [],
+        layers: empty_layers(), labels: new_merged_labels(), marks: [], files: [],
+        inventories: Map.new(), file_sources: [], remaining: Map.new(), covered: Set.new(),
+        forms: [], has_annotations: false,
+        has_bookmarks: false, missing_labels: false, missing_files: false,
+        metadata: false, signatures: false, structure: false, named: false,
+    }
+}
+
+/// A file-level attachment can describe pages outside a partial selection.
+/// A repeated page cannot stand in for a missing page.
+priv fn cover_pages(mut plan: MergePlan, source: u64, selected: [u64], count: u64) fails { pdf.Error } {
+    if !plan.remaining.contains(source) { plan.file_sources.push(source) }
+    let left = plan.remaining.lookup(source) ?? count
+    for i in 0..selected.len() {
+        if left == 0 { break }
+        let page = selected[i]
+        if page >= count { fail .InvalidPageRange { msg: "missing page" } }
+        if plan.covered.insert("$source/$page") { left -= 1 }
+    }
+    plan.remaining.insert(source, left)
+}
+
+/// Decide only once all runs have been seen. Never read the payload for a subset.
+priv fn finish_files(mut plan: MergePlan, sources: [Source]) fails { pdf.Error } {
+    for i in 0..plan.file_sources.len() {
+        let source = plan.file_sources[i]
+        if (plan.remaining.lookup(source) ?? 1) != 0 {
+            plan.missing_files = true
+            continue
+        }
+        let data = sources[source].bytes.view_of()
+        let doc = pdf.parse_doc(data)?
+        if !record_attachments(mut plan.files, data, mut doc)? { plan.missing_files = true }
+    }
+}
+
+priv fn record_document(
+    mut plan: MergePlan,
+    data: [u8],
+    mut scan: Scan,
+    pages: [pdf.PageInfo],
+    selected: [u64],
+    offset: u64,
+    source: u64,
+) fails { pdf.Error } {
+    let features = if plan.inventories.lookup(source) is .Some(cached) {
+        cached
+    } else {
+        let value = scan_contents(data, mut scan, pages)?
+        plan.inventories.insert(source, value)
+        value
+    }
+    let found = features.found
+    if found.links { record_linked_pages(mut plan, source, selected, offset) }
+    if found.outlines {
+        plan.has_bookmarks = true
+        let _ = record_outline(mut plan.marks, data, mut scan.doc, pages, selected, offset)?
+        if plan.marks.len() > max_bookmarks() {
+            fail .LimitExceeded { what: "merged bookmarks" }
+        }
+    }
+    if found.labels && !record_labels(mut plan.labels, data, mut scan.doc, pages, selected, offset)? {
+        plan.missing_labels = true
+    }
+    if features.document_files { cover_pages(mut plan, source, selected, pages.len())? }
+    if found.forms {
+        plan.forms.push(MergeFormRun { source, start: offset, end: offset + selected.len() })
+    }
+    plan.has_annotations = plan.has_annotations || found.annotations || found.forms
+    plan.metadata = plan.metadata || found.metadata
+    plan.signatures = plan.signatures || found.signatures
+    plan.structure = plan.structure || found.structure
+    plan.named = plan.named || found.named_destinations
+}
+
+priv fn merge_notices(plan: MergePlan, mut warnings: Vec<str>) {
+    if plan.metadata { warnings.push("document metadata is omitted") }
+    if plan.missing_files { warnings.push("some document attachments are omitted") }
+    if plan.signatures { warnings.push("digital signatures will not remain valid") }
+    if plan.structure { warnings.push("accessibility structure may be lost") }
+    if plan.named { warnings.push("named destinations may be lost") }
+    if plan.has_bookmarks {
+        warnings.push("bookmarks open in page fit mode and unsupported bookmarks or settings may be lost")
+    }
+    if plan.missing_labels { warnings.push("some page labels could not be copied") }
+    if !plan.forms.is_empty() { warnings.push("some form settings may be incomplete") }
+}
+
+/// Replace broken links before copying repeated annotations. The new table has
+/// the same object numbers, so other indirect references remain usable.
+priv fn clean_merged_pages(move bytes: Vec<u8>, mut warnings: Vec<str>) -> Vec<u8> fails { pdf.Error } {
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    let removed = clean_links(data, mut doc, pages.view_of(), mut edits)?
+    let detached = prune_kids(data, mut doc, pages.view_of(), mut edits)?
+    if removed == 0 && detached == 0 { return bytes }
+    if removed > 0 {
+        warnings.push("removed links with unavailable local destinations ($removed)")
+    }
+    return assemble_part(data, edits)?
+}
+
+priv fn copy_merged_annotations(move bytes: Vec<u8>) -> Vec<u8> fails { pdf.Error } {
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    let changed = own_annotations(data, mut doc, pages.view_of(), mut edits)?
+    if changed == 0 { return bytes }
+    return assemble_part(data, edits)?
+}
+
+/// Two form sources can disagree about the defaults a field inherits. Move
+/// those defaults onto the individual fields before rebuilding the catalog.
+priv fn multiple_forms(forms: [MergeFormRun]) -> bool {
+    for i in 1..forms.len() {
+        if forms[i].source != forms[0].source { return true }
+    }
+    return false
+}
+
+/// A style edit and a name change can target the same root dictionary.
+/// Apply the name first, and only reassemble when a name actually changed.
+priv fn separate_fields(move bytes: Vec<u8>, mut warnings: Vec<str>) -> Vec<u8> fails { pdf.Error } {
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let fields = scan_form(data, mut doc, pages.view_of(), FIELD_STEPS)?
+    if !fields.supported || fields.roots.is_empty() { return bytes }
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    let changes = rename_fields(data, mut doc, fields.roots.view_of(), mut edits)?
+    if changes == 0 { return bytes }
+    warnings.push("duplicate fields were renamed ($changes)")
+    return assemble_part(data, edits)?
+}
+
+priv fn merge_fields(
+    mut catalog: std.bytes.Bytes,
+    mut edits: PartEdits,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    sources: [Source],
+    forms: [MergeFormRun],
+    mut warnings: Vec<str>,
+) fails { pdf.Error } {
+    let fields = scan_form(data, mut doc, pages, FIELD_STEPS)?
+    if !fields.supported || fields.roots.is_empty() { return }
+    let style = FieldStyle { entries: std.bytes.Bytes.new(), has_fonts: false }
+    if multiple_forms(forms) {
+        style = style_merged_fields(data, mut doc, pages, sources, forms, mut edits, fields.helv)?
+    } else {
+        let changes = rename_fields(data, mut doc, fields.roots.view_of(), mut edits)?
+        if changes > 0 { warnings.push("duplicate fields were renamed ($changes)") }
+        if !forms.is_empty() {
+            let raw = sources[forms[0].source].bytes.view_of()
+            let source_doc = pdf.parse_doc(raw)?
+            style = field_defaults(raw, mut source_doc, mut edits, fields.helv)?
+        }
+    }
+    let entry = field_form_entry(fields, style, FIELD_OUTPUT)?
+    catalog.push_bytes(entry.view_of())
+}
+
+priv fn finish_merged(
+    move bytes: Vec<u8>,
+    mut plan: MergePlan,
+    sources: [Source],
+    mut warnings: Vec<str>,
+) -> Vec<u8> fails { pdf.Error } {
+    finish_files(mut plan, sources)?
+    merge_notices(plan, mut warnings)
+    if plan.marks.is_empty() && plan.labels.nums.is_empty() && plan.files.is_empty() && !plan.has_annotations {
+        let result = apply_layers(move bytes, mut plan.layers)?
+        layer_notices(mut warnings, plan.layers)
+        return result
+    }
+    // Match layer groups to the original writer offsets before any reassembly.
+    let layered = apply_layers(move bytes, mut plan.layers)?
+    layer_notices(mut warnings, plan.layers)
+    let combined = if plan.has_annotations {
+        let linked = restore_run_links(move layered, plan.linked_pages.view_of(), sources)?
+        let clean = clean_merged_pages(move linked, mut warnings)?
+        let owned = copy_merged_annotations(move clean)?
+        if multiple_forms(plan.forms.view_of()) {
+            separate_fields(move owned, mut warnings)?
+        } else { move owned }
+    } else { move layered }
+    let data = combined.view_of()
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<< /Type /Catalog /Pages 2 0 R")
+    if plan.layers.states.len() > 0 {
+        let _ = append_layers(mut catalog, data, mut doc, plan.layers.states)?
+    }
+    emit_labels(mut catalog, plan.labels, pages.len())?
+    emit_outline(mut catalog, mut edits, plan.marks, pages.view_of())?
+    if plan.has_annotations {
+        merge_fields(mut catalog, mut edits, data, mut doc, pages.view_of(), sources, plan.forms.view_of(), mut warnings)?
+    }
+    let renamed = emit_attachments(mut catalog, mut edits, plan.files)?
+    if renamed > 0 { warnings.push("duplicate attachments were renamed ($renamed)") }
+    catalog.push_str(" >>")
+    put_body(mut edits, 1, catalog.into_vec())?
+    let restored = assemble_part(data, edits)?
+    if plan.has_annotations {
+        let parsed = pdf.parse_doc(restored.view_of())?
+        let cleanup = PartEdits { total: parsed.declared_size, replacements: Map.new(), extra: [] }
+        if remove_unused(restored.view_of(), mut parsed, mut cleanup)? > 0 {
+            return assemble_part(restored.view_of(), cleanup)?
+        }
+    }
+    return restored
+}
+
+test "document attachment coverage spans disjoint runs" {
+    let plan = new_merge_plan()
+    cover_pages(mut plan, 0, [1, 1], 2) ?? return assert(false)
+    cover_pages(mut plan, 2, [0], 2) ?? return assert(false)
+    assert(plan.remaining.lookup(0) == .Some(1))
+    cover_pages(mut plan, 0, [0], 2) ?? return assert(false)
+    assert(plan.remaining.lookup(0) == .Some(0))
+    assert(plan.remaining.lookup(2) == .Some(1))
+    assert(plan.file_sources.len() == 2)
+}

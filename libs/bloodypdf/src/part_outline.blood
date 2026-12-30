@@ -1,0 +1,496 @@
+namespace bloodypdf
+
+/// Top-level bookmarks have depth one.
+priv const MAX_OUTLINE_DEPTH: u64 = 32
+
+/// Limit for all outline objects added to one part.
+priv const MAX_OUTLINE_BYTES: u64 = 8388608
+
+/// A bookmark kept in the part. Items are stored in outline order, parents first.
+/// Position zero is the outline root and position `i + 1` is `items[i]`.
+priv struct OutlineItem {
+    pub title: str,
+    /// Object number of the target page in the generated part.
+    pub page: u64,
+    /// Position of the nearest kept ancestor.
+    pub parent: u64,
+    pub open: bool,
+}
+
+priv struct OutlineWalk {
+    pub page_numbers: Map<u32, u64>,
+    pub first_page: u64,
+    pub last_page: u64,
+    pub items: Vec<OutlineItem>,
+    pub visited: Set<u32>,
+    pub title_bytes: u64,
+}
+
+/// Links between kept items, keyed by position. A missing key means no link.
+priv struct OutlineLinks {
+    pub first: Map<u64, u64>,
+    pub last: Map<u64, u64>,
+    pub prev: Map<u64, u64>,
+    pub next: Map<u64, u64>,
+    /// Descendants shown when the item is open.
+    pub visible: Map<u64, u64>,
+}
+
+/// Rebuilds the bookmarks that target pages of `chapter`. `doc` and `pages` are the original document.
+/// Children of a dropped bookmark move up to its nearest kept ancestor.
+/// Bookmarks with an unsupported target are dropped without affecting other bookmarks.
+/// Returns false, with `catalog` and `edits` unchanged, when no bookmark targets the chapter
+/// or when the outline has an unsupported structure or a kept bookmark has an unsupported title.
+/// Fails on cycles and exceeded limits. The caller must discard the part after a failure.
+priv fn append_outline(
+    mut catalog: std.bytes.Bytes,
+    mut edits: PartEdits,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    chapter: Chapter,
+) -> bool fails { pdf.Error } {
+    let items = match (try collect_outline(data, mut doc, pages, chapter)) {
+        .Ok(found) => found,
+        .Err(error) => {
+            if is_outline_unsupported(error) {
+                return false
+            }
+            fail error
+        },
+    }
+    if items.is_empty() {
+        return false
+    }
+
+    let links = link_outline(items)
+    let root_id = edits.total + edits.extra.len()
+    let root = outline_root_body(links, root_id)
+    let total_bytes = add_outline_bytes(0, root.len())?
+    let added_root = add_body(mut edits, move root)?
+    assert(added_root == root_id)
+    for i in 0..items.len() {
+        let body = outline_item_body(items[i], i + 1, links, root_id)?
+        total_bytes = add_outline_bytes(total_bytes, body.len())?
+        let added_item = add_body(mut edits, move body)?
+        assert(added_item == root_id + i + 1)
+    }
+    catalog.push_str(" /Outlines $root_id 0 R")
+    return true
+}
+
+priv fn is_outline_unsupported(error: pdf.Error) -> bool {
+    return match (error) {
+        .Unsupported { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns the new running total. Expects `total` to be within the limit already.
+priv fn add_outline_bytes(total: u64, added: u64) -> u64 fails { pdf.Error } {
+    if added > MAX_OUTLINE_BYTES - total {
+        fail .LimitExceeded { what: "bookmark output bytes" }
+    }
+    return total + added
+}
+
+priv fn collect_outline(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    chapter: Chapter,
+) -> Vec<OutlineItem> fails { pdf.Error } {
+    let outlines = outline_root(data, mut doc)?
+    let walk = OutlineWalk {
+        page_numbers: number_pages(pages),
+        first_page: chapter.first,
+        last_page: chapter.last,
+        items: [],
+        visited: Set.new(),
+        title_bytes: 0,
+    }
+    collect_outline_children(data, mut doc, mut walk, outlines, 0, 1)?
+    return walk.items
+}
+
+/// Visits the children of `container` and their descendants in outline order.
+/// `parent` is the position that kept children attach to.
+priv fn collect_outline_children(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut walk: OutlineWalk,
+    container: pdf.ObjId,
+    parent: u64,
+    depth: u64,
+) fails { pdf.Error } {
+    let next = linked_object(data, doc, container, "First")?
+    while next is .Some(number) {
+        if depth > MAX_OUTLINE_DEPTH {
+            fail .LimitExceeded { what: "bookmark depth" }
+        }
+        if walk.visited.insert(number) == false {
+            fail .CycleDetected { obj_num: number.to_u64() }
+        }
+        if walk.visited.len() > max_bookmarks() {
+            fail .LimitExceeded { what: "bookmarks" }
+        }
+        let item = pdf.get_obj(data, mut doc, number)?
+        if dict_of(doc, item).is_none() {
+            fail .Unsupported { what: "bookmark is not a dictionary" }
+        }
+        let child_parent = parent
+        if outline_target(data, mut doc, item, walk.page_numbers)? is .Some(page) {
+            if page >= walk.first_page && page <= walk.last_page {
+                keep_outline_item(data, mut doc, mut walk, item, page, parent)?
+                child_parent = walk.items.len()
+            }
+        }
+        collect_outline_children(data, mut doc, mut walk, item, child_parent, depth + 1)?
+        next = linked_object(data, doc, item, "Next")?
+    }
+}
+
+/// Returns the one-based page of a bookmark, or `None` when its target is missing or unsupported.
+/// Other failures, such as damaged objects, are passed on.
+priv fn outline_target(
+    data: [u8],
+    mut doc: pdf.Doc,
+    item: pdf.ObjId,
+    page_numbers: Map<u32, u64>,
+) -> Option<u64> fails { pdf.Error } {
+    return match (try bookmark_page(data, mut doc, item, page_numbers)) {
+        .Ok(page) => .Some(page),
+        .Err(error) => {
+            if is_outline_unsupported(error) {
+                return .None
+            }
+            fail error
+        },
+    }
+}
+
+priv fn keep_outline_item(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut walk: OutlineWalk,
+    item: pdf.ObjId,
+    page: u64,
+    parent: u64,
+) fails { pdf.Error } {
+    let title = bookmark_title(data, mut doc, item)?
+    walk.title_bytes += title.len()
+    if walk.title_bytes > max_title_bytes() {
+        fail .LimitExceeded { what: "bookmark title bytes" }
+    }
+    let open = is_outline_open(data, mut doc, item)?
+    // The writer numbers the selected pages from object 3 in order.
+    let new_page = 3 + page - walk.first_page
+    walk.items.push(OutlineItem { title, page: new_page, parent, open })
+}
+
+/// A positive count marks an item whose children are shown.
+priv fn is_outline_open(data: [u8], mut doc: pdf.Doc, item: pdf.ObjId) -> bool fails { pdf.Error } {
+    let .Some(count) = property_id(data, mut doc, item, "Count")? else {
+        return false
+    }
+    return match (pdf.arena_get(doc.arena, count)) {
+        .Int(value) => value > 0,
+        _ => false,
+    }
+}
+
+priv fn link_outline(items: Vec<OutlineItem>) -> OutlineLinks {
+    let links = OutlineLinks {
+        first: Map.new(),
+        last: Map.new(),
+        prev: Map.new(),
+        next: Map.new(),
+        visible: Map.new(),
+    }
+    for i in 0..items.len() {
+        let position = i + 1
+        let parent = items[i].parent
+        if links.last.lookup(parent) is .Some(previous) {
+            links.prev.insert(position, previous)
+            links.next.insert(previous, position)
+        } else {
+            links.first.insert(parent, position)
+        }
+        links.last.insert(parent, position)
+    }
+    // Children follow their parents, so the reverse order completes each child first.
+    for i in 0..items.len() {
+        let position = items.len() - i
+        let parent = items[position - 1].parent
+        let shown: u64 = if items[position - 1].open { links.visible.lookup(position) ?? 0 } else { 0 }
+        let siblings: u64 = links.visible.lookup(parent) ?? 0
+        links.visible.insert(parent, siblings + shown + 1)
+    }
+    return links
+}
+
+priv fn outline_root_body(links: OutlineLinks, root_id: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Type /Outlines")
+    push_outline_link(mut out, "First", links.first.lookup(0), root_id)
+    push_outline_link(mut out, "Last", links.last.lookup(0), root_id)
+    let visible: u64 = links.visible.lookup(0) ?? 0
+    out.push_str(" /Count $visible >>")
+    return out.into_vec()
+}
+
+priv fn outline_item_body(
+    item: OutlineItem,
+    position: u64,
+    links: OutlineLinks,
+    root_id: u64,
+) -> Vec<u8> fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Title ")
+    write_utf16(mut out, item.title)?
+    out.push_str(" /Parent ${root_id + item.parent} 0 R")
+    push_outline_link(mut out, "Prev", links.prev.lookup(position), root_id)
+    push_outline_link(mut out, "Next", links.next.lookup(position), root_id)
+    push_outline_link(mut out, "First", links.first.lookup(position), root_id)
+    push_outline_link(mut out, "Last", links.last.lookup(position), root_id)
+    if links.visible.lookup(position) is .Some(visible) {
+        // A negative count keeps the item closed.
+        let sign = if item.open { "" } else { "-" }
+        out.push_str(" /Count ${sign}${visible}")
+    }
+    out.push_str(" /Dest [${item.page} 0 R /Fit] >>")
+    return out.into_vec()
+}
+
+priv fn push_outline_link(mut out: std.bytes.Bytes, key: str, target: Option<u64>, root_id: u64) {
+    if target is .Some(position) {
+        out.push_str(" /$key ${root_id + position} 0 R")
+    }
+}
+
+/// Returns the catalog entry and each added object on its own line, or "none".
+priv fn outline_part_text(extra: Vec<str>, first: u64, last: u64) -> str fails { pdf.Error } {
+    let catalog = if extra.is_empty() { "" } else { "/Outlines 6 0 R" }
+    let data = chapter_test_pdf(catalog, extra)
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let edits = PartEdits { total: 4 + last - first, replacements: Map.new(), extra: [] }
+    let out = std.bytes.Bytes.new()
+    let chapter = Chapter { title: "Part", first, last }
+    let written = append_outline(mut out, mut edits, data.view_of(), mut doc, pages.view_of(), chapter)?
+    assert(edits.replacements.len() == 0)
+    if written == false {
+        assert(out.is_empty())
+        assert(edits.extra.is_empty())
+        return "none"
+    }
+    let lines: Vec<str> = []
+    lines.push(std.text.from_utf8_slice(out.view_of()) ?? "invalid")
+    for i in 0..edits.extra.len() {
+        lines.push(std.text.from_utf8_slice(edits.extra[i].view_of()) ?? "invalid")
+    }
+    return std.text.join(lines, "\n")
+}
+
+priv fn outline_outcome(extra: Vec<str>, first: u64, last: u64) -> str {
+    return match (try outline_part_text(extra, first, last)) {
+        .Ok(text) => text,
+        .Err(error) => chapter_error(error),
+    }
+}
+
+/// Builds `count` bookmarks where each one is the only child of the one before.
+priv fn outline_chain(count: u64) -> Vec<str> {
+    let extra: Vec<str> = ["<< /First 7 0 R /Last 7 0 R >>"]
+    for i in 1..count {
+        extra.push("<< /Title (A) /First ${i + 7} 0 R /Last ${i + 7} 0 R /Dest [3 0 R /Fit] >>")
+    }
+    extra.push("<< /Title (A) /Dest [3 0 R /Fit] >>")
+    return extra
+}
+
+/// Builds `count` sibling bookmarks from object 8 that share the title in object 7.
+priv fn outline_siblings(title: str, count: u64) -> Vec<str> {
+    let extra: Vec<str> = ["<< /First 8 0 R >>", "($title)"]
+    for i in 1..count {
+        extra.push("<< /Title 7 0 R /Next ${i + 8} 0 R /Dest [3 0 R /Fit] >>")
+    }
+    extra.push("<< /Title 7 0 R /Dest [3 0 R /Fit] >>")
+    return extra
+}
+
+test "part outline keeps nesting and open state" {
+    let text = outline_part_text([
+        "<< /First 7 0 R /Last 10 0 R /Count 3 >>",
+        "<< /Title (A) /Next 10 0 R /First 8 0 R /Last 8 0 R /Count 1 /Dest [3 0 R /Fit] >>",
+        "<< /Title (B) /First 9 0 R /Last 9 0 R /Count -1 /Dest [4 0 R /Fit] >>",
+        "<< /Title (C) /Dest [4 0 R /XYZ 0 0 0] >>",
+        "<< /Title (D) /Prev 7 0 R /A << /S /GoTo /D [5 0 R /Fit] >> >>",
+    ], 1, 3)?
+    let expected: Vec<str> = [
+        " /Outlines 6 0 R",
+        "<< /Type /Outlines /First 7 0 R /Last 10 0 R /Count 3 >>",
+        "<< /Title <FEFF0041> /Parent 6 0 R /Next 10 0 R /First 8 0 R /Last 8 0 R /Count 1 /Dest [3 0 R /Fit] >>",
+        "<< /Title <FEFF0042> /Parent 7 0 R /First 9 0 R /Last 9 0 R /Count -1 /Dest [4 0 R /Fit] >>",
+        "<< /Title <FEFF0043> /Parent 8 0 R /Dest [4 0 R /Fit] >>",
+        "<< /Title <FEFF0044> /Parent 6 0 R /Prev 7 0 R /Dest [5 0 R /Fit] >>",
+    ]
+    assert(text == std.text.join(expected, "\n"))
+}
+
+test "part outline promotes children of dropped parents" {
+    let text = outline_part_text([
+        "<< /First 7 0 R /Last 10 0 R /Count 4 >>",
+        "<< /Title (A) /Next 10 0 R /First 8 0 R /Last 9 0 R /Count 2 /Dest [3 0 R /Fit] >>",
+        "<< /Title (B) /Next 9 0 R /Dest [4 0 R /Fit] >>",
+        "<< /Title (C) /Prev 8 0 R /Dest [5 0 R /Fit] >>",
+        "<< /Title (D) /Prev 7 0 R /Dest [5 0 R /Fit] >>",
+    ], 2, 3)?
+    let expected: Vec<str> = [
+        " /Outlines 5 0 R",
+        "<< /Type /Outlines /First 6 0 R /Last 8 0 R /Count 3 >>",
+        "<< /Title <FEFF0042> /Parent 5 0 R /Next 7 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title <FEFF0043> /Parent 5 0 R /Prev 6 0 R /Next 8 0 R /Dest [4 0 R /Fit] >>",
+        "<< /Title <FEFF0044> /Parent 5 0 R /Prev 7 0 R /Dest [4 0 R /Fit] >>",
+    ]
+    assert(text == std.text.join(expected, "\n"))
+}
+
+test "part outline drops headings without a target" {
+    let text = outline_part_text([
+        "<< /First 7 0 R /Last 7 0 R /Count 1 >>",
+        "<< /Title (A) /First 8 0 R /Last 8 0 R /Count -1 >>",
+        "<< /Title (B) /Dest [3 0 R /Fit] >>",
+    ], 1, 1)?
+    let expected: Vec<str> = [
+        " /Outlines 4 0 R",
+        "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>",
+        "<< /Title <FEFF0042> /Parent 4 0 R /Dest [3 0 R /Fit] >>",
+    ]
+    assert(text == std.text.join(expected, "\n"))
+}
+
+test "part outline leaves output unchanged without usable bookmarks" {
+    assert(outline_outcome([], 1, 3) == "none")
+    assert(outline_outcome(["<< /Count 0 >>"], 1, 3) == "none")
+    assert(outline_outcome(outline_chain(1), 2, 3) == "none")
+}
+
+/// Target entries that `bookmark_page` reports as unsupported.
+priv fn unsupported_targets() -> Vec<str> {
+    return [
+        "/Dest (intro)",
+        "/Dest /intro",
+        "/Dest []",
+        "/Dest [2 0 R /Fit]",
+        "/A << /S /URI /URI (x) >>",
+        "/A << /S /GoTo /D (intro) >>",
+    ]
+}
+
+test "part outline drops only bookmarks with unsupported targets" {
+    let expected: Vec<str> = [
+        " /Outlines 6 0 R",
+        "<< /Type /Outlines /First 7 0 R /Last 10 0 R /Count 4 >>",
+        "<< /Title <FEFF0041> /Parent 6 0 R /Next 10 0 R /First 8 0 R /Last 9 0 R /Count 2 /Dest [3 0 R /Fit] >>",
+        "<< /Title <FEFF0043> /Parent 7 0 R /Next 9 0 R /Dest [4 0 R /Fit] >>",
+        "<< /Title <FEFF0044> /Parent 7 0 R /Prev 8 0 R /Dest [4 0 R /Fit] >>",
+        "<< /Title <FEFF0045> /Parent 6 0 R /Prev 7 0 R /Dest [5 0 R /Fit] >>",
+    ]
+    let targets = unsupported_targets()
+    for i in 0..targets.len() {
+        // The unsupported bookmark B has the parent A, the child C and the sibling D.
+        let text = outline_part_text([
+            "<< /First 7 0 R /Last 11 0 R /Count 5 >>",
+            "<< /Title (A) /Next 11 0 R /First 8 0 R /Last 10 0 R /Count 3 /Dest [3 0 R /Fit] >>",
+            "<< /Title (B) /Next 10 0 R /First 9 0 R /Last 9 0 R /Count 1 ${targets[i]} >>",
+            "<< /Title (C) /Dest [4 0 R /Fit] >>",
+            "<< /Title (D) /Prev 8 0 R /Dest [4 0 R /Fit] >>",
+            "<< /Title (E) /Prev 7 0 R /Dest [5 0 R /Fit] >>",
+        ], 1, 3)?
+        assert(text == std.text.join(expected, "\n"))
+    }
+}
+
+test "part outline leaves output unchanged when every target is unsupported" {
+    let targets = unsupported_targets()
+    for i in 0..targets.len() {
+        let outcome = outline_outcome(["<< /First 7 0 R >>", "<< /Title (A) ${targets[i]} >>"], 1, 3)
+        assert(outcome == "none")
+    }
+}
+
+test "part outline leaves output unchanged for an unsupported structure" {
+    let broken: Vec<str> = [
+        "<< /Dest [3 0 R /Fit] >>",
+        "(text)",
+        "<< /Title (B) /First (text) /Dest [3 0 R /Fit] >>",
+        "<< /Title (B) /First (text) /Dest (intro) >>",
+    ]
+    for i in 0..broken.len() {
+        let outcome = outline_outcome([
+            "<< /First 7 0 R >>",
+            "<< /Title (A) /Next 8 0 R /Dest [3 0 R /Fit] >>",
+            broken[i].clone(),
+        ], 1, 3)
+        assert(outcome == "none")
+    }
+}
+
+test "part outline checks structure below unsupported targets" {
+    let cycle = outline_outcome([
+        "<< /First 7 0 R >>",
+        "<< /Title (A) /First 8 0 R /Dest (intro) >>",
+        "<< /Title (B) /First 7 0 R /Dest [3 0 R /Fit] >>",
+    ], 1, 3)
+    assert(cycle == "cycle 7")
+
+    let chain = outline_chain(MAX_OUTLINE_DEPTH + 1)
+    let unsupported: Vec<str> = []
+    for i in 0..chain.len() {
+        unsupported.push(chain[i].replace("/Dest [3 0 R /Fit]", "/Dest (intro)"))
+    }
+    assert(outline_outcome(unsupported, 1, 3) == "limit bookmark depth")
+}
+
+test "part outline rejects cycles" {
+    let sibling = outline_outcome([
+        "<< /First 7 0 R >>",
+        "<< /Title (A) /Next 7 0 R /Dest [3 0 R /Fit] >>",
+    ], 1, 3)
+    assert(sibling == "cycle 7")
+    let ancestor = outline_outcome([
+        "<< /First 7 0 R >>",
+        "<< /Title (A) /First 8 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title (B) /First 7 0 R /Dest [3 0 R /Fit] >>",
+    ], 1, 3)
+    assert(ancestor == "cycle 7")
+}
+
+test "part outline limits depth" {
+    assert(outline_outcome(outline_chain(MAX_OUTLINE_DEPTH), 1, 3).starts_with(" /Outlines 6 0 R"))
+    assert(outline_outcome(outline_chain(MAX_OUTLINE_DEPTH + 1), 1, 3) == "limit bookmark depth")
+}
+
+test "part outline limits the bookmark count" {
+    assert(outline_outcome(outline_siblings("A", max_bookmarks()), 1, 3).starts_with(" /Outlines 6 0 R"))
+    assert(outline_outcome(outline_siblings("A", max_bookmarks() + 1), 1, 3) == "limit bookmarks")
+}
+
+test "part outline limits title bytes" {
+    let title = ""
+    for _ in 0..MAX_TEXT_BYTES {
+        title.push("a")
+    }
+    let count = max_title_bytes() / MAX_TEXT_BYTES + 1
+    assert(outline_outcome(outline_siblings(title, count), 1, 3) == "limit bookmark title bytes")
+}
+
+test "part outline limits output bytes" {
+    assert(add_outline_bytes(MAX_OUTLINE_BYTES - 1, 1)? == MAX_OUTLINE_BYTES)
+    let outcome = match (try add_outline_bytes(MAX_OUTLINE_BYTES, 1)) {
+        .Ok(_) => "allowed",
+        .Err(error) => chapter_error(error),
+    }
+    assert(outcome == "limit bookmark output bytes")
+}

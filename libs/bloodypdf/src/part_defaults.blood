@@ -1,0 +1,610 @@
+namespace bloodypdf
+
+/// Maximum size of copied form font programs across one output.
+priv const FONT_PROGRAM_BYTES: u64 = 67108864
+
+/// Most entries accepted in the font resources of a form.
+priv const DEFAULTS_MAX_FONTS: u64 = 1024
+
+/// Most bytes written for all font objects and their resource entries together.
+priv const DEFAULTS_MAX_BYTES: u64 = 1048576
+
+/// Longest default appearance string that is copied.
+priv const DEFAULTS_MAX_APPEARANCE: u64 = 4096
+
+/// Most items in an encoding difference array, enough for every code and name.
+priv const DEFAULTS_MAX_DIFFERENCES: u64 = 512
+
+/// Longest glyph name accepted in an encoding.
+priv const DEFAULTS_MAX_GLYPH_NAME: u64 = 127
+
+/// Longest source spelling accepted for a real glyph width.
+priv const DEFAULTS_MAX_WIDTH_TEXT: u64 = 32
+
+priv struct FieldStyle {
+    priv entries: std.bytes.Bytes,
+    priv has_fonts: bool,
+}
+
+/// Returns the default field styles of the source form as raw dictionary entries.
+/// The result is empty or starts with a space, and belongs inside a new AcroForm.
+/// Q is copied when valid. DR holds fresh copies of the supported fonts only.
+/// DA is copied only when DR is present and holds every font that DA selects.
+/// Unsupported styles are left out. Malformed objects and exceeded limits fail,
+/// and `edits` may then hold unused fonts and must be discarded.
+priv fn field_defaults(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut edits: PartEdits,
+    helv: Option<u32>,
+) -> FieldStyle fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    let .Some((root_num, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let scan = FieldScan {
+        steps: FIELD_STEPS,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    field_spend(doc, mut scan, 1)?
+    let root = pdf.get_obj(data, mut doc, root_num)?
+    let .Some(form) = field_child(data, mut doc, mut scan, root, "AcroForm")? else { return FieldStyle { entries: move out, has_fonts: false } }
+
+    let appearances = field_child(data, mut doc, mut scan, form.id, "NeedAppearances")?
+    if appearances is .Some(value) {
+        if pdf.arena_get(doc.arena, value.id) is .Bool(true) {
+            part_value_text(mut out, " /NeedAppearances true")?
+        }
+    }
+    let alignment = field_child(data, mut doc, mut scan, form.id, "Q")?
+    if alignment is .Some(value) {
+        if defaults_int_within(doc, value.id, 2) {
+            part_value_text(mut out, " /Q ")?
+            copy_value(mut out, data, doc, value.id)?
+        }
+    }
+
+    let entries = std.bytes.Bytes.new()
+    let copied: Set<str> = Set.new()
+    let resources = field_child(data, mut doc, mut scan, form.id, "DR")?
+    if resources is .Some(resource) {
+        let fonts = field_child(data, mut doc, mut scan, resource.id, "Font")?
+        if fonts is .Some(font_dict) {
+            copied = defaults_copy_fonts(mut entries, data, mut doc, mut scan, font_dict.id, helv.is_some(), mut edits)?
+        }
+    }
+    // A font that was not copied may already be present in a widget.
+    if helv is .Some(num) {
+        if copied.insert("/Helv") {
+            part_value_text(mut entries, " /Helv $num 0 R")?
+        }
+    }
+    if entries.is_empty() {
+        return FieldStyle { entries: move out, has_fonts: false }
+    }
+    part_value_text(mut out, " /DR << /Font <<")?
+    out.push_bytes(entries.view_of())
+    part_value_text(mut out, " >> >>")?
+
+    let appearance = field_child(data, mut doc, mut scan, form.id, "DA")?
+    if appearance is .Some(value) {
+        if pdf.arena_get(doc.arena, value.id) is .Str(span) {
+            if span.len <= DEFAULTS_MAX_APPEARANCE {
+                let raw = part_value_span(out.len(), data, doc, span)?
+                if defaults_fonts_match(raw.view_of(), copied) {
+                    part_value_text(mut out, " /DA ")?
+                    copy_value(mut out, data, doc, value.id)?
+                    return FieldStyle { entries: move out, has_fonts: true }
+                }
+            }
+        }
+    }
+    if helv.is_some() {
+        part_value_text(mut out, " /DA (/Helv 0 Tf 0 g)")?
+    }
+    return FieldStyle { entries: move out, has_fonts: true }
+}
+
+/// Adds one object per supported font and writes its resource entry to `entries`.
+/// Returns the escaped names, with their slash, of the fonts that were copied.
+/// With `has_widget_helv`, a Helv that has widths is left to the widget's font.
+priv fn defaults_copy_fonts(
+    mut entries: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    fonts: pdf.ObjId,
+    has_widget_helv: bool,
+    mut edits: PartEdits,
+) -> Set<str> fails { pdf.Error } {
+    let seen: Set<str> = Set.new()
+    let copied: Set<str> = Set.new()
+    let .Dict { start, len } = pdf.arena_get(doc.arena, fonts) else { return copied }
+    if len.to_u64() > DEFAULTS_MAX_FONTS {
+        fail .LimitExceeded { what: "form font count" }
+    }
+    let programs = EmbeddedFontBudget { left: FONT_PROGRAM_BYTES }
+    let body_bytes: u64 = 0
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let at = start.to_u64() + i
+        let name = defaults_font_name(data, doc, at)?
+        // The first of several equal names wins, even when its font is unsupported.
+        if seen.insert(name.clone()) {
+            let value = doc.arena.entries()[at].val
+            let copy_widths = !(has_widget_helv && name == "/Helv")
+            let font = defaults_font_body(data, mut doc, mut scan, value, copy_widths)?
+            if font.is_none() {
+                font = embedded_form_font(data, mut doc, mut scan, value, mut edits, mut programs)?
+            }
+            if font is .Some(body) {
+                body_bytes += body.len()
+                let num = add_body(mut edits, std.bytes.of_str(body))?
+                part_value_text(mut entries, " $name $num 0 R")?
+                if body_bytes + entries.len() > DEFAULTS_MAX_BYTES {
+                    fail .LimitExceeded { what: "form font output" }
+                }
+                let _ = copied.insert(name.clone())
+            }
+        }
+    }
+    return copied
+}
+
+/// Returns the escaped key of a slot in the arena's shared entry storage.
+priv fn defaults_font_name(data: [u8], doc: pdf.Doc, at: u64) -> str fails { pdf.Error } {
+    let name = std.bytes.Bytes.new()
+    copy_key(mut name, data, doc, doc.arena.entries()[at].key)?
+    return defaults_ascii(name)?
+}
+
+/// Converts generated text, which is always ASCII.
+priv fn defaults_ascii(bytes: std.bytes.Bytes) -> str fails { pdf.Error } {
+    return match (try bytes.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => fail .Unsupported { what: "form font text" },
+    }
+}
+
+/// Builds a new font dictionary, or returns `None` when the font is unsupported.
+/// Fonts with a descriptor are not plain standard fonts.
+/// Fonts with widths are supported only when `copy_widths` is set.
+priv fn defaults_font_body(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    value: pdf.ObjId,
+    copy_widths: bool,
+)-> Option<str> fails { pdf.Error } {
+    let .Some(font) = field_load(data, mut doc, mut scan, value)? else { return .None }
+    let .Some(kind) = field_child(data, mut doc, mut scan, font.id, "Type")? else { return .None }
+    let .Some(subtype) = field_child(data, mut doc, mut scan, font.id, "Subtype")? else { return .None }
+    if !is_name(data, doc, kind.id, "Font") || !is_name(data, doc, subtype.id, "Type1") {
+        return .None
+    }
+    let descriptor = field_child(data, mut doc, mut scan, font.id, "FontDescriptor")?
+    if descriptor.is_some() {
+        return .None
+    }
+    let .Some(widths) = defaults_widths(data, mut doc, mut scan, font.id)? else { return .None }
+    if !widths.is_empty() && !copy_widths {
+        return .None
+    }
+    let .Some(base) = field_child(data, mut doc, mut scan, font.id, "BaseFont")? else { return .None }
+    let .Some(base_name) = defaults_known_name(data, doc, base.id, defaults_standard_fonts()) else {
+        return .None
+    }
+    let .Some(encoding) = defaults_encoding(data, mut doc, mut scan, font.id)? else { return .None }
+    return .Some("<< /Type /Font /Subtype /Type1 /BaseFont /$base_name$encoding$widths >>")
+}
+
+/// Returns the FirstChar, LastChar and Widths entries of a font with a leading space.
+/// The text is empty without widths, and `None` means they are unsupported.
+/// Widths are resolved before copying, so no source reference is written.
+priv fn defaults_widths(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    font: pdf.ObjId,
+) -> Option<str> fails { pdf.Error } {
+    let .Some(widths) = field_child(data, mut doc, mut scan, font, "Widths")? else { return .Some("") }
+    let .Some(first) = defaults_char_code(data, mut doc, mut scan, font, "FirstChar")? else { return .None }
+    let .Some(last) = defaults_char_code(data, mut doc, mut scan, font, "LastChar")? else { return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, widths.id) else { return .None }
+    // Both codes fit in a byte, so matching counts also bound the array.
+    if last < first || len.to_u64() != last - first + 1 {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.new()
+    part_value_text(mut out, " /FirstChar $first /LastChar $last /Widths [")?
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let .Some(width) = field_load(data, mut doc, mut scan, item)? else { return .None }
+        if !defaults_is_width(data, doc, width.id)? {
+            return .None
+        }
+        if i > 0 {
+            part_value_text(mut out, " ")?
+        }
+        copy_value(mut out, data, doc, width.id)?
+    }
+    part_value_text(mut out, "]")?
+    return .Some(defaults_ascii(out)?)
+}
+
+/// Returns a character code entry, or `None` unless it is an integer from 0 to 255.
+priv fn defaults_char_code(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    font: pdf.ObjId,
+    key: str,
+) -> Option<u64> fails { pdf.Error } {
+    let .Some(node) = field_child(data, mut doc, mut scan, font, key)? else { return .None }
+    let .Int(value) = pdf.arena_get(doc.arena, node.id) else { return .None }
+    if value < 0 || value > 255 {
+        return .None
+    }
+    return .Some(value.to_u64())
+}
+
+/// Accepts a resolved number that is not negative and has a short spelling.
+priv fn defaults_is_width(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> bool fails { pdf.Error } {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Int(value) => value >= 0,
+        .Real(span) => {
+            if span.len > DEFAULTS_MAX_WIDTH_TEXT {
+                return false
+            }
+            let number = part_value_span(0, data, doc, span)?
+            return defaults_is_size(defaults_ascii(number)?)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the encoding entry of a font with its leading space.
+/// The text is empty without an encoding, and `None` means it is unsupported.
+priv fn defaults_encoding(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    font: pdf.ObjId,
+) -> Option<str> fails { pdf.Error } {
+    let .Some(encoding) = field_child(data, mut doc, mut scan, font, "Encoding")? else { return .Some("") }
+    if defaults_known_name(data, doc, encoding.id, defaults_encodings()) is .Some(name) {
+        return .Some(" /Encoding /$name")
+    }
+    if !is_dict(doc, encoding.id) {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.new()
+    part_value_text(mut out, " /Encoding << /Type /Encoding")?
+    let base = field_child(data, mut doc, mut scan, encoding.id, "BaseEncoding")?
+    if base is .Some(node) {
+        let .Some(name) = defaults_known_name(data, doc, node.id, defaults_encodings()) else {
+            return .None
+        }
+        part_value_text(mut out, " /BaseEncoding /$name")?
+    }
+    let differences = field_child(data, mut doc, mut scan, encoding.id, "Differences")?
+    if differences is .Some(list) {
+        if !defaults_differences_supported(doc, list.id) {
+            return .None
+        }
+        part_value_text(mut out, " /Differences ")?
+        copy_value(mut out, data, doc, list.id)?
+    }
+    part_value_text(mut out, " >>")?
+    return .Some(defaults_ascii(out)?)
+}
+
+/// Accepts a short array of direct codes and glyph names that starts with a code.
+/// This also guarantees that copying the array cannot copy a source reference.
+priv fn defaults_differences_supported(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else { return false }
+    if len.to_u64() > DEFAULTS_MAX_DIFFERENCES {
+        return false
+    }
+    for i in 0..len.to_u64() {
+        let item = doc.arena.items()[start.to_u64() + i]
+        let glyph = match (pdf.arena_get(doc.arena, item)) {
+            .Name(span) => i > 0 && span.len <= DEFAULTS_MAX_GLYPH_NAME,
+            _ => false,
+        }
+        if !glyph && !defaults_int_within(doc, item, 255) {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn defaults_int_within(doc: pdf.Doc, id: pdf.ObjId, max: i64) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Int(value) => value >= 0 && value <= max,
+        _ => false,
+    }
+}
+
+priv fn defaults_known_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId, names: Vec<str>) -> Option<str> {
+    for i in 0..names.len() {
+        if is_name(data, doc, id, names[i]) {
+            return .Some(names[i].clone())
+        }
+    }
+    return .None
+}
+
+priv fn defaults_encodings() -> Vec<str> {
+    return ["WinAnsiEncoding", "MacRomanEncoding"]
+}
+
+priv fn defaults_standard_fonts() -> Vec<str> {
+    return [
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+        "Times-Roman",
+        "Times-Bold",
+        "Times-Italic",
+        "Times-BoldItalic",
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+        "Symbol",
+        "ZapfDingbats",
+    ]
+}
+
+/// Reports whether an appearance selects a font and every selected font is in `fonts`.
+/// Appearances with strings, arrays, comments or unusual bytes are not matched.
+priv fn defaults_fonts_match(appearance: [u8], fonts: Set<str>) -> bool {
+    // Rewriting separators as spaces also splits names that follow a token directly.
+    let spaced = std.bytes.Bytes.new()
+    for i in 0..appearance.len() {
+        let byte = appearance[i]
+        if defaults_is_space(byte) {
+            spaced.push_byte(0x20)
+        } else if byte == '/' {
+            spaced.push_str(" /")
+        } else if byte == '#' || part_value_is_regular(byte) {
+            spaced.push_byte(byte)
+        } else {
+            return false
+        }
+    }
+    let text = match (try spaced.to_str()) {
+        .Ok(value) => value,
+        // Not reachable, because only ASCII bytes are written above.
+        .Err(_) => return false,
+    }
+    let words = text.split(" ")
+    let tokens: Vec<str> = []
+    for i in 0..words.len() {
+        if !words[i].is_empty() {
+            tokens.push(words[i].clone())
+        }
+    }
+    let selected = false
+    for i in 0..tokens.len() {
+        if tokens[i] == "Tf" {
+            if i < 2 || !fonts.contains(tokens[i - 2]) || !defaults_is_size(tokens[i - 1]) {
+                return false
+            }
+            selected = true
+        }
+    }
+    return selected
+}
+
+priv fn defaults_is_space(byte: u8) -> bool {
+    return byte == 0x20 || byte == 0x00 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
+}
+
+/// Accepts an unsigned decimal number.
+priv fn defaults_is_size(text: str) -> bool {
+    let digits: u64 = 0
+    let points: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if is_part_digit(byte) {
+            digits += 1
+        } else if byte == '.' {
+            points += 1
+        } else {
+            return false
+        }
+    }
+    return digits > 0 && points <= 1
+}
+
+/// Returns the entries followed by each added object, or the kind of failure.
+/// Extra source objects start at 4 and added objects start at 20.
+priv fn defaults_test_outcome(form: str, extras: Vec<str>) -> str {
+    return match (try defaults_test_run(form, extras)) {
+        .Ok(text) => text,
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn defaults_test_run(form: str, extras: Vec<str>) -> str fails { pdf.Error } {
+    let bytes = inventory_fixture("/AcroForm $form", "", extras, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = part_test_edits(20)
+    let style = field_defaults(bytes.view_of(), mut doc, mut edits, .None)?
+    let out = move style.entries
+    for i in 0..edits.extra.len() {
+        out.push_str("|")
+        out.push_bytes(edits.extra[i].view_of())
+    }
+    return defaults_ascii(out)?
+}
+
+/// Runs a form whose only font is `font`, named Helv and selected by DA.
+priv fn defaults_test_font(font: str) -> str {
+    return defaults_test_outcome("<< /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 4 0 R >> >> >>", [font.clone()])
+}
+
+priv fn defaults_test_match(appearance: str) -> bool {
+    let fonts: Set<str> = Set.new()
+    let _ = fonts.insert("/Helv")
+    let _ = fonts.insert("/A#20B")
+    return defaults_fonts_match(std.bytes.of_str(appearance).view_of(), fonts)
+}
+
+test "part defaults copy alignment fonts and appearance" {
+    let form = "<< /Q 1 /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 4 0 R /TiRo 5 0 R >> >> >>"
+    let extras: Vec<str> = [
+        "<< /Type /Font /Subtype /Type1 /Name /Helv /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>",
+    ]
+    let entries = " /Q 1 /DR << /Font << /Helv 20 0 R /TiRo 21 0 R >> >> /DA <2F48656C76203020546620302067>"
+    let helv = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+    let tiro = "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>"
+    assert(defaults_test_outcome(form, extras) == "$entries|$helv|$tiro")
+}
+
+test "part defaults rebuild an indirect encoding without references" {
+    let form = "<< /DR << /Font << /Helv 4 0 R >> >> >>"
+    let extras: Vec<str> = [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 5 0 R >>",
+        "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences 6 0 R /Other 7 0 R >>",
+        "[24 /breve /caron 128 /bullet]",
+    ]
+    let encoding = "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [24 /breve /caron 128 /bullet] >>"
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding $encoding >>"
+    assert(defaults_test_outcome(form, extras) == " /DR << /Font << /Helv 20 0 R >> >>|$font")
+}
+
+test "part defaults without usable entries are empty" {
+    assert(defaults_test_outcome("null", []) == "")
+    assert(defaults_test_outcome("<< /Fields [] >>", []) == "")
+    assert(defaults_test_outcome("<< /DA (/Helv 0 Tf) /DR 99 0 R >>", []) == "")
+    assert(defaults_test_outcome("<< /DA (/Helv 0 Tf) /DR << /Font 7 >> >>", []) == "")
+}
+
+test "part defaults accept only defined alignments" {
+    assert(defaults_test_outcome("<< /Q 0 >>", []) == " /Q 0")
+    assert(defaults_test_outcome("<< /Q 4 0 R >>", ["2"]) == " /Q 2")
+    assert(defaults_test_outcome("<< /Q 3 >>", []) == "")
+    assert(defaults_test_outcome("<< /Q -1 >>", []) == "")
+    assert(defaults_test_outcome("<< /Q /Left >>", []) == "")
+}
+
+test "part defaults skip unsupported fonts" {
+    let head = "<< /Type /Font /Subtype /Type1 /BaseFont"
+    assert(defaults_test_font("$head /Helvetica >>") != "")
+    assert(defaults_test_font("null") == "")
+    assert(defaults_test_font("$head /ArialMT >>") == "")
+    assert(defaults_test_font("<< /Type /Font /Subtype /TrueType /BaseFont /Helvetica >>") == "")
+    assert(defaults_test_font("$head /Helvetica /FontDescriptor << /Flags 32 >> >>") == "")
+    assert(defaults_test_font("$head /Helvetica /Widths [500] >>") == "")
+    assert(defaults_test_font("$head /Helvetica /Encoding /Identity-H >>") == "")
+    assert(defaults_test_font("$head /Helvetica /Encoding << /Differences [/a] >> >>") == "")
+    assert(defaults_test_font("$head /Helvetica /Encoding << /Differences [256 /a] >> >>") == "")
+    assert(defaults_test_font("$head /Helvetica /Encoding << /Differences [1 3 0 R] >> >>") == "")
+}
+
+test "part defaults preserve widths without a widget appearance" {
+    let form = "<< /NeedAppearances true /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 4 0 R >> >> >>"
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 33 /Widths [278 277.5] >>"
+    let entries = " /NeedAppearances true /DR << /Font << /Helv 20 0 R >> >> /DA <2F48656C76203020546620302067>"
+    assert(defaults_test_outcome(form, [font.clone()]) == "$entries|$font")
+}
+
+test "part defaults resolve indirect widths" {
+    let form = "<< /DR << /Font << /Helv 4 0 R >> >> >>"
+    let extras: Vec<str> = [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 5 0 R /LastChar 33 /Widths 6 0 R >>",
+        "32",
+        "[7 0 R 278]",
+        "277.5",
+    ]
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 33 /Widths [277.5 278] >>"
+    assert(defaults_test_outcome(form, extras) == " /DR << /Font << /Helv 20 0 R >> >>|$font")
+}
+
+test "part defaults copy widths beside another standard font" {
+    let form = "<< /DR << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> /DA (/Helv 12 Tf 1 0 0 rg) >>"
+    let helv = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 32 /Widths [278] >>"
+    let zadb = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>"
+    let entries = " /DR << /Font << /Helv 20 0 R /ZaDb 21 0 R >> >> /DA <2F48656C76203132205466203120302030207267>"
+    assert(defaults_test_outcome(form, [helv.clone(), zadb.clone()]) == "$entries|$helv|$zadb")
+}
+
+test "part defaults skip fonts with invalid widths" {
+    let head = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
+    assert(defaults_test_font("$head /FirstChar 255 /LastChar 255 /Widths [0] >>") != "")
+    // The array must hold exactly one width for each code.
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 33 /Widths [278] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [278 278] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 33 /LastChar 32 /Widths [] >>") == "")
+    // Both codes are required and must fit in a byte.
+    assert(defaults_test_font("$head /LastChar 32 /Widths [278] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /Widths [278] >>") == "")
+    assert(defaults_test_font("$head /FirstChar -1 /LastChar -1 /Widths [278] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 256 /LastChar 256 /Widths [278] >>") == "")
+    // Every width must be a number that is not negative.
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths 278 >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [/a] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [null] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [99 0 R] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [-278] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [-277.5] >>") == "")
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [0.0000000000000000000000000000000001] >>") == "")
+    // A descriptor still excludes the font when its widths are valid.
+    assert(defaults_test_font("$head /FirstChar 32 /LastChar 32 /Widths [278] /FontDescriptor << /Flags 32 >> >>") == "")
+}
+
+test "part defaults omit an appearance whose font was not copied" {
+    let form = "<< /DA (/Arial 0 Tf) /DR << /Font << /Helv 4 0 R /Arial 5 0 R >> >> >>"
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    let extras: Vec<str> = [font.clone(), "<< /Type /Font /Subtype /TrueType /BaseFont /ArialMT >>"]
+    assert(defaults_test_outcome(form, extras) == " /DR << /Font << /Helv 20 0 R >> >>|$font")
+}
+
+test "part defaults match fonts selected by an appearance" {
+    assert(defaults_test_match("/Helv 0 Tf 0 g"))
+    assert(defaults_test_match("0 0 1 rg/Helv\n12.5 Tf"))
+    assert(defaults_test_match("/A#20B 9 Tf"))
+    assert(!defaults_test_match(""))
+    assert(!defaults_test_match("0 g"))
+    assert(!defaults_test_match("Tf"))
+    assert(!defaults_test_match("/Helv Tf"))
+    assert(!defaults_test_match("/Helv . Tf"))
+    assert(!defaults_test_match("/Other 12 Tf"))
+    assert(!defaults_test_match("/Helv 12 Tf /Other 12 Tf"))
+    assert(!defaults_test_match("(/Helv 12 Tf)"))
+    assert(!defaults_test_match("% /Helv 12 Tf"))
+}
+
+test "part defaults bound the font count" {
+    let fonts = ""
+    for i in 0..DEFAULTS_MAX_FONTS {
+        fonts.push("/F$i null ")
+    }
+    assert(defaults_test_outcome("<< /DR << /Font << $fonts >> >> >>", []) == "")
+    fonts.push("/Last null")
+    assert(defaults_test_outcome("<< /DR << /Font << $fonts >> >> >>", []) == "limit")
+}
+
+test "part defaults combine a widget font with other standard resources" {
+    let form = "<< /DR << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> /DA (/Helv 12 Tf 1 0 0 rg) >>"
+    let bytes = inventory_fixture("/AcroForm $form", "", [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Widths [278] /FirstChar 32 /LastChar 32 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+    ], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = part_test_edits(20)
+    let style = field_defaults(bytes.view_of(), mut doc, mut edits, .Some(13))?
+    assert(style.has_fonts)
+    assert(defaults_ascii(style.entries)? == " /DR << /Font << /ZaDb 20 0 R /Helv 13 0 R >> >> /DA <2F48656C76203132205466203120302030207267>")
+}

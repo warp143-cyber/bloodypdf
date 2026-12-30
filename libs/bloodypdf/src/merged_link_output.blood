@@ -1,0 +1,454 @@
+namespace bloodypdf
+
+/// State shared by all pages while destinations are restored.
+priv struct CrossRepair {
+    /// Supplies the bounded lookups. Its target and null sets stay unused.
+    priv cleaner: LinkCleaner,
+    /// Indirect annotations already examined, with the link that reached them.
+    priv seen: Map<u32, CrossLink>,
+}
+
+/// Reconnects links whose target page was written by a separate run.
+/// `bytes` must be writer output, where every object has generation zero.
+/// Only explicit destinations that start with a literal null are changed.
+/// Returns the input as it is when no destination needs a change.
+/// Fails on links outside the document, malformed pages and exceeded limits.
+priv fn repair_cross_links(move bytes: Vec<u8>, links: [CrossLink]) -> Vec<u8> fails { pdf.Error } {
+    if links.len() == 0 { return bytes }
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    cross_links_within(data, mut doc, pages.view_of(), links, mut edits, MAX_LINK_STEPS, OWN_ANNOTS_BYTES)?
+    if edits.replacements.len() == 0 { return bytes }
+    return assemble_part(data, edits)?
+}
+
+priv fn cross_links_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    links: [CrossLink],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) fails { pdf.Error } {
+    // Links of one page form a chain, so unsorted input needs no sorting.
+    // The value `links.len()` ends a chain.
+    let latest: Map<u64, u64> = Map.new()
+    let earlier: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..links.len() {
+        let page = links[i].page
+        if page >= pages.len() || links[i].target >= pages.len() {
+            fail .InvalidPageRange { msg: "a cross link names a missing page" }
+        }
+        if latest.lookup(page) is .Some(previous) {
+            earlier.push(previous)
+        } else {
+            order.push(page)
+            earlier.push(links.len())
+        }
+        latest.insert(page, i)
+    }
+
+    let cleaner = LinkCleaner {
+        targets: Set.new(),
+        nulled: Set.new(),
+        steps: steps,
+        bytes_left: bytes_left,
+        max_nodes: arena_nodes(doc) + MAX_LINK_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + MAX_LINK_POOL,
+    }
+    let repair = CrossRepair { cleaner: move cleaner, seen: Map.new() }
+    for i in 0..order.len() {
+        let batch: Vec<CrossLink> = []
+        let at = latest.lookup(order[i]) ?? links.len()
+        while at < links.len() {
+            batch.push(links[at])
+            at = earlier[at]
+        }
+        cross_link_page(data, mut doc, mut repair, pages, order[i], batch.view_of(), mut edits)?
+    }
+}
+
+/// Repairs the links of one page. Indirect annotations are replaced in place.
+/// Direct ones are written into the page, so a list shared with another page
+/// is never changed.
+priv fn cross_link_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut repair: CrossRepair,
+    pages: [pdf.PageInfo],
+    index: u64,
+    batch: [CrossLink],
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    let page_num = pages[index].obj_num
+    link_spend(doc, mut repair.cleaner, 1)?
+    let page = pdf.get_obj(data, mut doc, page_num)?
+    let .Some(list) = link_lookup(data, mut doc, mut repair.cleaner, page, "Annots")? else {
+        fail .InvalidPageTree { msg: "a page with cross links has no annotations" }
+    }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .InvalidPageTree { msg: "Annots on a page with cross links is not an array" }
+    }
+
+    // Rebuilt direct annotations by their position in the list.
+    let direct: Map<u64, Vec<u8>> = Map.new()
+    for i in 0..batch.len() {
+        let link = batch[i]
+        link_spend(doc, mut repair.cleaner, 1)?
+        if link.slot >= len.to_u64() {
+            fail .InvalidPageTree { msg: "a cross link names a missing annotation" }
+        }
+        let item = doc.arena.items()[start.to_u64() + link.slot]
+        let num = kids_reference(doc, item)
+        if num != 0 && cross_link_seen(mut repair, num, link)? { continue }
+
+        let target_num = pages[link.target].obj_num
+        let .Some(body) = cross_link_body(data, mut doc, mut repair.cleaner, item, link.action, target_num)? else {
+            continue
+        }
+        if num != 0 {
+            cross_link_store(mut repair.cleaner, num, move body, mut edits)?
+        } else {
+            // The page body counts these bytes again. Charging them here bounds
+            // the memory held before that body is written.
+            cross_link_charge(mut repair.cleaner, body.len())?
+            direct.insert(link.slot, move body)
+        }
+    }
+    if direct.len() == 0 { return }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for slot in 0..len.to_u64() {
+        if slot > 0 { out.push_str(" ") }
+        if direct.get_view(slot) is .Some(body) {
+            out.push_bytes(body.view_of())
+        } else {
+            copy_value(mut out, data, doc, doc.arena.items()[start.to_u64() + slot])?
+        }
+        link_check_size(repair.cleaner, out.len())?
+    }
+    out.push_str("]")
+    let body = cross_link_replace(data, doc, repair.cleaner, page, "Annots", out.view_of())?
+    cross_link_store(mut repair.cleaner, page_num, move body, mut edits)?
+}
+
+/// Reports whether an indirect annotation was examined before. All its list
+/// entries come from one source annotation, so they must agree on the target.
+priv fn cross_link_seen(mut repair: CrossRepair, num: u32, link: CrossLink) -> bool fails { pdf.Error } {
+    if repair.seen.lookup(num) is .Some(known) {
+        if known.target != link.target || known.action != link.action {
+            fail .Unsupported { what: "shared link with different destinations" }
+        }
+        return true
+    }
+    repair.seen.insert(num, link)
+    return false
+}
+
+/// Copies a link annotation with its destination restored. An indirect action or
+/// destination is written inline because other objects may share it.
+/// Returns nothing when the entry is not a link with a null target page.
+priv fn cross_link_body(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    item: pdf.ObjId,
+    action: bool,
+    target_num: u32,
+) -> Option<Vec<u8>> fails { pdf.Error } {
+    // A dangling or null entry resolves to nothing and has no subtype.
+    let .Some(subtype) = link_lookup(data, mut doc, mut cleaner, item, "Subtype")? else { return .None }
+    if !is_name(data, doc, subtype, "Link") { return .None }
+    let annotation = pdf.resolve_obj(data, mut doc, item)?
+
+    if !action {
+        let .Some(dest) = link_lookup(data, mut doc, mut cleaner, annotation, "Dest")? else { return .None }
+        let .Some(value) = cross_link_dest(data, doc, cleaner, dest, target_num)? else { return .None }
+        return .Some(cross_link_replace(data, doc, cleaner, annotation, "Dest", value.view_of())?)
+    }
+
+    let .Some(source) = link_lookup(data, mut doc, mut cleaner, annotation, "A")? else { return .None }
+    let .Some(kind) = link_lookup(data, mut doc, mut cleaner, source, "S")? else { return .None }
+    if !is_name(data, doc, kind, "GoTo") { return .None }
+    let .Some(dest) = link_lookup(data, mut doc, mut cleaner, source, "D")? else { return .None }
+    let .Some(value) = cross_link_dest(data, doc, cleaner, dest, target_num)? else { return .None }
+    let restored = cross_link_replace(data, doc, cleaner, source, "D", value.view_of())?
+    return .Some(cross_link_replace(data, doc, cleaner, annotation, "A", restored.view_of())?)
+}
+
+/// Copies an explicit destination with its null page replaced. Returns nothing
+/// for names, strings and arrays that start with any other value.
+priv fn cross_link_dest(
+    data: [u8],
+    doc: pdf.Doc,
+    cleaner: LinkCleaner,
+    dest: pdf.ObjId,
+    target_num: u32,
+) -> Option<Vec<u8>> fails { pdf.Error } {
+    let .Array { start, len } = pdf.arena_get(doc.arena, dest) else { return .None }
+    if len == 0 { return .None }
+    let is_null = match (pdf.arena_get(doc.arena, doc.arena.items()[start.to_u64()])) {
+        .Null => true,
+        _ => false,
+    }
+    if !is_null { return .None }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[$target_num 0 R")
+    for i in 1..len.to_u64() {
+        out.push_str(" ")
+        copy_value(mut out, data, doc, doc.arena.items()[start.to_u64() + i])?
+        link_check_size(cleaner, out.len())?
+    }
+    out.push_str("]")
+    return .Some(out.into_vec())
+}
+
+/// Copies a dictionary with the finished `value` in place of the entry `key`.
+/// The entry must exist. All other entries keep their order and references.
+priv fn cross_link_replace(
+    data: [u8],
+    doc: pdf.Doc,
+    cleaner: LinkCleaner,
+    dict: pdf.ObjId,
+    key: str,
+    value: [u8],
+) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else {
+        fail .InvalidPageTree { msg: "a page, link or action is not a dictionary" }
+    }
+    let name = std.bytes.of_str(key)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        out.push_str(" ")
+        copy_key(mut out, data, doc, doc.arena.entries()[at].key)?
+        out.push_str(" ")
+        if kids_entry_is(data, doc, at, name.view_of()) {
+            out.push_bytes(value)
+        } else {
+            copy_value(mut out, data, doc, doc.arena.entries()[at].val)?
+        }
+        link_check_size(cleaner, out.len())?
+    }
+    out.push_str(" >>")
+    return out.into_vec()
+}
+
+priv fn cross_link_charge(mut cleaner: LinkCleaner, size: u64) fails { pdf.Error } {
+    link_check_size(cleaner, size)?
+    cleaner.bytes_left -= size
+}
+
+/// Charges and stores a finished body. Bodies are copied from the input, which
+/// would undo an earlier edit, so an object is never written twice.
+priv fn cross_link_store(
+    mut cleaner: LinkCleaner,
+    num: u32,
+    move body: Vec<u8>,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    if edits.replacements.contains(num.to_u64()) {
+        fail .Unsupported { what: "page or link with a pending edit" }
+    }
+    cross_link_charge(mut cleaner, body.len())?
+    put_body(mut edits, num.to_u64(), move body)?
+}
+
+priv fn cross_test_link(page: u64, slot: u64, target: u64, action: bool) -> CrossLink {
+    return CrossLink { page, slot, target, action }
+}
+
+/// Builds a file in the writer layout. Pages start at object 3, extras follow
+/// them and the page tree root comes last.
+priv fn cross_test_file(pages: Vec<str>, extras: Vec<str>) -> Vec<u8> fails { pdf.Error } {
+    let nums: Vec<u64> = [1]
+    let bodies: Vec<Vec<u8>> = [part_test_catalog()]
+    let kids = ""
+    for i in 0..pages.len() {
+        let num = i + 3
+        nums.push(num)
+        bodies.push(std.bytes.of_str(cross_test_page(pages[i])))
+        kids.push(" $num 0 R")
+    }
+    for i in 0..extras.len() {
+        nums.push(pages.len() + i + 3)
+        bodies.push(std.bytes.of_str(extras[i]))
+    }
+    nums.push(2)
+    bodies.push(std.bytes.of_str("<< /Type /Pages /Kids [${kids} ] /Count ${pages.len()} >>"))
+    return part_test_file(nums, bodies)?
+}
+
+priv fn cross_test_page(entries: str) -> str {
+    return "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> ${entries} >>"
+}
+
+/// Returns one object of a finished file in the spelling of `copy_value`.
+priv fn cross_test_object(data: [u8], num: u32) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let id = pdf.get_obj(data, mut doc, num)?
+    let out = std.bytes.Bytes.new()
+    copy_value(mut out, data, doc, id)?
+    return match (try out.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => "malformed",
+    }
+}
+
+priv fn cross_test_run(
+    data: [u8],
+    links: [CrossLink],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    cross_links_within(data, mut doc, pages.view_of(), links, mut edits, steps, bytes_left)?
+}
+
+/// Returns the number of replaced objects or the kind of failure.
+priv fn cross_test_outcome(data: [u8], links: [CrossLink], steps: u64, bytes_left: u64) -> str {
+    let edits = link_test_edits(100)
+    return match (try cross_test_run(data, links, mut edits, steps, bytes_left)) {
+        .Ok(_) => "${edits.replacements.len()}",
+        .Err(error) => match (error) {
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageRange { .. } => "range",
+            .InvalidPageTree { .. } => "malformed",
+            .Unsupported { .. } => "unsupported",
+            _ => "other",
+        },
+    }
+}
+
+test "cross links restore an indirect link and keep its other entries" {
+    let link = "<< /Subtype /Link /Rect [0 0 1 1] /Dest [null /XYZ 1 2.50 null] /F 4 >>"
+    let bytes = cross_test_file(["/Annots [null 5 0 R]", ""], [link])?
+    let result = repair_cross_links(move bytes, [cross_test_link(0, 1, 1, false)])?
+    let expected = "<< /Subtype /Link /Rect [0 0 1 1] /Dest [4 0 R /XYZ 1 2.50 null] /F 4 >>"
+    assert(cross_test_object(result.view_of(), 5)? == expected)
+    assert(cross_test_object(result.view_of(), 3)? == cross_test_page("/Annots [null 5 0 R]"))
+}
+
+test "cross links survive the removal of broken links" {
+    let page = "/Annots [5 0 R << /Subtype /Link /Dest [null /Fit] >>]"
+    let bytes = cross_test_file([page, ""], ["<< /Subtype /Link /Dest [null /Fit] >>"])?
+    let result = repair_cross_links(move bytes, [cross_test_link(0, 0, 1, false)])?
+    let edits = link_test_edits(100)
+    // Only the link that was not restored is removed.
+    assert(link_test_clean(result.view_of(), mut edits, MAX_LINK_STEPS, MAX_LINK_BYTES)? == 1)
+    assert(link_test_body(edits, 3).contains("/Annots [5 0 R]"))
+}
+
+test "cross links inline shared actions and destinations" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Link /A 7 0 R /H /N >>",
+        "<< /Subtype /Link /A 7 0 R >>",
+        "<< /S /GoTo /D 8 0 R /Next 9 0 R >>",
+        "[null /FitH 20]",
+        "<< /S /Named /N /NextPage >>",
+    ]
+    let bytes = cross_test_file(["/Annots [5 0 R 6 0 R]", ""], extras)?
+    let result = repair_cross_links(move bytes, [cross_test_link(0, 0, 1, true)])?
+    let data = result.view_of()
+    let expected = "<< /Subtype /Link /A << /S /GoTo /D [4 0 R /FitH 20] /Next 9 0 R >> /H /N >>"
+    assert(cross_test_object(data, 5)? == expected)
+    assert(cross_test_object(data, 6)? == "<< /Subtype /Link /A 7 0 R >>")
+    assert(cross_test_object(data, 7)? == "<< /S /GoTo /D 8 0 R /Next 9 0 R >>")
+    assert(cross_test_object(data, 8)? == "[null /FitH 20]")
+}
+
+test "cross links accept unsorted direct links in a shared list" {
+    let first = "<< /Subtype /Link /Dest [null /Fit] >>"
+    let second = "<< /Subtype /Link /A << /S /GoTo /D [null /Fit] >> >>"
+    let list = "[${first} null ${second}]"
+    let bytes = cross_test_file(["/Annots 6 0 R", "/Annots 6 0 R", ""], [list.clone()])?
+    let links: Vec<CrossLink> = [
+        cross_test_link(1, 2, 2, true),
+        cross_test_link(0, 0, 2, false),
+        cross_test_link(1, 0, 0, false),
+    ]
+    let result = repair_cross_links(move bytes, links.view_of())?
+    let data = result.view_of()
+    let one = "/Annots [<< /Subtype /Link /Dest [5 0 R /Fit] >> null ${second}]"
+    let two = "/Annots [<< /Subtype /Link /Dest [3 0 R /Fit] >> null << /Subtype /Link /A << /S /GoTo /D [5 0 R /Fit] >> >>]"
+    assert(cross_test_object(data, 3)? == cross_test_page(one))
+    assert(cross_test_object(data, 4)? == cross_test_page(two))
+    assert(cross_test_object(data, 6)? == list)
+}
+
+test "cross links repair a shared annotation once" {
+    let page = "/Annots [6 0 R 6 0 R]"
+    let bytes = cross_test_file([page.clone(), page, ""],["<< /Subtype /Link /Dest [null /Fit] >>"])?
+    let links: Vec<CrossLink> = [
+        cross_test_link(1, 1, 2, false),
+        cross_test_link(0, 0, 2, false),
+        cross_test_link(0, 1, 2, false),
+        cross_test_link(1, 0, 2, false),
+    ]
+    // One body is enough for the limit, so no entry builds a second one.
+    let size = "<< /Subtype /Link /Dest [5 0 R /Fit] >>".len()
+    assert(cross_test_outcome(bytes.view_of(), links.view_of(), MAX_LINK_STEPS, size) == "1")
+    links.push(cross_test_link(0, 0, 1, false))
+    assert(cross_test_outcome(bytes.view_of(), links.view_of(), MAX_LINK_STEPS, OWN_ANNOTS_BYTES) == "unsupported")
+}
+
+/// A page whose entries must all stay as they are.
+priv fn cross_test_untouched() -> Vec<u8> fails { pdf.Error } {
+    let annots: Vec<str> = [
+        "null",
+        "99 0 R",
+        "<< /Subtype /Link /Dest [3 0 R /Fit] >>",
+        "<< /Subtype /Link /Dest (name) >>",
+        "<< /Subtype /Link /Dest [0 /Fit] >>",
+        "<< /Subtype /Link /Dest [] >>",
+        "<< /Subtype /Text /Dest [null /Fit] >>",
+        "<< /Subtype /Link /A << /S /GoTo /D [null /Fit] >> >>",
+        "<< /Subtype /Link /A << /S /GoToR /D [null /Fit] >> >>",
+        "<< /Subtype /Link /Dest [null /Fit] >>",
+    ]
+    let list = std.text.join(annots, " ")
+    return cross_test_file(["/Annots [${list}]", ""], [])?
+}
+
+test "cross links leave other values untouched" {
+    let links: Vec<CrossLink> = []
+    // Positions 7 and 9 have a null target, but not under the requested key.
+    for slot in 0..8 {
+        links.push(cross_test_link(0, slot, 1, false))
+    }
+    links.push(cross_test_link(0, 8, 1, true))
+    links.push(cross_test_link(0, 9, 1, true))
+    let original = cross_test_untouched()?
+    let result = repair_cross_links(cross_test_untouched()?, links.view_of())?
+    assert(part_test_same(result.view_of(), original.view_of()))
+    let unlinked = repair_cross_links(cross_test_untouched()?, [])?
+    assert(part_test_same(unlinked.view_of(), original.view_of()))
+}
+
+test "cross links reject positions outside the document" {
+    let bytes = cross_test_file(["/Annots [null]", "", "/Annots 7"], [])?
+    let data = bytes.view_of()
+    assert(cross_test_outcome(data, [cross_test_link(3, 0, 0, false)], MAX_LINK_STEPS, OWN_ANNOTS_BYTES) == "range")
+    assert(cross_test_outcome(data, [cross_test_link(0, 0, 3, false)], MAX_LINK_STEPS, OWN_ANNOTS_BYTES) == "range")
+    assert(cross_test_outcome(data, [cross_test_link(0, 1, 0, false)], MAX_LINK_STEPS, OWN_ANNOTS_BYTES) == "malformed")
+    assert(cross_test_outcome(data, [cross_test_link(1, 0, 0, false)], MAX_LINK_STEPS, OWN_ANNOTS_BYTES) == "malformed")
+    assert(cross_test_outcome(data, [cross_test_link(2, 0, 0, false)], MAX_LINK_STEPS, OWN_ANNOTS_BYTES) == "malformed")
+}
+
+test "cross links bound work and output" {
+    let bytes = cross_test_file(["/Annots [5 0 R]", ""], ["<< /Subtype /Link /Dest [null /Fit] >>"])?
+    let data = bytes.view_of()
+    let size = "<< /Subtype /Link /Dest [4 0 R /Fit] >>".len()
+    assert(cross_test_outcome(data, [cross_test_link(0, 0, 1, false)], 2, size) == "limit")
+    assert(cross_test_outcome(data, [cross_test_link(0, 0, 1, false)], MAX_LINK_STEPS, size - 1) == "limit")
+    assert(cross_test_outcome(data, [cross_test_link(0, 0, 1, false)], MAX_LINK_STEPS, size) == "1")
+}

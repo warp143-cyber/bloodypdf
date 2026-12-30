@@ -1,0 +1,546 @@
+namespace revisions
+
+/// Most body bytes that one update may hold in memory.
+priv const REVISION_MAX_PENDING: u64 = 67108864
+
+/// Largest file that an update may produce.
+priv const REVISION_MAX_FILE: u64 = 536870912
+
+/// Highest object number that common PDF readers accept.
+priv const REVISION_MAX_OBJECT: u32 = 8388607
+
+/// Number of trailing bytes searched for the final trailer markers.
+priv const REVISION_TAIL_BYTES: u64 = 4096
+
+/// One whole object at generation zero.
+/// The body excludes the `N 0 obj` and `endobj` lines.
+pub struct Change {
+    number: u32,
+    body: Vec<u8>,
+}
+
+/// Pending changes for one incremental update.
+/// Other packages start, fill and finish it with the functions below.
+pub struct Edits {
+    /// Number of the next new object, which is also the updated `/Size`.
+    priv next: u32,
+    priv changes: Vec<Change>,
+    priv seen: Set<u32>,
+    /// Sum of all pending body lengths.
+    priv total: u64,
+}
+
+/// Pending replacements and additions in insertion order.
+pub fn pending(edits: Edits) -> [Change] {
+    edits.changes.view_of()
+}
+
+/// Starts an update without changes for a parsed file.
+pub fn start_edits(doc: pdf.Doc) -> Edits fails { pdf.Error } {
+    if doc.declared_size == 0 {
+        fail .InvalidTrailer
+    }
+    if doc.declared_size > REVISION_MAX_OBJECT.to_u64() + 1 {
+        fail .LimitExceeded { what: "PDF update objects" }
+    }
+    let changes: Vec<Change> = []
+    let seen: Set<u32> = Set.new()
+    return Edits { next: doc.declared_size.to_u32(), changes, seen, total: 0 }
+}
+
+/// Replaces an object of the original file. Each object can change only once.
+/// The caller ensures that the original object has generation zero.
+pub fn replace_object(mut edits: Edits, number: u32, move body: Vec<u8>) fails { pdf.Error } {
+    if number == 0 || number >= edits.next {
+        fail .ObjectNotFound { obj_num: number.to_u64() }
+    }
+    if edits.seen.contains(number) {
+        fail .Unsupported { what: "repeated object replacement" }
+    }
+    revision_store(mut edits, number, move body)?
+}
+
+/// Adds an object and returns its number.
+pub fn new_object(mut edits: Edits, move body: Vec<u8>) -> u32 fails { pdf.Error } {
+    let number = edits.next
+    if number > REVISION_MAX_OBJECT {
+        fail .LimitExceeded { what: "PDF update objects" }
+    }
+    revision_store(mut edits, number, move body)?
+    edits.next = number + 1
+    return number
+}
+
+/// Returns the original bytes followed by one incremental update.
+/// `data` and `doc` must describe the file that `edits` was started from.
+/// Without changes the result is an exact copy.
+pub fn finish_edits(data: [u8], doc: pdf.Doc, edits: Edits) -> Vec<u8> fails { pdf.Error } {
+    let previous = revision_previous(data)?
+    revision_room(data.len(), edits.total, REVISION_MAX_FILE, "updated PDF bytes")?
+    let out = std.bytes.Bytes.with_capacity(data.len() + edits.total)
+    revision_bytes(mut out, data)?
+    if edits.changes.is_empty() {
+        return out.into_vec()
+    }
+    let last = data[data.len() - 1]
+    if last != '\n' && last != '\r' {
+        revision_text(mut out, "\n")?
+    }
+
+    let numbers: Vec<u32> = []
+    let offsets: Map<u32, u64> = Map.new()
+    for i in 0..edits.changes.len() {
+        let number = edits.changes[i].number
+        numbers.push(number)
+        offsets.insert(number, out.len())
+        revision_text(mut out, "$number 0 obj\n")?
+        revision_bytes(mut out, edits.changes[i].body.view_of())?
+        revision_text(mut out, "\nendobj\n")?
+    }
+    numbers.sort()
+
+    let xref = out.len()
+    let ids = revision_ids(data, previous, out.view_of())?
+    if data[previous] == 'x' {
+        revision_xref(mut out, numbers, offsets)?
+        revision_trailer(mut out, doc, edits.next, previous, ids.view_of())?
+    } else {
+        if !doc.has_xref_stream { fail .InvalidXref { at: previous } }
+        revision_stream(mut out, doc, edits.next, previous, numbers, offsets, ids.view_of())?
+    }
+    revision_text(mut out, "startxref\n$xref\n%%EOF\n")?
+    return out.into_vec()
+}
+
+priv fn revision_store(mut edits: Edits, number: u32, move body: Vec<u8>) fails { pdf.Error } {
+    if body.is_empty() {
+        fail .InvalidObject { obj_num: number.to_u64(), at: 0 }
+    }
+    let size = body.len()
+    revision_room(edits.total, size, REVISION_MAX_PENDING, "pending PDF update bytes")?
+    if !edits.seen.insert(number) {
+        fail .Unsupported { what: "repeated object replacement" }
+    }
+    edits.changes.push(Change { number, body: move body })
+    edits.total += size
+}
+
+/// Writes one subsection for each run of consecutive numbers.
+/// Expects `numbers` in ascending order without duplicates.
+priv fn revision_xref(
+    mut out: std.bytes.Bytes,
+    numbers: Vec<u32>,
+    offsets: Map<u32, u64>,
+) fails { pdf.Error } {
+    revision_text(mut out, "xref\n")?
+    let start: u64 = 0
+    while start < numbers.len() {
+        let end = start + 1
+        while end < numbers.len() && numbers[end] == numbers[end - 1] + 1 {
+            end += 1
+        }
+        let first = numbers[start]
+        let count = end - start
+        revision_text(mut out, "$first $count\n")?
+        for i in start..end {
+            let .Some(offset) = offsets.lookup(numbers[i]) else {
+                fail .ObjectNotFound { obj_num: numbers[i].to_u64() }
+            }
+            revision_text(mut out, revision_record(offset))?
+        }
+        start = end
+    }
+}
+
+/// Offsets stay below the file size limit, so they always fit in ten digits.
+pub fn revision_record(offset: u64) -> str {
+    let digits = "$offset"
+    let zeros = "0000000000"
+    let padding = zeros[digits.len()..10]
+    return "$padding$digits 00000 n \n"
+}
+
+priv fn revision_trailer(
+    mut out: std.bytes.Bytes,
+    doc: pdf.Doc,
+    size: u32,
+    previous: u64,
+    ids: [u8],
+) fails { pdf.Error } {
+    let .Some(root) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    revision_text(mut out, "trailer\n<< /Size $size /Root ${root.0} ${root.1} R")?
+    if doc.info_ref is .Some(info) {
+        revision_text(mut out, " /Info ${info.0} ${info.1} R")?
+    }
+    revision_bytes(mut out, ids)?
+    revision_text(mut out, " /Prev $previous >>\n")?
+}
+
+/// Finds the newest cross-reference table, which the update links to.
+/// Only whitespace and the offset may stand between `startxref` and `%%EOF`.
+priv fn revision_previous(data: [u8]) -> u64 fails { pdf.Error } {
+    if !revision_at(data, 0, std.bytes.of_str("%PDF-").view_of()) {
+        fail .InvalidHeader
+    }
+    let tail = if data.len() > REVISION_TAIL_BYTES { data.len() - REVISION_TAIL_BYTES } else { 0 }
+    let .Some(eof) = revision_last(data, tail, data.len(), "%%EOF") else {
+        fail .InvalidTrailer
+    }
+    let keyword = "startxref"
+    let .Some(marker) = revision_last(data, tail, eof, keyword) else {
+        fail .MissingStartXref
+    }
+
+    let after = marker + keyword.len()
+    let start = revision_skip_space(data, after, eof)
+    let end = start
+    let offset: u64 = 0
+    // Ten digits cannot overflow and cover every accepted file size.
+    while end < eof && end - start < 10 && data[end] >= '0' && data[end] <= '9' {
+        offset = offset * 10 + (data[end] - '0').to_u64()
+        end += 1
+    }
+    let closed = end < eof && revision_skip_space(data, end, eof) == eof
+    if start == after || end == start || !closed {
+        fail .InvalidXref { at: marker }
+    }
+    if offset == 0 || offset >= marker {
+        fail .InvalidXref { at: offset }
+    }
+    revision_check_table(data, offset)?
+    return offset
+}
+
+/// The parsed object index starts with xref or the object number of a stream.
+priv fn revision_check_table(data: [u8], offset: u64) fails { pdf.Error } {
+    let keyword = std.bytes.of_str("xref")
+    let after = offset + keyword.len()
+    if revision_at(data, offset, keyword.view_of()) && after < data.len() && revision_is_space(data[after]) {
+        return
+    }
+    if data[offset] >= '0' && data[offset] <= '9' {
+        return
+    }
+    fail .InvalidXref { at: offset }
+}
+
+/// Finds the last occurrence of `text` that lies within `start..end`.
+priv fn revision_last(data: [u8], start: u64, end: u64, text: str) -> Option<u64> {
+    let expected = std.bytes.of_str(text)
+    if end - start < expected.len() {
+        return .None
+    }
+    let at = end - expected.len() + 1
+    while at > start {
+        at -= 1
+        if revision_at(data, at, expected.view_of()) {
+            return .Some(at)
+        }
+    }
+    return .None
+}
+
+priv fn revision_skip_space(data: [u8], start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end && revision_is_space(data[at]) {
+        at += 1
+    }
+    return at
+}
+
+priv fn revision_is_space(byte: u8) -> bool {
+    return match (byte) {
+        0x00 => true,
+        0x09 => true,
+        0x0A => true,
+        0x0C => true,
+        0x0D => true,
+        0x20 => true,
+        _ => false,
+    }
+}
+
+priv fn revision_at(data: [u8], at: u64, expected: [u8]) -> bool {
+    if at > data.len() || expected.len() > data.len() - at {
+        return false
+    }
+    for i in 0..expected.len() {
+        if data[at + i] != expected[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Checks that `extra` bytes fit after the `used` bytes already counted.
+priv fn revision_room(used: u64, extra: u64, limit: u64, what: str) fails { pdf.Error } {
+    if used > limit || extra > limit - used {
+        fail .LimitExceeded { what: what.clone() }
+    }
+}
+
+/// Every output byte passes through here, so the size limit holds before each copy.
+priv fn revision_bytes(mut out: std.bytes.Bytes, chunk: [u8]) fails { pdf.Error } {
+    revision_room(out.len(), chunk.len(), REVISION_MAX_FILE, "updated PDF bytes")?
+    out.push_bytes(chunk)
+}
+
+priv fn revision_text(mut out: std.bytes.Bytes, text: str) fails { pdf.Error } {
+    revision_bytes(mut out, std.bytes.of_str(text).view_of())?
+}
+
+/// A classic file with five objects. Object 4 is a string and object 5 is the
+/// information dictionary. The file ends directly after its last marker.
+priv fn revision_test_file() -> Vec<u8> {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+        "(old)",
+        "<< /Title (sample) >>",
+    ]
+    let out = std.bytes.Bytes.new()
+    let records = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..bodies.len() {
+        records.push_str(revision_record(out.len()))
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_str(bodies[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 6\n0000000000 65535 f \n")
+    out.push_bytes(records.view_of())
+    out.push_str("trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\n")
+    out.push_str("startxref\n$xref\n%%EOF")
+    return out.into_vec()
+}
+
+/// Reads a string object through the public parser.
+priv fn revision_test_string(data: [u8], number: u32) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let id = pdf.get_obj(data, mut doc, number)?
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Str(span) => pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span),
+        _ => "not a string",
+    }
+}
+
+priv fn revision_test_error(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidHeader => "header",
+        .MissingStartXref => "startxref",
+        .InvalidXref { .. } => "xref",
+        .InvalidTrailer => "trailer",
+        .InvalidObject { .. } => "object",
+        .ObjectNotFound { .. } => "missing",
+        .Unsupported { .. } => "unsupported",
+        .LimitExceeded { .. } => "limit",
+        _ => "other",
+    }
+}
+
+priv fn revision_test_previous(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    return match (try revision_previous(data.view_of())) {
+        .Ok(offset) => "$offset",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+priv fn revision_test_replace(mut edits: Edits, number: u32, body: str) -> str {
+    return match (try replace_object(mut edits, number, std.bytes.of_str(body))) {
+        .Ok(_) => "stored",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+priv fn revision_test_add(mut edits: Edits, body: str) -> str {
+    return match (try new_object(mut edits, std.bytes.of_str(body))) {
+        .Ok(number) => "$number",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+priv fn revision_test_start(doc: pdf.Doc) -> str {
+    return match (try start_edits(doc)) {
+        .Ok(_) => "started",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+priv fn revision_test_room(used: u64, extra: u64) -> str {
+    return match (try revision_room(used, extra, REVISION_MAX_FILE, "test bytes")) {
+        .Ok(_) => "fits",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+test "revisions preserve the original bytes and stay readable" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = start_edits(doc)?
+    assert(new_object(mut edits, std.bytes.of_str("(added)"))? == 6)
+    replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
+    let first = finish_edits(data.view_of(), doc, edits)?
+
+    assert(revision_at(first.view_of(), 0, data.view_of()))
+    assert(revision_test_string(first.view_of(), 4)? == "new")
+    assert(revision_test_string(first.view_of(), 6)? == "added")
+    let first_doc = pdf.parse_doc(first.view_of())?
+    assert(first_doc.declared_size == 7)
+    assert(first_doc.info_ref.is_some())
+    assert(pdf.quick_page_count(first.view_of(), mut first_doc)? == 1)
+
+    let later = start_edits(first_doc)?
+    replace_object(mut later, 4, std.bytes.of_str("(newest)"))?
+    assert(new_object(mut later, std.bytes.of_str("(more)"))? == 7)
+    let second = finish_edits(first.view_of(), first_doc, later)?
+
+    assert(revision_at(second.view_of(), 0, first.view_of()))
+    assert(revision_test_string(second.view_of(), 4)? == "newest")
+    assert(revision_test_string(second.view_of(), 6)? == "added")
+    assert(revision_test_string(second.view_of(), 7)? == "more")
+    let second_doc = pdf.parse_doc(second.view_of())?
+    assert(second_doc.declared_size == 8)
+    assert(pdf.quick_page_count(second.view_of(), mut second_doc)? == 1)
+}
+
+test "revisions append the exact classic layout" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    let previous = revision_previous(data.view_of())?
+    let edits = start_edits(doc)?
+    replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
+    let updated = finish_edits(data.view_of(), doc, edits)?
+
+    let object = "4 0 obj\n(new)\nendobj\n"
+    let start = data.len() + 1
+    let xref = start + object.len()
+    let record = revision_record(start)
+    let trailer = "trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R /Prev $previous >>\n"
+    let expected = "\n${object}xref\n4 1\n${record}${trailer}startxref\n$xref\n%%EOF\n"
+    assert(updated.len() == data.len() + expected.len())
+    assert(revision_at(updated.view_of(), data.len(), std.bytes.of_str(expected).view_of()))
+    assert(revision_previous(updated.view_of())? == xref)
+}
+
+test "revisions keep binary bodies that imitate PDF structure" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    let body = std.bytes.Bytes.new()
+    body.push_str("<< /Length 33 >>\nstream\n")
+    body.push_byte(0)
+    body.push_byte(255)
+    body.push_str("\nendobj\nstartxref\n1\n%%EOF\nxref\n")
+    body.push_str("\nendstream")
+    let expected = body.into_vec()
+    let edits = start_edits(doc)?
+    let number = new_object(mut edits, expected.clone())?
+    replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
+    let updated = finish_edits(data.view_of(), doc, edits)?
+    let at = data.len() + 1 + "$number 0 obj\n".len()
+    assert(revision_at(updated.view_of(), at, expected.view_of()))
+    assert(revision_test_string(updated.view_of(), 4)? == "new")
+}
+
+test "revisions without changes copy the file" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    let copied = finish_edits(data.view_of(), doc, start_edits(doc)?)?
+    assert(copied.len() == data.len())
+    assert(revision_at(copied.view_of(), 0, data.view_of()))
+}
+
+test "revision tables group consecutive objects" {
+    let offsets: Map<u32, u64> = Map.new()
+    offsets.insert(9, 12)
+    offsets.insert(3, 536870911)
+    offsets.insert(4, 7)
+    let out = std.bytes.Bytes.new()
+    revision_xref(mut out, [3, 4, 9], offsets)?
+    let runs = "3 2\n0536870911 00000 n \n0000000007 00000 n \n9 1\n0000000012 00000 n \n"
+    let expected = std.bytes.of_str("xref\n$runs")
+    assert(out.len() == expected.len())
+    assert(revision_at(out.view_of(), 0, expected.view_of()))
+}
+
+test "revisions refuse unsafe object changes" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = start_edits(doc)?
+    assert(revision_test_replace(mut edits, 0, "null") == "missing")
+    assert(revision_test_replace(mut edits, 6, "null") == "missing")
+    assert(revision_test_replace(mut edits, 4, "") == "object")
+    assert(revision_test_replace(mut edits, 4, "null") == "stored")
+    assert(revision_test_replace(mut edits, 4, "true") == "unsupported")
+    assert(revision_test_add(mut edits, "") == "object")
+    assert(revision_test_add(mut edits, "null") == "6")
+    assert(revision_test_replace(mut edits, 6, "true") == "unsupported")
+    assert(edits.total == 8)
+    assert(edits.changes.len() == 2)
+}
+
+test "revisions bound sizes and object numbers" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = start_edits(doc)?
+    edits.total = REVISION_MAX_PENDING - 4
+    assert(revision_test_replace(mut edits, 3, "false") == "limit")
+    assert(revision_test_replace(mut edits, 3, "null") == "stored")
+    assert(revision_test_add(mut edits, "0") == "limit")
+
+    assert(revision_test_room(REVISION_MAX_FILE - 1, 1) == "fits")
+    assert(revision_test_room(REVISION_MAX_FILE, 1) == "limit")
+    assert(revision_test_room(REVISION_MAX_FILE + 1, 0) == "limit")
+
+    doc.declared_size = REVISION_MAX_OBJECT.to_u64()
+    let full = start_edits(doc)?
+    assert(revision_test_add(mut full, "null") == "$REVISION_MAX_OBJECT")
+    assert(revision_test_add(mut full, "null") == "limit")
+    doc.declared_size = REVISION_MAX_OBJECT.to_u64() + 2
+    assert(revision_test_start(doc) == "limit")
+    doc.declared_size = 0
+    assert(revision_test_start(doc) == "trailer")
+}
+
+test "revisions require a strict final trailer" {
+    // The table starts at byte 9 in each accepted sample.
+    let head = "%PDF-1.7\nxref\n"
+    assert(revision_test_previous("${head}startxref\n9\n%%EOF") == "9")
+    assert(revision_test_previous("${head}startxref\r\n9\r\n%%EOF\r\n") == "9")
+    assert(revision_test_previous("${head}startxref\n0\n%%EOF\nstartxref\n9\n%%EOF\n") == "9")
+
+    assert(revision_test_previous("") == "header")
+    assert(revision_test_previous("\n${head}startxref\n10\n%%EOF") == "header")
+    assert(revision_test_previous("${head}startxref\n9\n") == "trailer")
+    assert(revision_test_previous("${head}%%EOF") == "startxref")
+    assert(revision_test_previous("${head}startxref\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref9\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n9%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n+9\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n-9\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n9 9\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n0\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n10\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n9999999999\n%%EOF") == "xref")
+    assert(revision_test_previous("${head}startxref\n00000000009\n%%EOF") == "xref")
+}
+
+test "revisions locate a cross-reference stream object" {
+    let text = "%PDF-1.7\n7 0 obj\nstartxref\n9\n%%EOF\n"
+    assert(revision_test_previous(text) == "9")
+}
+
+test "revisions search only the end of the file" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\nxref\nstartxref\n9\n%%EOF")
+    let filler: Vec<u8> = Vec.filled(REVISION_TAIL_BYTES - 5, 0x20)
+    out.push_bytes(filler.view_of())
+    // The end marker is inside the searched range and the offset is not.
+    assert(revision_test_previous(out.to_str() ?? "") == "startxref")
+    out.push_byte(0x20)
+    assert(revision_test_previous(out.to_str() ?? "") == "trailer")
+}

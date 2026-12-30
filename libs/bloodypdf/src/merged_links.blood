@@ -1,0 +1,61 @@
+namespace bloodypdf
+
+/// A link in the generated document. All ordinals are zero-based.
+@derive(Copy)
+priv struct CrossLink {
+    priv page: u64,
+    priv slot: u64,
+    priv target: u64,
+    priv action: bool,
+}
+
+/// The page order for one source. Positions in the two lists correspond.
+priv struct LinkedPages {
+    priv source: u64,
+    priv origins: Vec<u64>,
+    priv outputs: Vec<u64>,
+    priv repeated: bool,
+}
+
+priv fn record_linked_pages(mut plan: MergePlan, source: u64, selected: [u64], offset: u64) {
+    let index = if plan.link_sources.lookup(source) is .Some(existing) {
+        plan.linked_pages[existing].repeated = true
+        existing
+    } else {
+        let next = plan.linked_pages.len()
+        plan.link_sources.insert(source, next)
+        plan.linked_pages.push(LinkedPages { source, origins: [], outputs: [], repeated: false })
+        next
+    }
+    for i in 0..selected.len() {
+        plan.linked_pages[index].origins.push(selected[i])
+        plan.linked_pages[index].outputs.push(offset + i)
+    }
+}
+
+/// The writer resolves references within each run and replaces unselected
+/// targets with null. Look elsewhere only within the same source index.
+priv fn restore_run_links(
+    move bytes: Vec<u8>,
+    selections: [LinkedPages],
+    sources: [Source],
+) -> Vec<u8> fails { pdf.Error } {
+    let links: Vec<CrossLink> = []
+    for i in 0..selections.len() {
+        if !selections[i].repeated { continue }
+        let source = selections[i].source
+        let first: Map<str, u64> = Map.new()
+        for j in 0..selections[i].origins.len() {
+            let origin = selections[i].origins[j]
+            let key = "$source/$origin"
+            if !first.contains(key) { first.insert(key, selections[i].outputs[j]) }
+        }
+        let data = sources[source].bytes.view_of()
+        let doc = pdf.parse_doc(data)?
+        let pages = pdf.collect_pages_strict(data, mut doc)?
+        record_cross_links(mut links, data, mut doc, pages.view_of(), selections[i].outputs.view_of(),
+            selections[i].origins.view_of(), source, first)?
+    }
+    if links.is_empty() { return bytes }
+    return repair_cross_links(move bytes, links.view_of())?
+}

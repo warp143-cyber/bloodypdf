@@ -1,0 +1,326 @@
+namespace cli
+
+// Read-only commands `inspect INPUT [--json]` `chapters INPUT [--json]` and `annotations INPUT [--json]`.
+
+/// Matches the 512 MiB input limit of the other commands.
+priv const MAX_INSPECT_BYTES: u64 = 536870912
+
+/// One successful result in both output forms, without trailing newlines.
+priv struct Answer {
+    pub json: str,
+    pub text: str,
+}
+
+priv struct Feature {
+    pub name: str,
+    pub present: bool,
+}
+
+/// Runs `inspect`, `chapters` or `annotations`. `args` starts with the command name and keeps `--json`.
+/// Returns 0 on success and 3 for bad arguments or unusable input.
+pub fn inspect_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = inspect_input(args) else {
+        return reply(json, error_json("invalid_input", "invalid_arguments", ""),
+            "Usage: bloodypdf inspect INPUT [--json] | chapters INPUT [--json] | annotations INPUT [--json]", 3)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return bad(json, "file_missing", path)
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return bad(json, "file_missing", path)
+    if st.len > MAX_INSPECT_BYTES { return bad(json, "input_too_large", path) }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, MAX_INSPECT_BYTES) ?? return bad(json, "file_missing", path)
+    match (try describe(args[0], raw.view_of())) {
+        .Ok(answer) => reply(json, answer.json, answer.text, 0),
+        .Err(error) => bad(json, inspect_error(error), path),
+    }
+}
+
+/// Returns the input path when the arguments have exactly the documented shape.
+/// A file whose name starts with two dashes needs a `./` prefix.
+priv fn inspect_input(args: [str]) -> Option<str> {
+    if args.len() < 2 || args.len() > 3 { return .None }
+    if args[0] != "inspect" && args[0] != "chapters" && args[0] != "annotations" { return .None }
+    if args.len() == 3 && args[2] != "--json" { return .None }
+    if args[1].is_empty() || args[1].starts_with("--") { return .None }
+    .Some(args[1].clone())
+}
+
+priv fn describe(command: str, data: [u8]) -> Answer fails { pdf.Error } {
+    if command == "annotations" { return annotation_report(data)? }
+    if command == "chapters" {
+        let found = bloodypdf.chapters(data)?
+        return Answer { json: chapters_json(found), text: chapters_text(found) }
+    }
+    let properties = bloodypdf.properties(data)?
+    let inventory = bloodypdf.inventory(data)?
+    Answer { json: inspect_json(properties, inventory), text: inspect_text(properties, inventory) }
+}
+
+priv fn inspect_error(error: pdf.Error) -> str {
+    match (error) {
+        .Unsupported { what } => "unsupported PDF, $what",
+        .LimitExceeded { what } => "limit exceeded, $what",
+        _ => pdf.format_pdf_error(error),
+    }
+}
+
+/// Lists every inventory entry in output order.
+priv fn features(found: bloodypdf.Inventory) -> Vec<Feature> {
+    [
+        Feature { name: "outlines", present: found.outlines },
+        Feature { name: "labels", present: found.labels },
+        Feature { name: "forms", present: found.forms },
+        Feature { name: "layers", present: found.layers },
+        Feature { name: "attachments", present: found.attachments },
+        Feature { name: "annotations", present: found.annotations },
+        Feature { name: "links", present: found.links },
+        Feature { name: "signatures", present: found.signatures },
+        Feature { name: "named_destinations", present: found.named_destinations },
+        Feature { name: "structure", present: found.structure },
+        Feature { name: "metadata", present: found.metadata },
+    ]
+}
+
+/// Every key is always present. An absent property encodes as null.
+priv fn inspect_json(found: bloodypdf.DocumentProperties, inventory: bloodypdf.Inventory) -> str {
+    let out: str = "{\"page_count\":"
+    out.push("${found.page_count}")
+    push_property(mut out, "title", found.title)
+    push_property(mut out, "author", found.author)
+    push_property(mut out, "subject", found.subject)
+    push_property(mut out, "keywords", found.keywords)
+    push_property(mut out, "creator", found.creator)
+    push_property(mut out, "producer", found.producer)
+    push_property(mut out, "created", found.created)
+    push_property(mut out, "modified", found.modified)
+    out.push(",\"inventory\":{")
+    let entries = features(inventory)
+    for i in 0..entries.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, entries[i].name)
+        out.push(if entries[i].present { ":true" } else { ":false" })
+    }
+    out.push("}}")
+    out
+}
+
+priv fn push_property(mut out: str, key: str, value: Option<str>) {
+    out.push(",")
+    push_quoted(mut out, key)
+    out.push(":")
+    if value is .Some(text) {
+        push_quoted(mut out, text)
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn inspect_text(found: bloodypdf.DocumentProperties, inventory: bloodypdf.Inventory) -> str {
+    let out: str = "Pages: "
+    out.push("${found.page_count}")
+    push_labeled(mut out, "Title", found.title)
+    push_labeled(mut out, "Author", found.author)
+    push_labeled(mut out, "Subject", found.subject)
+    push_labeled(mut out, "Keywords", found.keywords)
+    push_labeled(mut out, "Creator", found.creator)
+    push_labeled(mut out, "Producer", found.producer)
+    push_labeled(mut out, "Created", found.created)
+    push_labeled(mut out, "Modified", found.modified)
+    let present: Vec<str> = []
+    let entries = features(inventory)
+    for i in 0..entries.len() {
+        if entries[i].present { present.push(entries[i].name.replace("_", " ")) }
+    }
+    out.push("\nContains: ")
+    if present.is_empty() {
+        out.push("none")
+    } else {
+        out.push(std.text.join(present, ", "))
+    }
+    out
+}
+
+priv fn push_labeled(mut out: str, label: str, value: Option<str>) {
+    out.push("\n$label: ")
+    if value is .Some(text) {
+        push_printable(mut out, text)
+    } else {
+        out.push("not set")
+    }
+}
+
+priv fn chapters_json(found: Vec<bloodypdf.Chapter>) -> str {
+    let out: str = "{\"chapters\":["
+    for i in 0..found.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"title\":")
+        push_quoted(mut out, found[i].title)
+        out.push(",\"first\":")
+        out.push("${found[i].first}")
+        out.push(",\"last\":")
+        out.push("${found[i].last}")
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// One line per chapter with its page range before the title.
+priv fn chapters_text(found: Vec<bloodypdf.Chapter>) -> str {
+    let out: str = ""
+    for i in 0..found.len() {
+        if i > 0 { out.push("\n") }
+        out.push("${found[i].first}-${found[i].last}  ")
+        push_printable(mut out, found[i].title)
+    }
+    out
+}
+
+/// Escapes backslashes and the control characters U+0000 to U+001F and U+007F to U+009F,
+/// so document text cannot add lines or send terminal sequences.
+priv fn push_printable(mut out: str, text: str) {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        // U+0080 to U+009F encode as 0xC2 followed by the code point value.
+        let two_bytes = b == 0xC2 && text.byte(i + 1) < 0xA0
+        let size: u64 = if two_bytes { 2 } else { 1 }
+        if two_bytes || b < 32 || b == 92 || b == 127 {
+            out.push(text[start..i])
+            if b == 92 {
+                out.push("\\\\")
+            } else {
+                push_control(mut out, text.byte(i + size - 1).to_u64())
+            }
+            start = i + size
+        }
+        i += size
+    }
+    out.push(text[start..text.len()])
+}
+
+/// Expects a code point below 256.
+priv fn push_control(mut out: str, code: u64) {
+    let digits = "0123456789abcdef"
+    let high = code / 16
+    let low = code % 16
+    out.push("\\u00")
+    out.push(digits[high..high + 1])
+    out.push(digits[low..low + 1])
+}
+
+priv fn printable(text: str) -> str {
+    let out: str = ""
+    push_printable(mut out, text)
+    out
+}
+
+priv fn test_inventory(forms: bool, named_destinations: bool) -> bloodypdf.Inventory {
+    bloodypdf.Inventory {
+        outlines: false,
+        labels: false,
+        forms,
+        layers: false,
+        attachments: false,
+        annotations: false,
+        links: false,
+        signatures: false,
+        named_destinations,
+        structure: false,
+        metadata: false,
+    }
+}
+
+priv fn test_properties(title: Option<str>, created: Option<str>) -> bloodypdf.DocumentProperties {
+    bloodypdf.DocumentProperties {
+        page_count: 3,
+        title: title.clone(),
+        author: .None,
+        subject: .None,
+        keywords: .None,
+        creator: .None,
+        producer: .None,
+        created: created.clone(),
+        modified: .None,
+    }
+}
+
+priv fn describe_fails(command: str) -> bool {
+    let data = std.bytes.of_str("not a pdf")
+    match (try describe(command, data.view_of())) {
+        .Ok(_) => false,
+        .Err(error) => !inspect_error(error).is_empty(),
+    }
+}
+
+test "inspect arguments accept all commands" {
+    assert(inspect_input(["annotations", "a.pdf"]).is_some())
+    assert(inspect_input(["inspect", "a.pdf"]).is_some())
+    assert(inspect_input(["chapters", "a.pdf", "--json"]).is_some())
+    let .Some(path) = inspect_input(["inspect", "b c.pdf", "--json"]) else {
+        assert(false)
+        return
+    }
+    assert(path == "b c.pdf")
+}
+
+test "inspect arguments reject other shapes" {
+    assert(inspect_input([]).is_none())
+    assert(inspect_input(["inspect"]).is_none())
+    assert(inspect_input(["inspect", ""]).is_none())
+    assert(inspect_input(["inspect", "--json"]).is_none())
+    assert(inspect_input(["inspect", "--json", "a.pdf"]).is_none())
+    assert(inspect_input(["inspect", "a.pdf", "b.pdf"]).is_none())
+    assert(inspect_input(["inspect", "a.pdf", "--json", "--json"]).is_none())
+    assert(inspect_input(["prepare", "a.pdf"]).is_none())
+}
+
+test "inspect json keeps every key when properties are absent" {
+    let got = inspect_json(test_properties(.None, .None), test_inventory(false, false))
+    assert(got == "{\"page_count\":3,\"title\":null,\"author\":null,\"subject\":null,\"keywords\":null,\"creator\":null,\"producer\":null,\"created\":null,\"modified\":null,\"inventory\":{\"outlines\":false,\"labels\":false,\"forms\":false,\"layers\":false,\"attachments\":false,\"annotations\":false,\"links\":false,\"signatures\":false,\"named_destinations\":false,\"structure\":false,\"metadata\":false}}")
+}
+
+test "inspect json escapes text and reports features" {
+    let got = inspect_json(test_properties(.Some("a\"b\né"), .Some("")), test_inventory(true, true))
+    assert(got == "{\"page_count\":3,\"title\":\"a\\\"b\\né\",\"author\":null,\"subject\":null,\"keywords\":null,\"creator\":null,\"producer\":null,\"created\":\"\",\"modified\":null,\"inventory\":{\"outlines\":false,\"labels\":false,\"forms\":true,\"layers\":false,\"attachments\":false,\"annotations\":false,\"links\":false,\"signatures\":false,\"named_destinations\":true,\"structure\":false,\"metadata\":false}}")
+}
+
+test "inspect text lists properties and features" {
+    let got = inspect_text(test_properties(.Some("a\nb"), .Some("D:2024")), test_inventory(true, true))
+    assert(got == "Pages: 3\nTitle: a\\u000ab\nAuthor: not set\nSubject: not set\nKeywords: not set\nCreator: not set\nProducer: not set\nCreated: D:2024\nModified: not set\nContains: forms, named destinations")
+}
+
+test "inspect text names an empty inventory" {
+    let got = inspect_text(test_properties(.None, .None), test_inventory(false, false))
+    assert(got.ends_with("\nContains: none"))
+}
+
+test "chapters serialize in order" {
+    let found: Vec<bloodypdf.Chapter> = [
+        bloodypdf.Chapter { title: "Front matter", first: 1, last: 1 },
+        bloodypdf.Chapter { title: "A \"b\"\t", first: 2, last: 9 },
+    ]
+    assert(chapters_json(found) == "{\"chapters\":[{\"title\":\"Front matter\",\"first\":1,\"last\":1},{\"title\":\"A \\\"b\\\"\\t\",\"first\":2,\"last\":9}]}")
+    assert(chapters_text(found) == "1-1  Front matter\n2-9  A \"b\"\\u0009")
+}
+
+test "printable text escapes controls and keeps other unicode" {
+    assert(printable("") == "")
+    assert(printable("é日本🙂") == "é日本🙂")
+    assert(printable("a\\b") == "a\\\\b")
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0x1B)
+    raw.push_str("x")
+    raw.push_byte(0x7F)
+    // U+009B starts a terminal sequence. U+00A9 shares its lead byte but is printable.
+    raw.push_byte(0xC2)
+    raw.push_byte(0x9B)
+    raw.push_str("©")
+    let text = raw.to_str()?
+    assert(printable(text) == "\\u001bx\\u007f\\u009b©")
+}
+
+test "both commands reject input that is not a pdf" {
+    assert(describe_fails("inspect"))
+    assert(describe_fails("chapters"))
+}

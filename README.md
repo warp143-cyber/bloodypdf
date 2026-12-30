@@ -1,13 +1,44 @@
+<img src="assets/bloodypdf.png" width="96" height="96" alt="">
+
 # BloodyPDF
 
-**A bloody good PDF toolkit.**
+**A bloody good PDF toolkit.** Built with [Blood](https://github.com/anomalyco/blood) by [warp143](https://github.com/warp143-cyber).
 
-The goal is to make everyday PDF tasks work offline on your computer. The desktop app and command-line tool will share a library that other [Blood](https://github.com/anomalyco/blood) projects can use.
+Combine photos and selected PDF pages into one file that fits an upload limit. BloodyPDF works offline, keeps the originals intact and checks the size of the finished PDF.
 
-## First milestone
+**v0.3.0 · Source only.** [Build with Blood 0.0.28](docs/10-getting-started.md#build-from-source). You can build the CLI on its own. [Prebuilt downloads](ROADMAP.md#planned-downloads) are planned separately.
 
-Combine photos and PDF pages into one document, arrange the pages, and save a copy that fits an upload limit. Keep the originals untouched and tell the user when the limit is too small for a readable result.
+## Five pages under 2 MB
 
-## Status
+![Eight pages become five. Keep the plan and notes, move the portrait photo between them and save under 2 MB.](assets/launch/v0.3.0/five-pages.gif)
 
-Planning stage. There’s no software to install yet.
+A handover portal accepts one PDF. Pick the courtyard plan and the notes from the [Rumah Sela report](examples/rumah-sela/handover.pdf) and add three site photos. The finished file measured **1,761,770 bytes**. Both report pages stayed searchable.
+
+[Watch the 24-second Mac demo](assets/launch/v0.3.0/bloodypdf-v0.3.0.mp4) · [Follow the walkthrough](docs/11-five-page-upload.md) · [Run the example](examples/rumah-sela/README.md) · [Compare the photos](assets/launch/v0.3.0/saved.png) · [See the 1 KB refusal](assets/launch/v0.3.0/over-limit.png)
+
+[Open the finished PDF](examples/rumah-sela/expected/upload.pdf) · [Download the complete sample ZIP](https://github.com/warp143-cyber/bloodypdf/releases/download/v0.3.0/Rumah-Sela-sample.zip)
+
+## Prepare a file for upload
+
+On the desktop, choose **Add files**, arrange the pages, set the limit and choose **Save a copy**. From the command line, [build the CLI](docs/10-getting-started.md#command-line-tool) and run these commands from the repository root on macOS or Linux.
+
+```sh
+cd examples/rumah-sela
+../../bloodypdf prepare courtyard.jpg --pages 2 handover.pdf screen.jpg \
+  --pages 5 handover.pdf lounge.jpg --target 2MB --output ../../upload.pdf --json
+```
+
+BloodyPDF adjusts the photos and measures the entire PDF. If it cannot fit, the CLI reports the smallest size it tried and leaves no new file. The sample uses a fictional project and AI-generated images.
+
+## Choose an interface
+
+- The [desktop app](docs/10-getting-started.md#on-the-desktop) lets you preview, rotate, crop and rearrange pages.
+- The [command-line tool](docs/40-cli-reference.md) suits scripts.
+- The separate [reader](docs/40-cli-reference.md#build-the-reader) extracts text, tables and images and searches PDFs.
+- The [Blood library](docs/50-library-reference.md) adds the same document rules to [Blood](https://github.com/anomalyco/blood) applications.
+
+## Follow or contribute
+
+Can you find `RS-05` on page 4 of the saved PDF? [Tell us what you see](CONTRIBUTING.md) with your operating system, size limit and output size. Please use fictional documents.
+
+See the [changelog](CHANGELOG.md), [roadmap](ROADMAP.md), [feature catalogue](docs/20-features.md), [documentation index](docs/00-index.md) and [contribution guide](CONTRIBUTING.md). BloodyPDF uses the [MITNC-1.0 license](LICENSE).

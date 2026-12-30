@@ -1,0 +1,189 @@
+namespace bloodypdf
+
+/// Two pages that link to each other. Page 1 uses a GoTo action and page 2 a Dest.
+/// The annotations, the action and the destinations are all direct.
+priv fn merged_link_direct() -> Vec<u8> {
+    let pages: Vec<str> = [
+        "/Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /GoTo /D [4 0 R /Fit] >> >>]",
+        "/Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /Fit] >>]",
+    ]
+    return annotation_sample_pdf(pages, [])
+}
+
+/// The same links as `merged_link_direct`, with every part behind a reference.
+priv fn merged_link_indirect() -> Vec<u8> {
+    let extras: Vec<str> = [
+        "[6 0 R]",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A 7 0 R >>",
+        "<< /S /GoTo /D 8 0 R >>",
+        "[4 0 R /Fit]",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest 10 0 R >>",
+        "[3 0 R /Fit]",
+    ]
+    return annotation_sample_pdf(["/Annots 5 0 R", "/Annots [9 0 R]"], extras)
+}
+
+/// One page that links to itself. Its object number equals that of page 1 in the
+/// linked sources, so mixing up originals would change a target.
+priv fn merged_link_other() -> Vec<u8> {
+    let page = "/Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /Fit] >>]"
+    return annotation_sample_pdf([page], [])
+}
+
+/// Source 0 is `linked` and source 1 is `other`.
+priv fn merged_link_sources(move linked: Vec<u8>, move other: Vec<u8>) -> Vec<Source> {
+    return [
+        Source { name: "linked.pdf", bytes: move linked },
+        Source { name: "other.pdf", bytes: move other },
+    ]
+}
+
+priv fn merged_link_run(source: u64, pages: str) -> SourceRun {
+    return SourceRun { source: source, selection: .Some(pages.clone()) }
+}
+
+/// Merges the runs and parses the output again. Lists the one-based output pages
+/// that the annotations of each page reach, then tells whether a warning mentions links.
+priv fn merged_link_outcome(sources: Vec<Source>, runs: Vec<SourceRun>) -> str fails { pdf.Error } {
+    let result = prepare_runs(sources.view_of(), runs.view_of(), .None, 55, .None)
+    let .Ready { bytes, page_count, warnings, .. } = result else { return run_test_refusal(result) }
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let checked = pdf.check_doc(data, mut doc)?
+    if checked.pages != page_count {
+        return "wrong page count"
+    }
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let scan = inventory_scan(move doc)
+    let listed: Vec<str> = []
+    for i in 0..pages.len() {
+        listed.push(merged_link_page(data, mut scan, pages.view_of(), pages[i].obj_num)?)
+    }
+    let notice = "silent"
+    for i in 0..warnings.len() {
+        if warnings[i].contains("link") {
+            notice = "warned"
+        }
+    }
+    let targets = std.text.join(listed, " ")
+    return "${targets} ${notice}"
+}
+
+/// Lists the targets of one output page. Null entries are absent annotations.
+priv fn merged_link_page(
+    data: [u8],
+    mut scan: Scan,
+    pages: [pdf.PageInfo],
+    page_num: u32,
+) -> str fails { pdf.Error } {
+    let page = pdf.get_obj(data, mut scan.doc, page_num)?
+    let annots = lookup(data, mut scan, page, "Annots")?
+    let .Some(list) = annots else { return "[]" }
+    let .Array { start, len } = pdf.arena_get(scan.doc.arena, list) else { return "malformed" }
+    let targets: Vec<str> = []
+    for i in 0..len.to_u64() {
+        let item = element(data, mut scan, start.to_u64() + i)?
+        if item is .Some(annotation) {
+            targets.push(merged_link_target(data, mut scan, pages, annotation)?)
+        }
+    }
+    let listed = std.text.join(targets, " ")
+    return "[${listed}]"
+}
+
+/// Finds the output page that a link reaches through its Dest or GoTo action.
+priv fn merged_link_target(
+    data: [u8],
+    mut scan: Scan,
+    pages: [pdf.PageInfo],
+    annotation: pdf.ObjId,
+) -> str fails { pdf.Error } {
+    let subtype = lookup(data, mut scan, annotation, "Subtype")?
+    let .Some(kind) = subtype else { return "untyped" }
+    if !is_name(data, scan.doc, kind, "Link") {
+        return "other"
+    }
+    let dest = lookup(data, mut scan, annotation, "Dest")?
+    if dest is .None {
+        let action = lookup(data, mut scan, annotation, "A")?
+        let .Some(action_id) = action else { return "inert" }
+        let action_type = lookup(data, mut scan, action_id, "S")?
+        let .Some(type_id) = action_type else { return "inert" }
+        if !is_name(data, scan.doc, type_id, "GoTo") {
+            return "other"
+        }
+        dest = lookup(data, mut scan, action_id, "D")?
+    }
+    let .Some(target) = dest else { return "inert" }
+    let .Array { start, len } = pdf.arena_get(scan.doc.arena, target) else { return "unresolved" }
+    if len == 0 {
+        return "unresolved"
+    }
+    let first = scan.doc.arena.items()[start.to_u64()]
+    let .Ref { num, gen } = pdf.arena_get(scan.doc.arena, first) else { return "unresolved" }
+    for i in 0..pages.len() {
+        if pages[i].obj_num == num && pages[i].gen == gen {
+            return "${i + 1}"
+        }
+    }
+    return "dangling"
+}
+
+test "interleaved runs keep reciprocal direct links" {
+    let sources = merged_link_sources(merged_link_direct(), merged_link_other())
+    let runs: Vec<SourceRun> = [merged_link_run(0, "2"), merged_link_run(1, "1"), merged_link_run(0, "1")]
+    assert(merged_link_outcome(sources, runs)? == "[3] [2] [1] silent")
+}
+
+test "interleaved runs keep reciprocal indirect links" {
+    let sources = merged_link_sources(merged_link_indirect(), merged_link_other())
+    let runs: Vec<SourceRun> = [merged_link_run(0, "2"), merged_link_run(1, "1"), merged_link_run(0, "1")]
+    assert(merged_link_outcome(sources, runs)? == "[3] [2] [1] silent")
+}
+
+test "interleaved runs remove links to pages that only another source supplies" {
+    // Both originals have the same bytes, so page object numbers match across them.
+    let direct = merged_link_sources(merged_link_direct(), merged_link_direct())
+    let runs: Vec<SourceRun> = [merged_link_run(0, "1"), merged_link_run(1, "2")]
+    assert(merged_link_outcome(direct, runs)? == "[] [] warned")
+    let indirect = merged_link_sources(merged_link_indirect(), merged_link_indirect())
+    assert(merged_link_outcome(indirect, runs)? == "[] [] warned")
+}
+
+test "interleaved runs remove only the unreachable links of a page" {
+    let pages: Vec<str> = ["/Annots [<< /Subtype /Link /Rect [0 0 9 9] /Dest [5 0 R /Fit] >> 6 0 R]", "", ""]
+    let extras: Vec<str> = ["<< /Subtype /Link /Rect [0 0 9 9] /A << /S /GoTo /D [4 0 R /Fit] >> >>"]
+    let sources = merged_link_sources(annotation_sample_pdf(pages, extras), merged_link_other())
+    let some: Vec<SourceRun> = [merged_link_run(0, "2"), merged_link_run(1, "1"), merged_link_run(0, "1")]
+    assert(merged_link_outcome(sources, some)? == "[] [2] [1] warned")
+    let all: Vec<SourceRun> = [merged_link_run(0, "2-3"), merged_link_run(1, "1"), merged_link_run(0, "1")]
+    assert(merged_link_outcome(sources, all)? == "[] [] [3] [2 1] silent")
+}
+
+test "interleaved runs send links to the first copy of a repeated page" {
+    let sources = merged_link_sources(merged_link_direct(), merged_link_other())
+    let after: Vec<SourceRun> = [
+        merged_link_run(0, "1"),
+        merged_link_run(1, "1"),
+        merged_link_run(0, "2"),
+        merged_link_run(1, "1"),
+        merged_link_run(0, "2"),
+    ]
+    assert(merged_link_outcome(sources, after)? == "[3] [2] [1] [4] [1] silent")
+    let before: Vec<SourceRun> = [
+        merged_link_run(0, "2"),
+        merged_link_run(1, "1"),
+        merged_link_run(0, "2"),
+        merged_link_run(1, "1"),
+        merged_link_run(0, "1"),
+    ]
+    assert(merged_link_outcome(sources, before)? == "[5] [2] [5] [4] [1] silent")
+}
+
+test "interleaved runs prefer a target in the same run over an earlier copy" {
+    let sources = merged_link_sources(merged_link_direct(), merged_link_other())
+    let action: Vec<SourceRun> = [merged_link_run(0, "2"), merged_link_run(1, "1"), merged_link_run(0, "1-2")]
+    assert(merged_link_outcome(sources, action)? == "[3] [2] [4] [3] silent")
+    let dest: Vec<SourceRun> = [merged_link_run(0, "1"), merged_link_run(1, "1"), merged_link_run(0, "1-2")]
+    assert(merged_link_outcome(sources, dest)? == "[4] [2] [4] [3] silent")
+}

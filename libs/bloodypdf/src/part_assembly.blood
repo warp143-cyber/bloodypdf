@@ -1,0 +1,453 @@
+namespace bloodypdf
+
+/// Pending changes to one file produced by the pinned pdf.Writer.
+/// Bodies exclude the `N 0 obj` and `endobj` lines.
+priv struct PartEdits {
+    /// Object count of the generated file, including the free object 0.
+    priv total: u64,
+    priv replacements: Map<u64, Vec<u8>>,
+    /// Appended bodies. The first one is numbered `total`.
+    priv extra: Vec<Vec<u8>>,
+}
+
+/// One whole object, from its `N 0 obj` line through its `endobj` line.
+@derive(Copy)
+priv struct PartSpan {
+    priv num: u64,
+    priv start: u64,
+    priv end: u64,
+}
+
+/// Highest object number that common PDF readers accept.
+priv fn max_part_object() -> u64 {
+    return 8388607
+}
+
+/// Replaces the body of a generated or appended object. The latest body wins.
+priv fn put_body(mut edits: PartEdits, num: u64, move body: Vec<u8>) fails { pdf.Error } {
+    let unknown = num >= edits.total && num - edits.total >= edits.extra.len()
+    if num == 0 || unknown || body.is_empty() {
+        fail .InvalidObject { obj_num: num, at: 0 }
+    }
+    edits.replacements.insert(num, move body)
+}
+
+/// Appends a new object and returns its number.
+priv fn add_body(mut edits: PartEdits, move body: Vec<u8>) -> u64 fails { pdf.Error } {
+    if edits.total > max_part_object() || edits.extra.len() > max_part_object() - edits.total {
+        fail .LimitExceeded { what: "bookmark part objects" }
+    }
+    let num = edits.total + edits.extra.len()
+    if body.is_empty() {
+        fail .InvalidObject { obj_num: num, at: 0 }
+    }
+    edits.extra.push(move body)
+    return num
+}
+
+/// Rebuilds a generated file with its edits and one dense cross-reference table.
+/// Unchanged objects are copied byte for byte. The page tree root stays last.
+priv fn assemble_part(data: [u8], edits: PartEdits) -> Vec<u8> fails { pdf.Error } {
+    if data.len() > max_book_bytes() {
+        fail .LimitExceeded { what: "bookmark part bytes" }
+    }
+    let spans = read_part_spans(data, edits.total)?
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let positions: Map<u64, u64> = Map.new()
+    append_part_bytes(mut out, data[0..spans[0].start])?
+
+    let last = spans.len() - 1
+    for i in 0..last {
+        positions.insert(spans[i].num, out.len())
+        append_part_span(mut out, data, edits, spans[i])?
+    }
+    for i in 0..edits.extra.len() {
+        let num = edits.total + i
+        positions.insert(num, out.len())
+        if edits.replacements.get_view(num) is .Some(body) {
+            append_part_body(mut out, num, body.view_of())?
+        } else {
+            append_part_body(mut out, num, edits.extra[i].view_of())?
+        }
+    }
+    positions.insert(spans[last].num, out.len())
+    append_part_span(mut out, data, edits, spans[last])?
+
+    append_part_xref(mut out, positions, edits.total + edits.extra.len())?
+    return out.into_vec()
+}
+
+priv fn append_part_span(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    edits: PartEdits,
+    span: PartSpan,
+) fails { pdf.Error } {
+    if edits.replacements.get_view(span.num) is .Some(body) {
+        append_part_body(mut out, span.num, body.view_of())?
+    } else {
+        append_part_bytes(mut out, data[span.start..span.end])?
+    }
+}
+
+priv fn append_part_body(mut out: std.bytes.Bytes, num: u64, body: [u8]) fails { pdf.Error } {
+    append_part_text(mut out, "$num 0 obj\n")?
+    append_part_bytes(mut out, body)?
+    append_part_text(mut out, "\nendobj\n")?
+}
+
+priv fn append_part_xref(
+    mut out: std.bytes.Bytes,
+    positions: Map<u64, u64>,
+    total: u64,
+) fails { pdf.Error } {
+    let xref = out.len()
+    append_part_text(mut out, part_xref_head(total))?
+    for num in 1..total {
+        let .Some(offset) = positions.lookup(num) else {
+            fail .ObjectNotFound { obj_num: num }
+        }
+        append_part_text(mut out, part_xref_record(offset))?
+    }
+    append_part_text(mut out, part_trailer(total, xref))?
+}
+
+/// Every output byte passes through here, so the size limit holds before each copy.
+priv fn append_part_bytes(mut out: std.bytes.Bytes, chunk: [u8]) fails { pdf.Error } {
+    add_part_bytes(out.len(), chunk.len())?
+    out.push_bytes(chunk)
+}
+
+priv fn append_part_text(mut out: std.bytes.Bytes, text: str) fails { pdf.Error } {
+    append_part_bytes(mut out, std.bytes.of_str(text).view_of())?
+}
+
+priv fn part_xref_head(total: u64) -> str {
+    return "xref\n0 $total\n0000000000 65535 f \n"
+}
+
+/// Offsets stay below the 512 MiB limit, so they always fit in ten digits.
+priv fn part_xref_record(offset: u64) -> str {
+    let digits = "$offset"
+    let zeros = "0000000000"
+    let padding = zeros[digits.len()..10]
+    return "$padding$digits 00000 n \n"
+}
+
+priv fn part_trailer(total: u64, xref: u64) -> str {
+    return "trailer\n<< /Size $total /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n"
+}
+
+/// Locates every object through the cross-reference table, in file order.
+/// Accepts only the pinned writer layout and never searches object contents.
+priv fn read_part_spans(data: [u8], total: u64) -> Vec<PartSpan> fails { pdf.Error } {
+    // The catalog and the page tree root are always present.
+    if total < 3 {
+        fail .Unsupported { what: "generated part object count" }
+    }
+    if !part_text_at(data, 0, "%PDF-") {
+        fail .InvalidHeader
+    }
+    let xref = read_part_startxref(data)?
+    let head = part_xref_head(total)
+    if !part_text_at(data, xref, head) {
+        fail .InvalidXref { at: xref }
+    }
+    let records = xref + head.len()
+    if total - 1 > (data.len() - records) / 20 {
+        fail .InvalidXref { at: records }
+    }
+    let trailer_at = records + (total - 1) * 20
+    let trailer = part_trailer(total, xref)
+    if data.len() - trailer_at != trailer.len() || !part_text_at(data, trailer_at, trailer) {
+        fail .InvalidTrailer
+    }
+
+    let starts: Vec<u64> = []
+    let owners: Map<u64, u64> = Map.new()
+    for num in 1..total {
+        let at = records + (num - 1) * 20
+        let start = read_part_digits(data, at, at + 10)?
+        if !part_text_at(data, at + 10, " 00000 n \n") || start >= xref || owners.contains(start) {
+            fail .InvalidXref { at }
+        }
+        if !part_text_at(data, start, "$num 0 obj") {
+            fail .InvalidObject { obj_num: num, at: start }
+        }
+        starts.push(start)
+        owners.insert(start, num)
+    }
+    starts.sort()
+    return part_spans_in_order(data, starts, owners, xref)?
+}
+
+/// Each object ends where the next one starts, and the last ends at the table.
+priv fn part_spans_in_order(
+    data: [u8],
+    starts: Vec<u64>,
+    owners: Map<u64, u64>,
+    xref: u64,
+) -> Vec<PartSpan> fails { pdf.Error } {
+    let spans: Vec<PartSpan> = []
+    for i in 0..starts.len() {
+        let start = starts[i]
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { xref }
+        let .Some(num) = owners.lookup(start) else {
+            fail .InvalidXref { at: xref }
+        }
+        let closing = "endobj\n"
+        if end - start < closing.len() || !part_text_at(data, end - closing.len(), closing) {
+            fail .InvalidObject { obj_num: num, at: start }
+        }
+        spans.push(PartSpan { num, start, end })
+    }
+    if spans[spans.len() - 1].num != 2 {
+        fail .Unsupported { what: "generated part object order" }
+    }
+    return spans
+}
+
+/// Reads the offset that directly precedes the final end-of-file marker.
+/// The caller checks the full trailer against this offset.
+priv fn read_part_startxref(data: [u8]) -> u64 fails { pdf.Error } {
+    let marker = "\n%%EOF\n"
+    if data.len() < marker.len() || !part_text_at(data, data.len() - marker.len(), marker) {
+        fail .InvalidTrailer
+    }
+    let end = data.len() - marker.len()
+    let start = end
+    while start > 0 && end - start < 10 && is_part_digit(data[start - 1]) {
+        start -= 1
+    }
+    if start == end {
+        fail .MissingStartXref
+    }
+    return read_part_digits(data, start, end)?
+}
+
+/// Reads at most ten decimal digits, which cannot overflow. Expects `end` within `data`.
+priv fn read_part_digits(data: [u8], start: u64, end: u64) -> u64 fails { pdf.Error } {
+    let value: u64 = 0
+    for at in start..end {
+        let byte = data[at]
+        if !is_part_digit(byte) {
+            fail .InvalidXref { at }
+        }
+        value = value * 10 + (byte - '0').to_u64()
+    }
+    return value
+}
+
+priv fn is_part_digit(byte: u8) -> bool {
+    return byte >= '0' && byte <= '9'
+}
+
+priv fn part_text_at(data: [u8], at: u64, text: str) -> bool {
+    return part_bytes_at(data, at, std.bytes.of_str(text).view_of())
+}
+
+priv fn part_bytes_at(data: [u8], at: u64, expected: [u8]) -> bool {
+    if at > data.len() || expected.len() > data.len() - at {
+        return false
+    }
+    for i in 0..expected.len() {
+        if data[at + i] != expected[i] {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn part_test_edits(total: u64) -> PartEdits {
+    let replacements: Map<u64, Vec<u8>> = Map.new()
+    let extra: Vec<Vec<u8>> = []
+    return PartEdits { total, replacements, extra }
+}
+
+priv fn part_test_same(left: [u8], right: [u8]) -> bool {
+    return left.len() == right.len() && part_bytes_at(left, 0, right)
+}
+
+/// Writes `bodies[i]` as object `nums[i]`, in the given file order.
+priv fn part_test_file(nums: Vec<u64>, bodies: Vec<Vec<u8>>) -> Vec<u8> fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    let positions: Map<u64, u64> = Map.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..nums.len() {
+        positions.insert(nums[i], out.len())
+        append_part_body(mut out, nums[i], bodies[i].view_of())?
+    }
+    append_part_xref(mut out, positions, nums.len() + 1)?
+    return out.into_vec()
+}
+
+priv fn part_test_catalog() -> Vec<u8> {
+    return std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>")
+}
+
+priv fn part_test_root() -> Vec<u8> {
+    return std.bytes.of_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+}
+
+/// A binary stream whose contents imitate PDF structure.
+priv fn part_test_stream() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Length 41>>\nstream\n")
+    out.push_byte(0)
+    out.push_byte(255)
+    out.push_str("\nendobj\n4 0 obj\nxref\n0 9\ntrailer\n%%EOF\n")
+    out.push_str("\nendstream")
+    return out.into_vec()
+}
+
+priv fn part_test_error(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidHeader => "header",
+        .MissingStartXref => "startxref",
+        .InvalidXref { .. } => "xref",
+        .InvalidTrailer => "trailer",
+        .InvalidObject { .. } => "object",
+        .Unsupported { .. } => "unsupported",
+        .LimitExceeded { .. } => "limit",
+        _ => "other",
+    }
+}
+
+priv fn part_test_outcome(text: str, total: u64) -> str {
+    let data = std.bytes.of_str(text)
+    return match (try assemble_part(data.view_of(), part_test_edits(total))) {
+        .Ok(_) => "assembled",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn part_test_put(mut edits: PartEdits, num: u64, body: str) -> str {
+    return match (try put_body(mut edits, num, std.bytes.of_str(body))) {
+        .Ok(_) => "stored",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn part_test_add(mut edits: PartEdits, body: str) -> str {
+    return match (try add_body(mut edits, std.bytes.of_str(body))) {
+        .Ok(num) => "$num",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+test "part assembly without edits reproduces writer output" {
+    let source = marked_book("", [])
+    let data = write_part(source.view_of(), "1-")?
+    let doc = pdf.parse_doc(data.view_of())?
+    let rebuilt = assemble_part(data.view_of(), part_test_edits(doc.declared_size))?
+    assert(part_test_same(rebuilt.view_of(), data.view_of()))
+}
+
+test "part assembly edits writer output into a readable file" {
+    let source = marked_book("", [])
+    let data = write_part(source.view_of(), "1-")?
+    let doc = pdf.parse_doc(data.view_of())?
+    let total = doc.declared_size
+    let edits = part_test_edits(total)
+    let labels = add_body(mut edits, std.bytes.of_str("<< /Nums [0 << /S /r >>] >>"))?
+    assert(labels == total)
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /PageLabels $labels 0 R >>"
+    put_body(mut edits, 1, std.bytes.of_str(catalog))?
+
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    assert(page_widths(rebuilt.view_of())? == "10,20,30")
+    let rebuilt_doc = pdf.parse_doc(rebuilt.view_of())?
+    assert(rebuilt_doc.declared_size == total + 1)
+    let found = inventory(rebuilt.view_of())?
+    assert(found.labels)
+}
+
+test "part assembly keeps binary streams and drops stale bodies" {
+    let page = "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R] >>"
+    let data = part_test_file([1, 5, 4, 3, 2], [
+        part_test_catalog(),
+        std.bytes.of_str("<< /Subtype /Link >>"),
+        part_test_stream(),
+        std.bytes.of_str(page),
+        part_test_root(),
+    ])?
+    let edits = part_test_edits(6)
+    put_body(mut edits, 5, std.bytes.of_str("<< /Discarded true >>"))?
+    put_body(mut edits, 5, std.bytes.of_str("null"))?
+    put_body(mut edits, 5, std.bytes.of_str("null"))?
+    assert(add_body(mut edits, std.bytes.of_str("(first)"))? == 6)
+    assert(add_body(mut edits, std.bytes.of_str("(second)"))? == 7)
+    put_body(mut edits, 6, std.bytes.of_str("(patched)"))?
+
+    // The page tree root moves behind the appended objects.
+    let expected = part_test_file([1, 5, 4, 3, 6, 7, 2], [
+        part_test_catalog(),
+        std.bytes.of_str("null"),
+        part_test_stream(),
+        std.bytes.of_str(page),
+        std.bytes.of_str("(patched)"),
+        std.bytes.of_str("(second)"),
+        part_test_root(),
+    ])?
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    assert(part_test_same(rebuilt.view_of(), expected.view_of()))
+}
+
+test "part assembly rejects malformed files" {
+    let page = "<< /Type /Page /Parent 2 0 R >>"
+    let data = part_test_file([1, 3, 2], [
+        part_test_catalog(),
+        std.bytes.of_str(page),
+        part_test_root(),
+    ])?
+    let text = std.text.from_utf8(data) ?? ""
+    assert(part_test_outcome(text, 4) == "assembled")
+
+    assert(part_test_outcome("", 4) == "header")
+    assert(part_test_outcome("%PDF-1.7\n", 4) == "trailer")
+    assert(part_test_outcome("%PDF-\n%%EOF\n", 4) == "startxref")
+    assert(part_test_outcome("$text\n", 4) == "trailer")
+    assert(part_test_outcome(text.replace("/Root 1 0 R", "/Root 3 0 R"), 4) == "trailer")
+    assert(part_test_outcome(text.replace("/Size 4", "/Size 5"), 4) == "trailer")
+
+    // Object 1 starts at byte 9 and object 3 starts at byte 58.
+    assert(part_test_outcome(text, 3) == "xref")
+    assert(part_test_outcome(text, 5) == "xref")
+    assert(part_test_outcome(text, 2) == "unsupported")
+    assert(part_test_outcome(text.replace("0000000058", "0000000009"), 4) == "xref")
+    assert(part_test_outcome(text.replace("0000000058", "9999999999"), 4) == "xref")
+    assert(part_test_outcome(text.replace("0000000058", "00000000x8"), 4) == "xref")
+    assert(part_test_outcome(text.replace("00000 n", "00001 n"), 4) == "xref")
+    assert(part_test_outcome(text.replace("0000000058", "0000000059"), 4) == "object")
+    assert(part_test_outcome(text.replace("3 0 obj", "9 0 obj"), 4) == "object")
+    assert(part_test_outcome(text.replace("endobj", "endxxx"), 4) == "object")
+}
+
+test "part assembly requires the page tree root last" {
+    let page = "<< /Type /Page /Parent 2 0 R >>"
+    let data = part_test_file([1, 2, 3], [
+        part_test_catalog(),
+        part_test_root(),
+        std.bytes.of_str(page),
+    ])?
+    let text = std.text.from_utf8(data) ?? ""
+    assert(part_test_outcome(text, 4) == "unsupported")
+}
+
+test "part edits reject unknown objects and empty bodies" {
+    let edits = part_test_edits(4)
+    assert(part_test_put(mut edits, 0, "null") == "object")
+    assert(part_test_put(mut edits, 4, "null") == "object")
+    assert(part_test_put(mut edits, 3, "") == "object")
+    assert(part_test_put(mut edits, 3, "null") == "stored")
+    assert(part_test_add(mut edits, "") == "object")
+    assert(part_test_add(mut edits, "null") == "4")
+    assert(part_test_put(mut edits, 4, "true") == "stored")
+    assert(part_test_put(mut edits, 5, "null") == "object")
+}
+
+test "part edits limit object numbers" {
+    let edits = part_test_edits(max_part_object())
+    assert(part_test_add(mut edits, "null") == "${max_part_object()}")
+    assert(part_test_add(mut edits, "null") == "limit")
+}

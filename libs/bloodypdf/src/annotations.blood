@@ -1,0 +1,438 @@
+namespace bloodypdf
+
+/// Lookups allowed for one document.
+priv const MAX_STEPS: u64 = 1000000
+
+/// Encoded text bytes converted for one document, counting repeated reads.
+priv const MAX_TOTAL_TEXT: u64 = 16777216
+
+/// Arena growth allowed beyond the parsed page tree.
+priv const MAX_NEW_NODES: u64 = 8000000
+priv const MAX_NEW_POOL: u64 = 67108864
+
+/// Longest chain of fields from a widget to its root field.
+priv const MAX_FIELD_DEPTH: u64 = 64
+
+/// One annotation in page order.
+pub struct Annotation {
+    /// Page number, starting at 1.
+    pub page: u64,
+    /// Subtype without its slash. Empty when the entry is absent or not a name.
+    pub subtype: str,
+    pub contents: Option<str>,
+    /// Full field name of a widget, with the partial names joined by dots.
+    pub name: Option<str>,
+    /// Text or name value of a widget, which may come from a parent field.
+    /// `None` for other value types, such as the array of a multiple selection.
+    pub value: Option<str>,
+}
+
+/// The parsed document with the work still allowed on it.
+priv struct Reader {
+    priv doc: pdf.Doc,
+    priv steps: u64,
+    priv text_left: u64,
+    priv max_nodes: u64,
+    priv max_pool: u64,
+}
+
+/// Reads every annotation, form widgets included. Null entries are skipped.
+/// Fails when the document is malformed, a field chain is cyclic or too deep,
+/// or a limit is exceeded, so a partial result is never returned.
+pub fn annotations(data: [u8]) -> Vec<Annotation> fails { pdf.Error } {
+    return annotations_within(data, MAX_STEPS, MAX_TOTAL_TEXT)?
+}
+
+priv fn annotations_within(data: [u8], steps: u64, text_left: u64) -> Vec<Annotation> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let max_nodes = annotation_arena_nodes(doc) + MAX_NEW_NODES
+    let max_pool = pdf.arena_mark(doc.arena).pool + MAX_NEW_POOL
+    let reader = Reader {
+        doc: move doc,
+        steps: steps,
+        text_left: text_left,
+        max_nodes: max_nodes,
+        max_pool: max_pool,
+    }
+    let found: Vec<Annotation> = []
+    for i in 0..pages.len() {
+        read_page(data, mut reader, i + 1, pages[i].obj_num, mut found)?
+    }
+    return found
+}
+
+priv fn read_page(
+    data: [u8],
+    mut reader: Reader,
+    number: u64,
+    obj_num: u32,
+    mut found: Vec<Annotation>,
+) fails { pdf.Error } {
+    annotation_spend(mut reader, 1)?
+    let page = pdf.get_obj(data, mut reader.doc, obj_num)?
+    let annots = annotation_lookup(data, mut reader, page, "Annots")?
+    let .Some(list) = annots else { return }
+    let .Array { start, len } = pdf.arena_get(reader.doc.arena, list) else {
+        fail .InvalidPageTree { msg: "Annots on page $number is not an array" }
+    }
+    for i in 0..len.to_u64() {
+        let item = annotation_element(data, mut reader, start.to_u64() + i)?
+        if item is .Some(id) {
+            if !is_dict(reader.doc, id) {
+                fail .InvalidPageTree { msg: "an annotation on page $number is not a dictionary" }
+            }
+            found.push(read_annotation(data, mut reader, number, id)?)
+        }
+    }
+}
+
+priv fn read_annotation(
+    data: [u8],
+    mut reader: Reader,
+    page: u64,
+    id: pdf.ObjId,
+) -> Annotation fails { pdf.Error } {
+    let subtype = read_subtype(data, mut reader, id)?
+    let contents = read_text(data, mut reader, id, "Contents")?
+    let name: Option<str> = .None
+    let value: Option<str> = .None
+    if subtype == "Widget" {
+        name = field_name(data, mut reader, id)?
+        value = field_value(data, mut reader, id)?
+    }
+    return Annotation {
+        page: page,
+        subtype: move subtype,
+        contents: move contents,
+        name: move name,
+        value: move value,
+    }
+}
+
+priv fn read_subtype(data: [u8], mut reader: Reader, annotation: pdf.ObjId) -> str fails { pdf.Error } {
+    let entry = annotation_lookup(data, mut reader, annotation, "Subtype")?
+    let .Some(id) = entry else { return "" }
+    let is_name = match (pdf.arena_get(reader.doc.arena, id)) {
+        .Name(_) => true,
+        _ => false,
+    }
+    if !is_name {
+        return ""
+    }
+    let text = convert_text(data, mut reader, id)?
+    return text ?? ""
+}
+
+/// Joins the partial names from the root field down to the widget.
+/// A widget without its own partial name shares the name of its parent field.
+priv fn field_name(data: [u8], mut reader: Reader, widget: pdf.ObjId) -> Option<str> fails { pdf.Error } {
+    let parts: Vec<str> = []
+    let node = widget
+    for _ in 0..MAX_FIELD_DEPTH {
+        let part = read_text(data, mut reader, node, "T")?
+        if part is .Some(text) {
+            parts.push(text.clone())
+        }
+        let parent = annotation_lookup(data, mut reader, node, "Parent")?
+        let .Some(next) = parent else {
+            if parts.is_empty() {
+                return .None
+            }
+            return .Some(join_reversed(parts))
+        }
+        node = next
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Reads the nearest declared value. A value of an unsupported type still
+/// hides the values of the fields above it.
+priv fn field_value(data: [u8], mut reader: Reader, widget: pdf.ObjId) -> Option<str> fails { pdf.Error } {
+    let node = widget
+    for _ in 0..MAX_FIELD_DEPTH {
+        let entry = annotation_lookup(data, mut reader, node, "V")?
+        if entry is .Some(id) {
+            return convert_text(data, mut reader, id)?
+        }
+        let parent = annotation_lookup(data, mut reader, node, "Parent")?
+        let .Some(next) = parent else { return .None }
+        node = next
+    }
+    fail .DepthLimitExceeded
+}
+
+priv fn join_reversed(parts: Vec<str>) -> str {
+    let name = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            name.push(".")
+        }
+        name.push(parts[parts.len() - 1 - i])
+    }
+    return name
+}
+
+priv fn read_text(data: [u8], mut reader: Reader, dict: pdf.ObjId, key: str) -> Option<str> fails { pdf.Error } {
+    let entry = annotation_lookup(data, mut reader, dict, key)?
+    let .Some(id) = entry else { return .None }
+    return convert_text(data, mut reader, id)?
+}
+
+/// Converts a string or name and charges its encoded length first.
+/// Returns `None` for other objects and fails when the text is too long.
+priv fn convert_text(data: [u8], mut reader: Reader, id: pdf.ObjId) -> Option<str> fails { pdf.Error } {
+    let size: u64 = match (pdf.arena_get(reader.doc.arena, id)) {
+        .Str(span) => span.len,
+        .Name(span) => span.len,
+        _ => 0,
+    }
+    if size > reader.text_left {
+        fail .LimitExceeded { what: "total annotation text" }
+    }
+    reader.text_left -= size
+    let text = object_text(data, reader.doc, id)
+    if size > 0 && text.is_none() {
+        fail .LimitExceeded { what: "annotation text" }
+    }
+    return text
+}
+
+/// Resolves `key` on `dict`. Null values and references to missing objects are absent.
+priv fn annotation_lookup(data: [u8], mut reader: Reader, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let entries: u64 = match (pdf.arena_get(reader.doc.arena, dict)) {
+        .Dict { len, .. } => len.to_u64(),
+        _ => 0,
+    }
+    // The search is linear, so oversized dictionaries cost more.
+    annotation_spend(mut reader, 1 + entries / 32)?
+    if entries == 0 {
+        return .None
+    }
+    return match (try property_id(data, mut reader.doc, dict, key)) {
+        .Ok(id) => id,
+        .Err(error) => annotation_null_if_missing(move error)?,
+    }
+}
+
+/// Resolves one slot of the arena's shared array storage.
+priv fn annotation_element(data: [u8], mut reader: Reader, index: u64) -> Option<pdf.ObjId> fails { pdf.Error } {
+    annotation_spend(mut reader, 1)?
+    let item = reader.doc.arena.items()[index]
+    let resolved: Option<pdf.ObjId> = match (try pdf.resolve_obj(data, mut reader.doc, item)) {
+        .Ok(id) => .Some(id),
+        .Err(error) => annotation_null_if_missing(move error)?,
+    }
+    let .Some(id) = resolved else { return .None }
+    return match (pdf.arena_get(reader.doc.arena, id)) {
+        .Null => .None,
+        _ => .Some(id),
+    }
+}
+
+/// PDF defines a reference to a missing object as null. Other errors still fail.
+priv fn annotation_null_if_missing(move error: pdf.Error) -> Option<pdf.ObjId> fails { pdf.Error } {
+    return match (error) {
+        .ObjectNotFound { .. } => .None,
+        other => fail other,
+    }
+}
+
+priv fn is_dict(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Dict { .. } => true,
+        _ => false,
+    }
+}
+
+/// Charges `cost` steps. The arena caps also bound repeated parsing of large objects.
+priv fn annotation_spend(mut reader: Reader, cost: u64) fails { pdf.Error } {
+    let pool = pdf.arena_mark(reader.doc.arena).pool
+    if cost > reader.steps || annotation_arena_nodes(reader.doc) > reader.max_nodes || pool > reader.max_pool {
+        fail .LimitExceeded { what: "annotation work" }
+    }
+    reader.steps -= cost
+}
+
+priv fn annotation_arena_nodes(doc: pdf.Doc) -> u64 {
+    let used = pdf.arena_mark(doc.arena)
+    return used.objs + used.items + used.entries
+}
+
+/// Builds a PDF with one page per item of `pages`. Page objects start at 3 and
+/// the extras follow them, so the extras of a one page document start at 4.
+priv fn annotation_sample_pdf(pages: Vec<str>, extras: Vec<str>) -> Vec<u8> {
+    let kids = ""
+    for i in 0..pages.len() {
+        kids.push("${i + 3} 0 R ")
+    }
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [${kids}] /Count ${pages.len()} >>",
+    ]
+    for i in 0..pages.len() {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> ${pages[i]} >>")
+    }
+    for i in 0..extras.len() {
+        objects.push(extras[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn annotation_is_text(value: Option<str>, expected: str) -> bool {
+    return match (value) {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+priv fn outcome(data: [u8], steps: u64, text_left: u64) -> str {
+    return match (try annotations_within(data, steps, text_left)) {
+        .Ok(_) => "read",
+        .Err(error) => match (error) {
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageTree { .. } => "malformed",
+            _ => "other",
+        },
+    }
+}
+
+priv fn default_outcome(bytes: Vec<u8>) -> str {
+    return outcome(bytes.view_of(), MAX_STEPS, MAX_TOTAL_TEXT)
+}
+
+test "annotations of plain pages are empty" {
+    let bytes = annotation_sample_pdf(["", "/Annots []"], [])
+    let found = annotations(bytes.view_of())?
+    assert(found.is_empty())
+}
+
+test "annotations read contents in page order" {
+    let pages: Vec<str> = [
+        "/Annots [<< /Subtype /Text /Contents (First) /T (Author) /V (Ignored) >>]",
+        "/Annots 5 0 R",
+    ]
+    let extras: Vec<str> = ["[6 0 R << /Subtype /Link >>]", "<< /Subtype /FreeText /Contents <FEFF00C9> >>"]
+    let bytes = annotation_sample_pdf(pages, extras)
+    let found = annotations(bytes.view_of())?
+    assert(found.len() == 3)
+    assert(found[0].page == 1)
+    assert(found[0].subtype == "Text")
+    assert(annotation_is_text(found[0].contents, "First"))
+    assert(found[0].name.is_none())
+    assert(found[0].value.is_none())
+    assert(found[1].page == 2)
+    assert(found[1].subtype == "FreeText")
+    assert(annotation_is_text(found[1].contents, "É"))
+    assert(found[2].page == 2)
+    assert(found[2].subtype == "Link")
+    assert(found[2].contents.is_none())
+}
+
+test "annotations skip null and dangling entries" {
+    let bytes = annotation_sample_pdf(["/Annots [null 99 0 R << /Subtype /Text /Contents 99 0 R >>]"], [])
+    let found = annotations(bytes.view_of())?
+    assert(found.len() == 1)
+    assert(found[0].contents.is_none())
+}
+
+test "annotations keep entries without a usable subtype" {
+    let bytes = annotation_sample_pdf(["/Annots [<< /Contents (Note) >> << /Subtype (Widget) /T (a) >>]"], [])
+    let found = annotations(bytes.view_of())?
+    assert(found.len() == 2)
+    assert(found[0].subtype == "")
+    assert(annotation_is_text(found[0].contents, "Note"))
+    assert(found[1].subtype == "")
+    assert(found[1].name.is_none())
+}
+
+test "annotations read merged widget fields" {
+    let page = "/Annots [<< /Subtype /Widget /T (city) /V (Oslo) >> << /Subtype /Widget /T (agree) /V /Yes >> << /Subtype /Widget >>]"
+    let bytes = annotation_sample_pdf([page], [])
+    let found = annotations(bytes.view_of())?
+    assert(found.len() == 3)
+    assert(annotation_is_text(found[0].name, "city"))
+    assert(annotation_is_text(found[0].value, "Oslo"))
+    assert(annotation_is_text(found[1].name, "agree"))
+    assert(annotation_is_text(found[1].value, "Yes"))
+    assert(found[2].name.is_none())
+    assert(found[2].value.is_none())
+}
+
+test "annotations inherit dotted names and values" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+        "<< /T (street) /Parent 6 0 R >>",
+        "<< /T (address) /V (Inherited) >>",
+    ]
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R]"], extras)
+    let found = annotations(bytes.view_of())?
+    assert(found.len() == 1)
+    assert(annotation_is_text(found[0].name, "address.street"))
+    assert(annotation_is_text(found[0].value, "Inherited"))
+}
+
+test "annotations use the nearest value" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /T (a) /V (Own) /Parent 6 0 R >>",
+        "<< /Subtype /Widget /T (b) /V [(One) (Two)] /Parent 6 0 R >>",
+        "<< /T (group) /V (Parent) >>",
+    ]
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R 5 0 R]"], extras)
+    let found = annotations(bytes.view_of())?
+    assert(found.len() == 2)
+    assert(annotation_is_text(found[0].name, "group.a"))
+    assert(annotation_is_text(found[0].value, "Own"))
+    assert(annotation_is_text(found[1].name, "group.b"))
+    assert(found[1].value.is_none())
+}
+
+test "annotations reject cyclic parents" {
+    let own_parent: Vec<str> = ["<< /Subtype /Widget /T (a) /Parent 4 0 R >>"]
+    assert(default_outcome(annotation_sample_pdf(["/Annots [4 0 R]"], own_parent)) == "depth")
+    let pair: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "<< /T (b) /Parent 4 0 R >>"]
+    assert(default_outcome(annotation_sample_pdf(["/Annots [4 0 R]"], pair)) == "depth")
+}
+
+test "annotations reject malformed input" {
+    assert(default_outcome(std.bytes.of_str("not a pdf")) == "other")
+    assert(default_outcome(annotation_sample_pdf(["/Annots 7"], [])) == "malformed")
+    assert(default_outcome(annotation_sample_pdf(["/Annots [7]"], [])) == "malformed")
+}
+
+test "annotations bound each text" {
+    let text = ""
+    for _ in 0..65536 {
+        text.push("a")
+    }
+    assert(default_outcome(annotation_sample_pdf(["/Annots [<< /Subtype /Text /Contents ($text) >>]"], [])) == "read")
+    text.push("a")
+    assert(default_outcome(annotation_sample_pdf(["/Annots [<< /Subtype /Text /Contents ($text) >>]"], [])) == "limit")
+}
+
+test "annotations bound total text and work" {
+    let bytes = annotation_sample_pdf(["/Annots [<< /Subtype /Text /Contents (abcdef) >>]"], [])
+    // The subtype takes four bytes and the contents take six.
+    assert(outcome(bytes.view_of(), 1000, 10) == "read")
+    assert(outcome(bytes.view_of(), 1000, 9) == "limit")
+    // One page, its Annots entry, one element and two entries of the annotation.
+    assert(outcome(bytes.view_of(), 5, 1000) == "read")
+    assert(outcome(bytes.view_of(), 4, 1000) == "limit")
+}

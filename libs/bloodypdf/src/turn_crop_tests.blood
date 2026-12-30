@@ -1,0 +1,170 @@
+namespace bloodypdf
+
+/// Where one stored pixel lands, with the size of the image it lands in.
+@derive(Copy)
+priv struct TurnCropSpot {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+}
+
+/// Width and height always differ, so a missed or extra quarter turn changes the size.
+priv fn turn_crop_size(seed: u64) -> TurnCropSpot {
+    let short_sides: Vec<u32> = [2, 3, 4]
+    let long_sides: Vec<u32> = [5, 6, 7]
+    let short = short_sides[seed % 3]
+    let long = long_sides[seed / 2 % 3]
+    if seed % 2 == 0 { return TurnCropSpot { x: 0, y: 0, w: short, h: long } }
+    TurnCropSpot { x: 0, y: 0, w: long, h: short }
+}
+
+/// At most 28 pixels. Markers stay below 64, so every channel value in the photo is unique.
+priv fn turn_crop_photo(seed: u64, w: u32, h: u32) -> image.Image {
+    let starts: Vec<u8> = [0, 7, 13, 22, 36]
+    let marker = starts[seed % 5]
+    let byte_count = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = []
+    while pixels.len() < byte_count {
+        pixels.push(marker)
+        pixels.push(marker + 64)
+        pixels.push(marker + 128)
+        pixels.push(marker + 192)
+        marker += 1
+    }
+    image.Image { w: w, h: h, pixels: pixels }
+}
+
+/// Follows the EXIF definitions directly, from stored position to upright position.
+priv fn turn_crop_upright_spot(orientation: u32, x: u32, y: u32, w: u32, h: u32) -> TurnCropSpot {
+    match orientation {
+        2 => TurnCropSpot { x: w - 1 - x, y: y, w: w, h: h }
+        3 => TurnCropSpot { x: w - 1 - x, y: h - 1 - y, w: w, h: h }
+        4 => TurnCropSpot { x: x, y: h - 1 - y, w: w, h: h }
+        5 => TurnCropSpot { x: y, y: x, w: h, h: w }
+        6 => TurnCropSpot { x: h - 1 - y, y: x, w: h, h: w }
+        7 => TurnCropSpot { x: h - 1 - y, y: w - 1 - x, w: h, h: w }
+        8 => TurnCropSpot { x: y, y: w - 1 - x, w: h, h: w }
+        _ => TurnCropSpot { x: x, y: y, w: w, h: h }
+    }
+}
+
+/// Applies the manual clockwise turns one at a time after the EXIF orientation.
+priv fn turn_crop_spot(orientation: u32, turns: u32, x: u32, y: u32, w: u32, h: u32) -> TurnCropSpot {
+    let spot = turn_crop_upright_spot(orientation, x, y, w, h)
+    let remaining = turns
+    while remaining > 0 {
+        spot = TurnCropSpot { x: spot.h - 1 - spot.y, y: spot.x, w: spot.h, h: spot.w }
+        remaining -= 1
+    }
+    spot
+}
+
+priv fn turn_crop_same_pixel(source: [u8], from: u64, actual: [u8], to: u64) -> bool {
+    for channel in 0..4 {
+        if source[from * 4 + channel] != actual[to * 4 + channel] { return false }
+    }
+    true
+}
+
+/// Sends every stored pixel forward and expects it at its place inside `area`.
+/// The hit count proves that each output pixel was checked.
+priv fn turn_crop_matches(seed: u64, orientation: u32, turns: u32, crop: Option<CropRect>, area: CropRect) -> bool {
+    let size = turn_crop_size(seed)
+    let original = turn_crop_photo(seed, size.w, size.h)
+    // The production code may mirror its input in place, so it gets its own copy.
+    let source = turn_crop_photo(seed, size.w, size.h)
+    let actual = upright_photo(mut source, orientation, turns, crop) ?? return false
+    let expected_count = area.width.to_u64() * area.height.to_u64()
+    if actual.w != area.width || actual.h != area.height { return false }
+    if actual.pixels.len() != expected_count * 4 { return false }
+
+    let hits: u64 = 0
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let spot = turn_crop_spot(orientation, turns, x, y, size.w, size.h)
+            let across = spot.x >= area.x && spot.x < area.x + area.width
+            let down = spot.y >= area.y && spot.y < area.y + area.height
+            if across && down {
+                let from = y.to_u64() * size.w.to_u64() + x.to_u64()
+                let to = (spot.y - area.y).to_u64() * area.width.to_u64() + (spot.x - area.x).to_u64()
+                if !turn_crop_same_pixel(original.pixels, from, actual.pixels, to) { return false }
+                hits += 1
+            }
+        }
+    }
+    hits == expected_count
+}
+
+/// Splits the visible image into four parts. Each part touches two edges.
+priv fn turn_crop_edge_parts(seed: u64, w: u32, h: u32) -> Vec<CropRect> {
+    let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5]
+    let cut_x = 1 + offsets[seed / 3 % 6] % (w - 1)
+    let cut_y = 1 + offsets[seed / 5 % 6] % (h - 1)
+    [
+        CropRect { x: 0, y: 0, width: cut_x, height: cut_y },
+        CropRect { x: cut_x, y: 0, width: w - cut_x, height: cut_y },
+        CropRect { x: 0, y: cut_y, width: cut_x, height: h - cut_y },
+        CropRect { x: cut_x, y: cut_y, width: w - cut_x, height: h - cut_y },
+    ]
+}
+
+priv fn turn_crop_outside_areas(w: u32, h: u32) -> Vec<CropRect> {
+    [
+        CropRect { x: 0, y: 0, width: w + 1, height: h },
+        CropRect { x: 0, y: 0, width: w, height: h + 1 },
+        CropRect { x: 1, y: 0, width: w, height: h },
+        CropRect { x: 0, y: 1, width: w, height: h },
+        CropRect { x: w, y: 0, width: 1, height: 1 },
+        CropRect { x: 0, y: h, width: 1, height: 1 },
+        CropRect { x: 4294967295, y: 0, width: 1, height: 1 },
+        CropRect { x: 0, y: 4294967295, width: 1, height: 1 },
+        // The sides differ, so the size before a quarter turn never fits after it.
+        CropRect { x: 0, y: 0, width: h, height: w },
+    ]
+}
+
+test "generated orientation and turns keep every pixel in the full area" (seed: u64) {
+    let size = turn_crop_size(seed)
+    let last_orientation: u32 = 8
+    let turn_count: u32 = 4
+    for orientation in 1..=last_orientation {
+        for turns in 0..turn_count {
+            let visible = turn_crop_spot(orientation, turns, 0, 0, size.w, size.h)
+            let full = CropRect { x: 0, y: 0, width: visible.w, height: visible.h }
+            assert(turn_crop_matches(seed, orientation, turns, .None, full))
+            assert(turn_crop_matches(seed, orientation, turns, .Some(full), full))
+        }
+    }
+}
+
+test "generated orientation and turns crop exact pixels at the edges" (seed: u64) {
+    let size = turn_crop_size(seed)
+    let last_orientation: u32 = 8
+    let turn_count: u32 = 4
+    for orientation in 1..=last_orientation {
+        for turns in 0..turn_count {
+            let visible = turn_crop_spot(orientation, turns, 0, 0, size.w, size.h)
+            let parts = turn_crop_edge_parts(seed, visible.w, visible.h)
+            for i in 0..parts.len() {
+                assert(turn_crop_matches(seed, orientation, turns, .Some(parts[i]), parts[i]))
+            }
+        }
+    }
+}
+
+test "generated orientation and turns refuse crops outside the visible area" (seed: u64) {
+    let size = turn_crop_size(seed)
+    let last_orientation: u32 = 8
+    let turn_count: u32 = 4
+    for orientation in 1..=last_orientation {
+        for turns in 0..turn_count {
+            let visible = turn_crop_spot(orientation, turns, 0, 0, size.w, size.h)
+            let areas = turn_crop_outside_areas(visible.w, visible.h)
+            for i in 0..areas.len() {
+                let source = turn_crop_photo(seed, size.w, size.h)
+                assert(upright_photo(mut source, orientation, turns, .Some(areas[i])) is .None)
+            }
+        }
+    }
+}

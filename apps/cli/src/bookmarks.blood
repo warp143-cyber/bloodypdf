@@ -1,0 +1,178 @@
+namespace cli
+
+// Command `split INPUT --bookmarks --output-dir NEW_DIR [--json]`.
+
+priv struct BookmarkRequest {
+    pub input: str,
+    pub output_dir: str,
+}
+
+/// Splits a PDF at its top-level bookmarks into a new directory.
+/// `args` starts with `split` and keeps `--json`.
+/// Returns 0 when saved, 3 for bad arguments or unusable input, 4 for output errors and 130 when cancelled.
+pub fn bookmark_command(args: [str], json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    let .Some(request) = bookmark_request(args) else {
+        return reply(json, error_json("invalid_input", "invalid_arguments", ""),
+            "Usage: bloodypdf split INPUT --bookmarks --output-dir NEW_DIR [--json]", 3)
+    }
+    let path = request.input
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return bad(json, "file_missing", path)
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return bad(json, "file_missing", path)
+    if st.len > MAX_INSPECT_BYTES { return bad(json, "input_too_large", path) }
+    let ids: Vec<std.sys.FileId> = []
+    if st.file_id() is .Some(id) { ids.push(id) }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, MAX_INSPECT_BYTES) ?? return bad(json, "file_missing", path)
+    if output.CancelGate.cancelled() { return save_failed(json, "cancelled", request.output_dir) }
+    match (try bloodypdf.split_bookmarks(raw.view_of())) {
+        .Ok(book) => save_book(request.output_dir, ids, book, json),
+        .Err(error) => bad(json, inspect_error(error), path),
+    }
+}
+
+/// Accepts `--bookmarks` and `--output-dir NEW_DIR` in either order after the input.
+/// A path whose name starts with two dashes needs a `./` prefix.
+priv fn bookmark_request(args: [str]) -> Option<BookmarkRequest> {
+    if args.len() < 5 || args.len() > 6 { return .None }
+    if args[0] != "split" { return .None }
+    if args.len() == 6 && args[5] != "--json" { return .None }
+    let flag_first = args[2] == "--bookmarks" && args[3] == "--output-dir"
+    let flag_last = args[2] == "--output-dir" && args[4] == "--bookmarks"
+    if !flag_first && !flag_last { return .None }
+    let input = args[1].clone()
+    let output_dir = if flag_first { args[4].clone() } else { args[3].clone() }
+    if !is_path(input) || !is_path(output_dir) { return .None }
+    .Some(BookmarkRequest { input, output_dir })
+}
+
+priv fn is_path(text: str) -> bool {
+    !text.is_empty() && !text.starts_with("--")
+}
+
+/// Reports success only after every part is published.
+priv fn save_book(dir: str, ids: [std.sys.FileId], book: bloodypdf.BookParts, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    if output.save_parts(dir, ids, book.files.view_of()) is .Some(reason) {
+        return save_failed(json, reason, dir)
+    }
+    if !json {
+        for i in 0..book.warnings.len() { std.sys.Stdio.eprintln(printable(book.warnings[i])) }
+    }
+    reply(json, book_json(dir, book.ranges, book.warnings), book_text(dir, book.ranges), 0)
+}
+
+priv fn save_failed(json: bool, reason: str, dir: str) -> u8 needs { std.sys.Stdio } {
+    let status = save_status(reason)
+    let message = if status == 130 { "Cancelled" } else { "$reason $dir" }
+    reply(json, error_json("output_error", reason, dir), message, status)
+}
+
+priv fn save_status(reason: str) -> u8 {
+    if reason == "cancelled" { 130 } else { 4 }
+}
+
+/// Matches the names that `output.save_parts` gives to files in order.
+priv fn part_name(index: u64) -> str {
+    "part-${index + 1}.pdf"
+}
+
+priv fn book_json(dir: str, ranges: Vec<bloodypdf.Chapter>, warnings: [str]) -> str {
+    let out: str = "{\"outcome\":\"saved\",\"output\":"
+    push_quoted(mut out, dir)
+    out.push(",\"parts\":[")
+    for i in 0..ranges.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"file\":")
+        push_quoted(mut out, part_name(i))
+        out.push(",\"title\":")
+        push_quoted(mut out, ranges[i].title)
+        out.push(",\"first\":")
+        out.push("${ranges[i].first}")
+        out.push(",\"last\":")
+        out.push("${ranges[i].last}")
+        out.push("}")
+    }
+    out.push("],\"warnings\":[")
+    for i in 0..warnings.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, warnings[i])
+    }
+    out.push("]}")
+    out
+}
+
+/// One line per part with its page range before the title.
+priv fn book_text(dir: str, ranges: Vec<bloodypdf.Chapter>) -> str {
+    let out: str = "Saved $dir"
+    for i in 0..ranges.len() {
+        out.push("\n")
+        out.push(part_name(i))
+        out.push("  ${ranges[i].first}-${ranges[i].last}  ")
+        push_printable(mut out, ranges[i].title)
+    }
+    out
+}
+
+priv fn test_ranges() -> Vec<bloodypdf.Chapter> {
+    [
+        bloodypdf.Chapter { title: "Front matter", first: 1, last: 2 },
+        bloodypdf.Chapter { title: "../A \"b\"\n", first: 3, last: 9 },
+    ]
+}
+
+priv fn request_matches(args: [str], input: str, output_dir: str) -> bool {
+    let .Some(request) = bookmark_request(args) else { return false }
+    request.input == input && request.output_dir == output_dir
+}
+
+test "bookmark arguments accept either option order" {
+    assert(request_matches(["split", "a b.pdf", "--bookmarks", "--output-dir", "out"], "a b.pdf", "out"))
+    assert(request_matches(["split", "a.pdf", "--output-dir", "out", "--bookmarks"], "a.pdf", "out"))
+    assert(request_matches(["split", "a.pdf", "--bookmarks", "--output-dir", "out", "--json"], "a.pdf", "out"))
+    assert(request_matches(["split", "a.pdf", "--output-dir", "out", "--bookmarks", "--json"], "a.pdf", "out"))
+    assert(request_matches(["split", "./--a.pdf", "--bookmarks", "--output-dir", "./--out"], "./--a.pdf", "./--out"))
+}
+
+test "bookmark arguments reject missing values" {
+    assert(bookmark_request([]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks", "--output-dir"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks", "--output-dir", "--json"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks", "--output-dir", ""]).is_none())
+    assert(bookmark_request(["split", "", "--bookmarks", "--output-dir", "out"]).is_none())
+    assert(bookmark_request(["split", "--bookmarks", "--output-dir", "out", "--json"]).is_none())
+}
+
+test "bookmark arguments reject other shapes" {
+    assert(bookmark_request(["prepare", "a.pdf", "--bookmarks", "--output-dir", "out"]).is_none())
+    assert(bookmark_request(["split", "--bookmarks", "a.pdf", "--output-dir", "out"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--json", "--bookmarks", "--output-dir", "out"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks", "--output-dir", "out", "b.pdf"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks", "--output-dir", "out", "--json", "--json"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--before", "2", "--output-dir", "out"]).is_none())
+    assert(bookmark_request(["split", "a.pdf", "--bookmarks", "--bookmarks", "out"]).is_none())
+}
+
+test "bookmark json lists parts and warnings" {
+    let got = book_json("my \"out\"", test_ranges(), ["Links may be lost", "a\\b"])
+    assert(got == "{\"outcome\":\"saved\",\"output\":\"my \\\"out\\\"\",\"parts\":[{\"file\":\"part-1.pdf\",\"title\":\"Front matter\",\"first\":1,\"last\":2},{\"file\":\"part-2.pdf\",\"title\":\"../A \\\"b\\\"\\n\",\"first\":3,\"last\":9}],\"warnings\":[\"Links may be lost\",\"a\\\\b\"]}")
+}
+
+test "bookmark json keeps an empty warnings array" {
+    let ranges: Vec<bloodypdf.Chapter> = [bloodypdf.Chapter { title: "One", first: 1, last: 1 }]
+    let got = book_json("out", ranges, [])
+    assert(got == "{\"outcome\":\"saved\",\"output\":\"out\",\"parts\":[{\"file\":\"part-1.pdf\",\"title\":\"One\",\"first\":1,\"last\":1}],\"warnings\":[]}")
+}
+
+test "bookmark text escapes control characters in titles" {
+    let got = book_text("out", test_ranges())
+    assert(got == "Saved out\npart-1.pdf  1-2  Front matter\npart-2.pdf  3-9  ../A \"b\"\\u000a")
+}
+
+test "save failures separate cancellation from output errors" {
+    assert(save_status("cancelled") == 130)
+    assert(save_status("already_exists") == 4)
+    assert(save_status("source_alias") == 4)
+    assert(save_status("write_failed") == 4)
+}

@@ -1,0 +1,217 @@
+namespace bloodypdf
+
+/// A page 200 wide and 300 high whose lower left corner is not the origin.
+priv fn view_test_box() -> PageBox {
+    PageBox { left: 100.0, bottom: 50.0, right: 300.0, top: 350.0 }
+}
+
+priv fn view_test_crop(x: u32, y: u32, width: u32, height: u32) -> CropRect {
+    CropRect { x, y, width, height }
+}
+
+/// Corners as text in PDF order, or "outside".
+priv fn view_test_corners(shown: PageBox, turns: u32, area: CropRect) -> str {
+    let .Some(kept) = cropped_box(shown, turns, area) else { return "outside" }
+    let left = pdf_number(kept.left)
+    let bottom = pdf_number(kept.bottom)
+    let right = pdf_number(kept.right)
+    let top = pdf_number(kept.top)
+    "$left $bottom $right $top"
+}
+
+/// One page with the given entries, after one page that never changes.
+priv fn view_test_pdf(entries: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    out.push_str("%PDF-1.4\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 90 70] /Rotate 90 >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Resources << >> >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Resources << >> $entries >>\nendobj\n")
+    write_trailer(mut out, offsets)
+    out.into_vec()
+}
+
+/// Displayed size as text, or "none".
+priv fn view_test_size(entries: str, number: u64, view: PageView) -> str {
+    let data = view_test_pdf(entries)
+    let .Some(size) = page_size(data.view_of(), number, view) else { return "none" }
+    let width = pdf_number(size.width)
+    let height = pdf_number(size.height)
+    "$width x $height"
+}
+
+/// Sizes of all pages after a job with the given runs, or its refusal.
+priv fn view_test_job(sources: [Source], runs: [SourceRun]) -> str {
+    let result = prepare_runs(sources, runs, .None, 55, .None)
+    let .Ready { bytes, page_count, .. } = result else { return run_test_refusal(result) }
+    let sizes: Vec<str> = []
+    for number in 1..=page_count {
+        let size = page_size(bytes.view_of(), number, PageView {}) ?? LayoutSize { width: 0.0, height: 0.0 }
+        let width = pdf_number(size.width)
+        let height = pdf_number(size.height)
+        sizes.push("$width x $height")
+    }
+    std.text.join(sizes, ", ")
+}
+
+test "crops start at the displayed top left for every turn" {
+    let area = view_test_crop(10, 20, 30, 40)
+    assert(view_test_corners(view_test_box(), 0, area) == "110 290 140 330")
+    assert(view_test_corners(view_test_box(), 1, area) == "120 60 160 90")
+    assert(view_test_corners(view_test_box(), 2, area) == "260 70 290 110")
+    assert(view_test_corners(view_test_box(), 3, area) == "240 310 280 340")
+}
+
+test "crops use displayed points when the page has its own unit" {
+    let shown = view_test_box()
+    shown.unit = 2.0
+    assert(view_test_corners(shown, 0, view_test_crop(10, 20, 30, 40)) == "105 320 120 340")
+    assert(view_test_corners(shown, 0, view_test_crop(0, 0, 400, 600)) == "100 50 300 350")
+    assert(view_test_corners(shown, 0, view_test_crop(0, 0, 401, 600)) == "outside")
+}
+
+test "crops must stay inside the turned page" {
+    let shown = view_test_box()
+    assert(view_test_corners(shown, 0, view_test_crop(0, 0, 200, 300)) == "100 50 300 350")
+    assert(view_test_corners(shown, 1, view_test_crop(0, 0, 300, 200)) == "100 50 300 350")
+    assert(view_test_corners(shown, 1, view_test_crop(0, 0, 200, 300)) == "outside")
+    assert(view_test_corners(shown, 0, view_test_crop(200, 0, 1, 1)) == "outside")
+    assert(view_test_corners(shown, 0, view_test_crop(0, 0, 0, 1)) == "outside")
+    let last = std.u32.MAX
+    assert(view_test_corners(shown, 3, view_test_crop(last, last, last, last)) == "outside")
+}
+
+test "an exact crop survives decimal edges" {
+    let shown = PageBox { left: 0.1, bottom: 0.2, right: 612.1, top: 792.2 }
+    assert(view_test_corners(shown, 0, view_test_crop(0, 0, 612, 792)) == "0.1 0.2 612.1 792.2")
+}
+
+test "turns add up from any stored rotation" {
+    assert(page_turns(.None, 1) == 1)
+    assert(page_turns(.Some(270), 3) == 2)
+    assert(page_turns(.Some(-90), 0) == 3)
+    assert(page_turns(.Some(-450), 1) == 0)
+    assert(page_turns(.Some(45), 1) == 1)
+    assert(page_turns(.Some(std.i64.MIN), 0) < 4)
+    assert(page_turns(.Some(std.i64.MAX), 3) < 4)
+}
+
+test "page size follows rotation, boxes and unit" {
+    let plain = PageView {}
+    assert(view_test_size("", 1, plain) == "70 x 90")
+    assert(view_test_size("/MediaBox [0 0 200 300] /Rotate 0", 2, plain) == "200 x 300")
+    assert(view_test_size("/MediaBox [200 300 0 0] /CropBox [-5 +1. 99.5 .5] /Rotate 0", 2, plain) == "99.5 x 0.5")
+    assert(view_test_size("/CropBox [10 10 50 30] /UserUnit 1.5", 2, plain) == "30 x 60")
+}
+
+test "page size includes a planned turn and crop" {
+    let turned = PageView { turns: 1 }
+    assert(view_test_size("", 1, turned) == "90 x 70")
+    turned.crop = .Some(view_test_crop(5, 6, 40, 30))
+    assert(view_test_size("", 1, turned) == "40 x 30")
+    turned.crop = .Some(view_test_crop(0, 0, 91, 70))
+    assert(view_test_size("", 1, turned) == "none")
+}
+
+test "page size refuses missing pages and unusable boxes" {
+    let plain = PageView {}
+    assert(view_test_size("", 0, plain) == "none")
+    assert(view_test_size("", 3, plain) == "none")
+    assert(view_test_size("", 1, PageView { turns: 4 }) == "none")
+    let bad: Vec<str> = [
+        "/MediaBox [0 0 10]", "/MediaBox [0 0 10 0]", "/MediaBox (box)", "/MediaBox [0 0 /A 10]",
+        "/MediaBox [0 0 9999999999 10]", "/CropBox [500 500 600 600]", "/UserUnit -1", "/UserUnit 75001",
+    ]
+    for i in 0..bad.len() { assert(view_test_size(bad[i], 2, plain) == "none") }
+    assert(page_size(std.bytes.of_str("not a pdf").view_of(), 1, plain) is .None)
+}
+
+test "one original gives independent pages" {
+    let sources: Vec<Source> = [Source { name: "a.pdf", bytes: view_test_pdf("") }]
+    let crop: Option<CropRect> = .Some(view_test_crop(1, 2, 30, 20))
+    let runs: Vec<SourceRun> = [
+        SourceRun { source: 0, selection: .Some("1"), view: PageView { turns: 1 } },
+        SourceRun { source: 0, selection: .Some("1,2,1"), view: PageView { crop } },
+        SourceRun { source: 0, selection: .Some("1") },
+    ]
+    let sizes = view_test_job(sources.view_of(), runs.view_of())
+    assert(sizes == "90 x 70, 30 x 20, 30 x 20, 30 x 20, 70 x 90")
+}
+
+test "source views reach the job and outside crops are refused" {
+    let sources: Vec<Source> = [Source { name: "a.pdf", bytes: view_test_pdf(""), view: PageView { turns: 1 } }]
+    let .Ready { bytes, warnings, .. } = prepare(Job { sources }) else {
+        assert(false)
+        return
+    }
+    let size = page_size(bytes.view_of(), 1, PageView {}) ?? LayoutSize { width: 0.0, height: 0.0 }
+    assert(size.width == 90.0 && size.height == 70.0)
+    assert(warnings.is_empty())
+
+    let originals: Vec<Source> = [Source { name: "a.pdf", bytes: view_test_pdf("") }]
+    let wide: Vec<SourceRun> = [
+        SourceRun { source: 0, selection: .None, view: PageView { crop: .Some(view_test_crop(0, 0, 71, 9)) } },
+    ]
+    assert(view_test_job(originals.view_of(), wide.view_of()) == "invalid_crop a.pdf")
+    let turned: Vec<SourceRun> = [SourceRun { source: 0, selection: .None, view: PageView { turns: 4 } }]
+    assert(view_test_job(originals.view_of(), turned.view_of()) == "invalid_layout a.pdf")
+}
+
+test "a crop warns once that content stays" {
+    let area: Option<CropRect> = .Some(view_test_crop(0, 0, 9, 9))
+    let sources: Vec<Source> = [
+        Source { name: "a.pdf", bytes: view_test_pdf(""), view: PageView { crop: area } },
+        Source { name: "b.pdf", bytes: view_test_pdf(""), view: PageView { crop: area } },
+    ]
+    let .Ready { warnings, .. } = prepare(Job { sources }) else {
+        assert(false)
+        return
+    }
+    assert(warnings.len() == 1 && warnings[0] == "cropped pages keep their hidden content")
+}
+
+/// Outcome of a page list against a document with `count` pages.
+priv fn view_test_list(list: str, count: u64) -> str {
+    return try {
+        let selected = select_pages(list, count)?
+        "${selected.len()} pages"
+    } catch {
+        PageFault.UnreadableSelection | PageFault.CropOutside => "unreadable"
+        error => input_reason(error)
+    }
+}
+
+test "page lists follow the pdf package" {
+    let readable: Vec<str> = ["3", "2,1,2", "2-4", "4-", "z", "Z", "end", "4-z", "4-end", "z-z", "z-", "z-5", "05"]
+    let counts: Vec<u64> = [1, 3, 3, 2, 1, 1, 1, 2, 2, 1, 1, 1, 1]
+    for i in 0..readable.len() {
+        assert(view_test_list(readable[i], 5) == "${counts[i]} pages")
+        assert(is_readable_list(readable[i], 5))
+    }
+}
+
+test "unreadable page lists differ from missing pages" {
+    let unreadable: Vec<str> = [
+        "", " ", "last", "odd", "3-1", "1,,2", ",1", "1,", "-3", "-", "1-2-3", "1.5", "1 ,2", "END", "+1", "z-1", "9-8",
+    ]
+    for i in 0..unreadable.len() { assert(view_test_list(unreadable[i], 5) == "unreadable") }
+    let missing: Vec<str> = ["0", "6", "1,6", "6-", "1-6", "7-9", "z-9", "99999999999999999999999", "0-3"]
+    for i in 0..missing.len() { assert(view_test_list(missing[i], 5) == "page_missing") }
+}
+
+/// A list that the pdf package accepts is always readable here.
+test "accepted page lists are readable" (seed: u64, bytes: [u8; 6], cut: u8) {
+    let letters = "0123456789,-z"
+    let list = ""
+    for i in 0..(cut % 7).to_u64() {
+        let at = bytes[i].to_u64() % letters.len()
+        list.push(letters[at..at + 1])
+    }
+    let accepted = (try pdf.parse_page_spec(list, seed % 40 + 1)) is .Ok(_)
+    assert(!accepted || is_readable_list(list, seed % 40 + 1))
+}

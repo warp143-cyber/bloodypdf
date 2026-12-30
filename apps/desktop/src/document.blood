@@ -1,0 +1,364 @@
+namespace desktop
+
+/// One imported page and how it is shown. Its index in `Document.pages` is the id used by History.
+@derive(Copy)
+priv struct DocumentPage {
+    source: u64
+    number: u32
+    is_photo: bool
+    pair: Option<PhotoPair> = .None
+    view: bloodypdf.PageView = bloodypdf.PageView {}
+}
+
+/// Imported originals and the editable page order.
+/// `ids` holds the input file identities, so that a save can refuse to replace them.
+pub struct Document {
+    priv sources: Vec<bloodypdf.Source>
+    priv lengths: Vec<u64>
+    priv pages: Vec<DocumentPage>
+    pub history: History
+    pub ids: Vec<std.sys.FileId>
+}
+
+pub fn new_document() -> Document {
+    Document { sources: Vec.new(), lengths: Vec.new(), pages: Vec.new(), history: history_new([]), ids: Vec.new() }
+}
+
+/// After a successful add, only pages in the current order can be restored.
+/// Keep both originals of a pair and charge duplicated pages only once.
+priv fn in_use(doc: Document) -> Vec<u8> {
+    let used = Vec.filled<u8>(doc.sources.len(), 0)
+    let order = history_order(doc.history)
+    for i in 0..order.len() {
+        let page = doc.pages[order[i]]
+        used[page.source] = 1
+        if page.pair is .Some(pair) { used[doc.pages[pair.right].source] = 1 }
+    }
+    used
+}
+
+/// Input bytes of every original in the current order, each counted once.
+/// The import budget caps the sum, so it cannot overflow.
+pub fn document_original_bytes(doc: Document) -> u64 {
+    let used = in_use(doc)
+    let total: u64 = 0
+    for i in 0..used.len() {
+        if used[i] == 1 { total += doc.lengths[i] }
+    }
+    total
+}
+
+priv fn active_budget(doc: Document) -> Option<photocodec.Budget> {
+    let budget = photocodec.new_budget()
+    let used = in_use(doc)
+    for i in 0..used.len() {
+        if used[i] == 1 && !photocodec.charge(mut budget, doc.lengths[i], doc.sources[i].bytes.len()) {
+            return .None
+        }
+    }
+    .Some(budget)
+}
+
+/// Appends every page of a file. Returns `.None` on success, otherwise the reason.
+/// Success starts a new undo history. Failure leaves the document unchanged.
+pub fn document_add(mut doc: Document, path: str) -> Option<str> needs { std.sys.Fs, photocodec.PhotoDecoder } {
+    let initial: Vec<u8> = Vec.new()
+    document_add_preview(mut doc, path, mut initial)
+}
+
+/// Like `document_add`. The caller passes an empty `initial`. It receives the
+/// prepared PDF only when the file is the first source, is not a converted photo
+/// and no photo options are set.
+priv fn document_add_preview(mut doc: Document, path: str, mut initial: Vec<u8>) -> Option<str> needs { std.sys.Fs, photocodec.PhotoDecoder } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .Some("file_missing")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .Some("file_missing")
+    let budget = active_budget(doc) ?? return .Some("input_too_large")
+    let remaining = budget.remaining
+    if st.len > remaining { return .Some("input_too_large") }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, remaining) ?? return .Some("file_missing")
+    let length = raw.len()
+    let normalized = photocodec.normalize(mut budget, raw.into_vec())
+    if normalized is .Rejected { reason } { return .Some(reason.clone()) }
+    let .Ready { bytes, converted_photo } = normalized else { return .Some("decode_failed") }
+    let reason = add_decoded(mut doc, path, move bytes, converted_photo, length, mut initial)
+    if reason is .None {
+        if st.file_id() is .Some(id) { doc.ids.push(id) }
+    }
+    reason
+}
+
+/// Builds the PDF in the current page order, entirely in memory.
+pub fn document_prepare(doc: Document, limit: Option<u64>) -> bloodypdf.Result {
+    let runs = document_runs(doc)
+    // An empty job supplies the library's default quality settings.
+    let defaults = bloodypdf.Job { sources: Vec.new() }
+    let settings = photo_settings(doc.history.photo_options) ?? return .InvalidInput { reason: "invalid_layout", path: "" }
+    bloodypdf.prepare_photos(doc.sources.view_of(), runs.view_of(), limit, defaults.quality_floor, defaults.max_edge, settings)
+}
+
+/// Validates the bytes with the library before changing the document.
+priv fn append_source(mut doc: Document, name: str, move bytes: Vec<u8>) -> Option<str> {
+    let length = bytes.len()
+    let initial: Vec<u8> = Vec.new()
+    add_decoded(mut doc, name, move bytes, false, length, mut initial)
+}
+
+/// Moves the prepared bytes to `initial` when they match the preview of the new document.
+priv fn add_decoded(mut doc: Document, name: str, move bytes: Vec<u8>, converted_photo: bool, length: u64, mut initial: Vec<u8>) -> Option<str> {
+    let is_photo = has_photo_signature(bytes.view_of())
+    let first = doc.sources.is_empty() && history_count(doc.history) == 0 && doc.history.photo_options.is_empty()
+    let reusable = first && !converted_photo
+    let text = doc.history.photo_options.clone()
+    let settings = photo_settings(text) ?? return .Some("invalid_layout")
+    let per_sheet = settings.per_sheet
+    // A crop may not fit the new photo. Validate with the active settings, so that
+    // a photo the preview would refuse is rejected here in the same single decode.
+    let photos = bloodypdf.PhotoSettings {}
+    if is_photo && settings.crop.is_some() { photos = settings }
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    sources.push(bloodypdf.Source { name: name.clone(), bytes, converted_photo, selection: .None })
+    let job = bloodypdf.Job { sources, photos }
+    let result = bloodypdf.prepare(job)
+    if result is .LimitMissed { .. } { return .Some("input_too_large") }
+    if result is .InvalidInput { reason, .. } { return .Some(reason.clone()) }
+    let .Ready { bytes: prepared, page_count: count, .. } = result else { return .Some("decode_failed") }
+    // Take the original back instead of copying it.
+    let source = job.sources.pop() ?? return .Some("file_missing")
+    // Release deleted content only after validation. Failed imports must
+    // preserve undo. Stable page IDs and protected input identities remain.
+    let used = in_use(doc)
+    for i in 0..used.len() {
+        if used[i] == 0 { doc.sources[i].bytes = Vec.new() }
+    }
+    doc.lengths.push(length)
+    let index = doc.sources.len()
+    let order = history_order(doc.history)
+    for i in 0..count {
+        let id = doc.pages.len()
+        doc.pages.push(DocumentPage { source: index, number: (i + 1).to_u32(), is_photo: is_photo })
+        append_page(mut doc, mut order, id, per_sheet)
+    }
+    doc.sources.push(source)
+    doc.history = history_new(order.view_of())
+    doc.history.photo_options = text
+    if reusable { initial = prepared }
+    .None
+}
+
+/// The library treats JPEG and PNG data as photos and all other valid input as PDF.
+/// Only meaningful for bytes that the library accepts.
+priv fn has_photo_signature(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    let jpeg = data[0] == 255 && data[1] == 216
+    let png = data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71
+    jpeg || png
+}
+
+/// Groups neighboring pages of the same PDF that are shown the same way, so that it is parsed once per run.
+/// Photos never share a run.
+priv fn document_runs(doc: Document) -> Vec<bloodypdf.SourceRun> {
+    let order = history_order(doc.history)
+    let runs: Vec<bloodypdf.SourceRun> = Vec.new()
+    let at: u64 = 0
+    while at < order.len() {
+        let first = doc.pages[order[at]]
+        at += 1
+        if first.is_photo {
+            if first.pair is .Some(parts) {
+                runs.push(bloodypdf.SourceRun { source: doc.pages[parts.left].source, selection: .None })
+                runs.push(bloodypdf.SourceRun { source: doc.pages[parts.right].source, selection: .None })
+            } else {
+                runs.push(bloodypdf.SourceRun { source: first.source, selection: .None, single_sheet: true, view: first.view })
+            }
+        } else {
+            let list = "${first.number}"
+            while at < order.len() {
+                let page = doc.pages[order[at]]
+                if page.source != first.source || !same_view(page.view, first.view) { break }
+                list.push(",${page.number}")
+                at += 1
+            }
+            runs.push(bloodypdf.SourceRun { source: first.source, selection: .Some(list), view: first.view })
+        }
+    }
+    runs
+}
+
+priv fn has_run(run: bloodypdf.SourceRun, source: u64, selection: str) -> bool {
+    let actual = run.selection.clone() ?? "photo"
+    run.source == source && actual == selection
+}
+
+priv fn ready_pages(result: bloodypdf.Result) -> u64 {
+    match result {
+        .Ready { page_count, .. } => page_count
+        .LimitMissed { .. } => 0
+        .InvalidInput { .. } => 0
+    }
+}
+
+// Sources: A = 0, S = 1 with five pages, B = 2, C = 3.
+// Page ids: A = 0, S1 to S5 = 1 to 5, B = 6, C = 7.
+priv fn example_document() -> Document {
+    let doc = new_document()
+    let a = add_sample(mut doc, "A.pdf", 1)
+    let s = add_sample(mut doc, "S.pdf", 5)
+    let b = add_sample(mut doc, "B.pdf", 1)
+    let c = add_sample(mut doc, "C.pdf", 1)
+    assert(a && s && b && c)
+    doc
+}
+
+test "imports append every page in order" {
+    let doc = example_document()
+    let order = history_order(doc.history)
+    assert(order.len() == 8)
+    for i in 0..order.len() { assert(order[i] == i) }
+    let runs = document_runs(doc)
+    assert(runs.len() == 4)
+    assert(has_run(runs[0], 0, "1"))
+    assert(has_run(runs[1], 1, "1,2,3,4,5"))
+    assert(has_run(runs[2], 2, "1"))
+    assert(has_run(runs[3], 3, "1"))
+}
+
+test "example g order reaches the export and reopens" {
+    let doc = example_document()
+    doc.history = history_new([0, 2, 6, 5, 7])
+    let moved = history_move(mut doc.history, 4, 0)
+    let deleted = history_delete(mut doc.history, 1)
+    let duplicated = history_duplicate(mut doc.history, 2)
+    let undone = history_undo(mut doc.history)
+    assert(moved && deleted && duplicated && undone)
+    assert(ready_pages(document_prepare(doc, .None)) == 4)
+    let redone = history_redo(mut doc.history)
+    assert(redone)
+    let runs = document_runs(doc)
+    assert(runs.len() == 4)
+    assert(has_run(runs[0], 3, "1"))
+    assert(has_run(runs[1], 1, "2"))
+    assert(has_run(runs[2], 2, "1,1"))
+    assert(has_run(runs[3], 1, "5"))
+    let result = document_prepare(doc, .None)
+    assert(ready_pages(result) == 5)
+    if result is .Ready { bytes, .. } {
+        let copy = bytes.slice(0, bytes.len())
+        let reopened = new_document()
+        let reason = append_source(mut reopened, "copy.pdf", move copy)
+        assert(reason is .None)
+        assert(history_order(reopened.history).len() == 5)
+    }
+}
+
+test "import keeps the edited order and starts a new history" {
+    let doc = new_document()
+    let first = add_sample(mut doc, "S.pdf", 3)
+    let moved = history_move(mut doc.history, 2, 0)
+    let deleted = history_delete(mut doc.history, 1)
+    let second = add_sample(mut doc, "B.pdf", 1)
+    assert(first && moved && deleted && second)
+    let order = history_order(doc.history)
+    assert(order.len() == 3)
+    assert(order[0] == 2 && order[1] == 1 && order[2] == 3)
+    let undone = history_undo(mut doc.history)
+    assert(!undone)
+}
+
+test "invalid input leaves the document and its undo unchanged" {
+    let doc = example_document()
+    let deleted = history_delete(mut doc.history, 0)
+    let bytes = std.bytes.of_str("not a document")
+    let reason = append_source(mut doc, "notes.txt", move bytes)
+    assert(deleted && (reason ?? "") == "decode_failed")
+    assert(doc.sources.len() == 4 && doc.pages.len() == 8 && doc.ids.len() == 0)
+    assert(history_order(doc.history).len() == 7)
+    let undone = history_undo(mut doc.history)
+    assert(undone)
+}
+
+test "duplicated photos stay separate and have no selection" {
+    let doc = new_document()
+    let bytes = sample_png()
+    let reason = append_source(mut doc, "photo.png", move bytes)
+    assert(reason is .None)
+    let duplicated = history_duplicate(mut doc.history, 0)
+    assert(duplicated)
+    let runs = document_runs(doc)
+    assert(runs.len() == 2)
+    assert(has_run(runs[0], 0, "photo"))
+    assert(has_run(runs[1], 0, "photo"))
+    assert(ready_pages(document_prepare(doc, .None)) == 2)
+}
+
+priv fn ready_bytes(result: bloodypdf.Result) -> Vec<u8> {
+    match result {
+        .Ready { bytes, .. } => bytes.slice(0, bytes.len())
+        .LimitMissed { .. } => Vec.new()
+        .InvalidInput { .. } => Vec.new()
+    }
+}
+
+test "interleaved pages share one original and match separate copies" {
+    let doc = example_document()
+    doc.history = history_new([1, 0, 2])
+    let runs = document_runs(doc)
+    assert(runs.len() == 3)
+    assert(has_run(runs[0], 1, "1"))
+    assert(has_run(runs[1], 0, "1"))
+    assert(has_run(runs[2], 1, "2"))
+    let copies: Vec<bloodypdf.Source> = Vec.new()
+    copies.push(bloodypdf.Source { name: "S.pdf", bytes: sample_pdf(5), selection: .Some("1") })
+    copies.push(bloodypdf.Source { name: "A.pdf", bytes: sample_pdf(1), selection: .Some("1") })
+    copies.push(bloodypdf.Source { name: "S.pdf", bytes: sample_pdf(5), selection: .Some("2") })
+    let expected = ready_bytes(bloodypdf.prepare(bloodypdf.Job { sources: copies }))
+    let result = document_prepare(doc, .None)
+    assert(ready_pages(result) == 3)
+    let actual = ready_bytes(result)
+    assert(actual.len() == expected.len())
+    for i in 0..actual.len() { assert(actual[i] == expected[i]) }
+    assert(doc.sources.len() == 4)
+}
+
+test "limit is passed to the library" {
+    let doc = example_document()
+    let result = document_prepare(doc, .Some(1))
+    assert(result is .LimitMissed { limit_bytes: 1, .. })
+}
+
+test "empty document has nothing to export" {
+    let result = document_prepare(new_document(), .None)
+    assert(result is .InvalidInput { .. })
+}
+
+test "missing file is reported" {
+    let doc = new_document()
+    provide { std.sys.Host, photocodec.PhotoDecoder } {
+        let reason = document_add(mut doc, "/nonexistent/bloodypdf-missing.pdf")
+        assert((reason ?? "") == "file_missing")
+    }
+    assert(doc.sources.len() == 0 && doc.ids.len() == 0)
+}
+
+test "add releases deleted originals only after validation" {
+    let doc = new_document()
+    assert(add_sample(mut doc, "old.pdf", 1))
+    assert(history_delete(mut doc.history, 0))
+    let .Some(available) = active_budget(doc) else {
+        assert(false)
+        return
+    }
+    assert(available.remaining == 536870912)
+    doc.history.photo_options = "invalid"
+    assert(!add_sample(mut doc, "bad.pdf", 1))
+    assert(doc.sources.len() == 1 && doc.pages.len() == 1 && doc.lengths.len() == 1)
+    assert(doc.sources[0].bytes.len() > 0 && can_undo(doc.history))
+    doc.history.photo_options = ""
+    assert(add_sample(mut doc, "new.pdf", 1))
+    assert(doc.sources[0].bytes.len() == 0 && !can_undo(doc.history))
+    let .Some(after) = active_budget(doc) else {
+        assert(false)
+        return
+    }
+    assert(after.remaining == 536870912 - doc.sources[1].bytes.len())
+}

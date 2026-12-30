@@ -1,0 +1,244 @@
+namespace bloodypdf
+
+/// Page loads and reference visits allowed in one scan.
+priv const CONTENTS_MAX_STEPS: u64 = 1000000
+
+/// Arena growth allowed beyond the parsed document.
+priv const CONTENTS_MAX_NODES: u64 = 8000000
+priv const CONTENTS_MAX_POOL: u64 = 67108864
+
+/// Streams found so far with the work still allowed.
+priv struct ContentsWalk {
+    priv streams: Set<u64>,
+    /// Objects already visited as a whole Contents value, where arrays count.
+    priv values: Set<u64>,
+    /// Objects already visited as an array item, where only streams count.
+    priv items: Set<u64>,
+    priv steps: u64,
+    priv max_nodes: u64,
+    priv max_pool: u64,
+}
+
+/// Collects the object numbers of the content streams that `pages` use.
+/// Expects a file from the pinned writer, where every generation is zero.
+/// Values of the wrong type, dangling references and reference cycles are skipped.
+/// Unreadable objects and exhausted work limits fail, so no partial set is returned.
+priv fn resource_contents(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo]) -> Set<u64> fails { pdf.Error } {
+    return resource_contents_within(data, mut doc, pages, CONTENTS_MAX_STEPS)?
+}
+
+priv fn resource_contents_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    steps: u64,
+) -> Set<u64> fails { pdf.Error } {
+    let max_nodes = arena_nodes(doc) + CONTENTS_MAX_NODES
+    let max_pool = pdf.arena_mark(doc.arena).pool + CONTENTS_MAX_POOL
+    let walk = ContentsWalk {
+        streams: Set.new(),
+        values: Set.new(),
+        items: Set.new(),
+        steps: steps,
+        max_nodes: max_nodes,
+        max_pool: max_pool,
+    }
+    for i in 0..pages.len() {
+        contents_spend(doc, mut walk)?
+        let page = pdf.get_obj(data, mut doc, pages[i].obj_num)?
+        let entry = resource_entry(data, doc, page, "Contents")
+        if entry is .Some(value) {
+            contents_scan(data, mut doc, mut walk, value)?
+        }
+    }
+    return walk.streams
+}
+
+/// Records the streams of one Contents value. Nested arrays are malformed and skipped.
+priv fn contents_scan(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut walk: ContentsWalk,
+    value: pdf.ObjId,
+) fails { pdf.Error } {
+    let direct = contents_follow(data, mut doc, mut walk, value, false)?
+    let .Some(list) = direct else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else { return }
+    for i in 0..len.to_u64() {
+        let item = doc.arena.items()[start.to_u64() + i]
+        let _ = contents_follow(data, mut doc, mut walk, item, true)?
+    }
+}
+
+/// Follows references from `id` and records the stream they end at.
+/// Returns any other direct value, or nothing when there is no new value to read.
+/// Each object is visited once per role, which also ends reference cycles.
+priv fn contents_follow(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut walk: ContentsWalk,
+    id: pdf.ObjId,
+    is_item: bool,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let current = id
+    for _ in 0..CONTENTS_MAX_STEPS {
+        contents_spend(doc, mut walk)?
+        let .Ref { num, gen } = pdf.arena_get(doc.arena, current) else { return .Some(current) }
+        if num == 0 || gen != 0 || !contents_mark(mut walk, num.to_u64(), is_item) {
+            return .None
+        }
+        let loaded: Option<pdf.ObjId> = match (try pdf.get_obj(data, mut doc, num)) {
+            .Ok(found) => .Some(found),
+            .Err(error) => null_if_missing(move error)?,
+        }
+        let .Some(next) = loaded else { return .None }
+        if contents_is_stream(doc, next) {
+            let _ = walk.streams.insert(num.to_u64())
+            return .None
+        }
+        current = next
+    }
+    fail .LimitExceeded { what: "page contents scan" }
+}
+
+/// Returns false when the object was already visited in the same role.
+priv fn contents_mark(mut walk: ContentsWalk, num: u64, is_item: bool) -> bool {
+    if is_item {
+        return walk.items.insert(num)
+    }
+    return walk.values.insert(num)
+}
+
+priv fn contents_is_stream(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Stream { .. } => true,
+        _ => false,
+    }
+}
+
+/// Charges one step. The arena caps also bound the parsing of large objects.
+priv fn contents_spend(doc: pdf.Doc, mut walk: ContentsWalk) fails { pdf.Error } {
+    let pool = pdf.arena_mark(doc.arena).pool
+    if walk.steps == 0 || arena_nodes(doc) > walk.max_nodes || pool > walk.max_pool {
+        fail .LimitExceeded { what: "page contents scan" }
+    }
+    walk.steps -= 1
+}
+
+/// Builds a generated file. Pages start at object 3 and `extras` follow them.
+priv fn contents_test_file(pages: Vec<str>, extras: Vec<str>) -> Vec<u8> fails { pdf.Error } {
+    let nums: Vec<u64> = [1]
+    let bodies: Vec<Vec<u8>> = [part_test_catalog()]
+    let kids: Vec<str> = []
+    for i in 0..pages.len() {
+        let num = i + 3
+        kids.push("$num 0 R")
+        nums.push(num)
+        bodies.push(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> ${pages[i]} >>"))
+    }
+    for i in 0..extras.len() {
+        nums.push(pages.len() + 3 + i)
+        bodies.push(std.bytes.of_str(extras[i]))
+    }
+    let kid_list = std.text.join(kids, " ")
+    nums.push(2)
+    bodies.push(std.bytes.of_str("<< /Type /Pages /Kids [${kid_list}] /Count ${pages.len()} >>"))
+    return part_test_file(nums, bodies)?
+}
+
+priv fn contents_test_stream() -> str {
+    return "<< /Length 2 >>\nstream\nq\n\nendstream"
+}
+
+/// Lists the collected stream numbers in number order.
+priv fn contents_test_found(pages: Vec<str>, extras: Vec<str>, steps: u64) -> str fails { pdf.Error } {
+    let data = contents_test_file(pages, extras)?
+    let doc = pdf.parse_doc(data.view_of())?
+    let infos = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let streams = resource_contents_within(data.view_of(), mut doc, infos.view_of(), steps)?
+    let found: Vec<str> = []
+    for num in 1..doc.declared_size {
+        if streams.contains(num) {
+            found.push("$num")
+        }
+    }
+    if found.len() != streams.len() {
+        return "unexpected number"
+    }
+    return std.text.join(found, " ")
+}
+
+priv fn contents_test_outcome(pages: Vec<str>, extras: Vec<str>, steps: u64) -> str {
+    return match (try contents_test_found(pages, extras, steps)) {
+        .Ok(found) => found,
+        .Err(error) => part_value_error(error),
+    }
+}
+
+test "resource contents finds a single stream shared by pages" {
+    let data = contents_test_file(["/Contents 5 0 R", "/Contents 5 0 R"], [contents_test_stream()])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let streams = resource_contents(data.view_of(), mut doc, pages.view_of())?
+    assert(streams.len() == 1)
+    assert(streams.contains(5))
+}
+
+test "resource contents finds direct and indirect arrays" {
+    let pages: Vec<str> = ["/Contents [5 0 R 6 0 R]", "/Contents 7 0 R"]
+    let extras: Vec<str> = [
+        contents_test_stream(),
+        contents_test_stream(),
+        "[6 0 R 8 0 R]",
+        contents_test_stream(),
+    ]
+    assert(contents_test_outcome(pages, extras, 100) == "5 6 8")
+}
+
+test "resource contents ignores streams that are not page contents" {
+    let page = "/Extra 4 0 R /Annots [<< /Subtype /Stamp /Contents 5 0 R /AP << /N 6 0 R >> >>]"
+    let extras: Vec<str> = [contents_test_stream(), contents_test_stream(), contents_test_stream()]
+    assert(contents_test_outcome([page], extras, 100) == "")
+}
+
+test "resource contents skips malformed values" {
+    let stream = contents_test_stream()
+    assert(contents_test_outcome([""], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents null"], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents (text)"], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents []"], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents << /Inner 4 0 R >>"], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents 99 0 R"], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents 4 1 R"], [stream.clone()], 100) == "")
+    assert(contents_test_outcome(["/Contents 5 0 R"], [stream.clone(), "<< /Inner 4 0 R >>"], 100) == "")
+    // One good item survives its malformed neighbours.
+    let mixed = "/Contents [null 7 (text) 99 0 R << /Inner 5 0 R >> [5 0 R] 6 0 R 4 0 R]"
+    assert(contents_test_outcome([mixed], [stream.clone(), stream, "[5 0 R]"], 100) == "4")
+}
+
+test "resource contents reports the stream behind an indirect reference" {
+    let extras: Vec<str> = ["5 0 R", contents_test_stream()]
+    assert(contents_test_outcome(["/Contents 4 0 R"], extras, 100) == "5")
+    assert(contents_test_outcome(["/Contents [4 0 R]"], extras, 100) == "5")
+}
+
+test "resource contents skips reference cycles" {
+    assert(contents_test_outcome(["/Contents 4 0 R"], ["4 0 R"], 100) == "")
+    assert(contents_test_outcome(["/Contents [4 0 R]"], ["5 0 R", "4 0 R"], 100) == "")
+    // The array names itself next to a usable stream.
+    assert(contents_test_outcome(["/Contents 4 0 R"], ["[4 0 R 5 0 R]", contents_test_stream()], 100) == "5")
+}
+
+test "resource contents reads an array first seen as an array item" {
+    let pages: Vec<str> = ["/Contents [5 0 R]", "/Contents 5 0 R"]
+    assert(contents_test_outcome(pages, ["[6 0 R]", contents_test_stream()], 100) == "6")
+}
+
+test "resource contents scans a shared array once and bounds its work" {
+    let pages: Vec<str> = ["/Contents 5 0 R", "/Contents 5 0 R"]
+    let extras: Vec<str> = ["[6 0 R 7 0 R]", contents_test_stream(), contents_test_stream()]
+    // The first page takes five steps. The second takes two because its array is known.
+    assert(contents_test_outcome(pages, extras, 7) == "6 7")
+    assert(contents_test_outcome(pages, extras, 6) == "limit")
+    assert(contents_test_outcome(pages, extras, 0) == "limit")
+}

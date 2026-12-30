@@ -1,0 +1,262 @@
+namespace bloodypdf
+
+/// Photo and layout choices read from `prepare` flags.
+/// `seen` adds up the `photo_flag_bit` of every accepted flag.
+pub struct PhotoFlags {
+    pub settings: PhotoSettings = PhotoSettings {}
+    seen: u64 = 0
+}
+
+/// Returns how many values the flag takes, or `.None` for an unknown flag.
+pub fn photo_flag_arity(key: str) -> Option<u64> {
+    if photo_flag_bit(key) == 0 { return .None }
+    if key == "--grayscale" { return .Some(0) }
+    return .Some(1)
+}
+
+/// Applies one flag. A flag without a value takes an empty `value`.
+/// Unknown, repeated and malformed flags return false and change nothing.
+pub fn set_photo_flag(mut flags: PhotoFlags, key: str, value: str) -> bool {
+    let bit = photo_flag_bit(key)
+    if bit == 0 || (flags.seen / bit) % 2 == 1 { return false }
+    let accepted = if bit <= 32 {
+        set_photo_placement(mut flags, key, value)
+    } else {
+        set_photo_image(mut flags, key, value)
+    }
+    if !accepted { return false }
+    flags.seen += bit
+    return true
+}
+
+/// One power of two per flag, or zero for an unknown flag.
+/// Bits up to 32 are the flags that turn on page layout.
+priv fn photo_flag_bit(key: str) -> u64 {
+    if key == "--paper" { return 1 }
+    if key == "--orientation" { return 2 }
+    if key == "--margin-mm" { return 4 }
+    if key == "--align" { return 8 }
+    if key == "--fit" { return 16 }
+    if key == "--per-sheet" { return 32 }
+    if key == "--dpi" { return 64 }
+    if key == "--source-dpi" { return 128 }
+    if key == "--preset" { return 256 }
+    if key == "--grayscale" { return 512 }
+    if key == "--rotate" { return 1024 }
+    if key == "--crop" { return 2048 }
+    return 0
+}
+
+/// The first placement flag starts from the default A4 sheet with Auto orientation.
+priv fn set_photo_placement(mut flags: PhotoFlags, key: str, value: str) -> bool {
+    let layout = flags.settings.layout ?? LayoutOptions {}
+    if key == "--per-sheet" {
+        if value != "1" && value != "2" { return false }
+        flags.settings.per_sheet = if value == "2" { 2 } else { 1 }
+    } else {
+        if !set_photo_layout(mut layout, key, value) { return false }
+    }
+    flags.settings.layout = .Some(layout)
+    return true
+}
+
+priv fn set_photo_layout(mut layout: LayoutOptions, key: str, value: str) -> bool {
+    if key == "--paper" { return set_photo_paper(mut layout, value) }
+    if key == "--orientation" { return set_photo_orientation(mut layout, value) }
+    if key == "--align" { return set_photo_align(mut layout, value) }
+    if key == "--fit" { return set_photo_fit(mut layout, value) }
+    if key == "--margin-mm" {
+        let .Some(margin) = parse_photo_number(value, 2, 254000) else { return false }
+        layout.margin = photo_hundredths_to_points(margin)
+        return true
+    }
+    return false
+}
+
+/// Accepts a preset name or WIDTHxHEIGHTmm with sides up to 5080 mm.
+priv fn set_photo_paper(mut layout: LayoutOptions, value: str) -> bool {
+    if value == "A4" {
+        layout.paper = .A4
+        return true
+    }
+    if value == "A3" {
+        layout.paper = .A3
+        return true
+    }
+    if value == "Letter" {
+        layout.paper = .Letter
+        return true
+    }
+    if !value.ends_with("mm") { return false }
+    let end = value.len() - 2
+    let dimensions = value[0..end].clone()
+    let sides = dimensions.split("x")
+    if sides.len() != 2 { return false }
+    let .Some(width) = parse_photo_number(sides[0], 2, 508000) else { return false }
+    let .Some(height) = parse_photo_number(sides[1], 2, 508000) else { return false }
+    if width == 0 || height == 0 { return false }
+    layout.paper = .Custom {
+        width: photo_hundredths_to_points(width),
+        height: photo_hundredths_to_points(height),
+    }
+    return true
+}
+
+priv fn set_photo_orientation(mut layout: LayoutOptions, value: str) -> bool {
+    if value == "auto" {
+        layout.orientation = .Auto
+    } else if value == "portrait" {
+        layout.orientation = .Portrait
+    } else if value == "landscape" {
+        layout.orientation = .Landscape
+    } else if value == "declared" {
+        layout.orientation = .Declared
+    } else {
+        return false
+    }
+    return true
+}
+
+priv fn set_photo_align(mut layout: LayoutOptions, value: str) -> bool {
+    if value == "center" {
+        layout.align = .Center
+    } else if value == "top-left" {
+        layout.align = .TopLeft
+    } else if value == "top" {
+        layout.align = .Top
+    } else if value == "top-right" {
+        layout.align = .TopRight
+    } else if value == "left" {
+        layout.align = .Left
+    } else if value == "right" {
+        layout.align = .Right
+    } else if value == "bottom-left" {
+        layout.align = .BottomLeft
+    } else if value == "bottom" {
+        layout.align = .Bottom
+    } else if value == "bottom-right" {
+        layout.align = .BottomRight
+    } else {
+        return false
+    }
+    return true
+}
+
+priv fn set_photo_fit(mut layout: LayoutOptions, value: str) -> bool {
+    if value == "fit" {
+        layout.fit = .Fit
+    } else if value == "fill" {
+        layout.fit = .Fill
+    } else if value == "original" {
+        layout.fit = .Original
+    } else if value == "stretch" {
+        layout.fit = .Stretch
+    } else {
+        return false
+    }
+    return true
+}
+
+/// These flags change the photo itself and leave the page layout alone.
+priv fn set_photo_image(mut flags: PhotoFlags, key: str, value: str) -> bool {
+    if key == "--grayscale" {
+        if !value.is_empty() { return false }
+        flags.settings.grayscale = true
+        return true
+    }
+    if key == "--preset" { return set_photo_preset(mut flags, value) }
+    if key == "--rotate" {
+        flags.settings.turns = parse_turns(value) ?? return false
+        return true
+    }
+    if key == "--crop" {
+        flags.settings.crop = parse_crop(value)
+        return flags.settings.crop.is_some()
+    }
+
+    let .Some(dpi) = parse_photo_number(value, 0, 9600) else { return false }
+    if dpi == 0 { return false }
+    if key == "--dpi" {
+        flags.settings.dpi = .Some(dpi.to_u32())
+        return true
+    }
+    if key == "--source-dpi" {
+        flags.settings.source_dpi = dpi.to_u32()
+        return true
+    }
+    return false
+}
+
+priv fn set_photo_preset(mut flags: PhotoFlags, value: str) -> bool {
+    if value == "lossless" {
+        flags.settings.preset = .Lossless
+        return true
+    }
+    if value == "lossy" {
+        flags.settings.preset = .Lossy
+        return true
+    }
+    return false
+}
+
+/// Converts clockwise degrees to quarter turns.
+pub fn parse_turns(value: str) -> Option<u32> {
+    if value == "0" { return .Some(0) }
+    if value == "90" { return .Some(1) }
+    if value == "180" { return .Some(2) }
+    if value == "270" { return .Some(3) }
+    return .None
+}
+
+/// Reads x,y,width,height in whole numbers. The library checks the area against the
+/// photo or page later.
+pub fn parse_crop(value: str) -> Option<CropRect> {
+    let parts = value.split(",")
+    if parts.len() != 4 { return .None }
+    let high: u64 = 4294967295
+    let x = parse_photo_number(parts[0], 0, high) ?? return .None
+    let y = parse_photo_number(parts[1], 0, high) ?? return .None
+    let width = parse_photo_number(parts[2], 0, high) ?? return .None
+    let height = parse_photo_number(parts[3], 0, high) ?? return .None
+    if width == 0 || height == 0 { return .None }
+    return .Some(CropRect {
+        x: x.to_u32(),
+        y: y.to_u32(),
+        width: width.to_u32(),
+        height: height.to_u32(),
+    })
+}
+
+priv fn photo_hundredths_to_points(hundredths: u64) -> f64 {
+    return mm_to_points(hundredths.to_f64() / 100.0)
+}
+
+/// Reads an unsigned decimal with at most `places` fraction digits.
+/// The result is scaled by ten to the power of `places`, so "1.5" with two
+/// places gives 150. `high` is the scaled maximum and must be at least 9.
+priv fn parse_photo_number(text: str, places: u64, high: u64) -> Option<u64> {
+    let value: u64 = 0
+    let whole: u64 = 0
+    let decimals: u64 = 0
+    let dotted = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 46 {
+            if dotted || whole == 0 || places == 0 { return .None }
+            dotted = true
+        } else {
+            if byte < 48 || byte > 57 { return .None }
+            if dotted { decimals += 1 } else { whole += 1 }
+            let digit = (byte - 48).to_u64()
+            if decimals > places || value > (high - digit) / 10 { return .None }
+            value = value * 10 + digit
+        }
+    }
+    if whole == 0 || (dotted && decimals == 0) { return .None }
+    while decimals < places {
+        if value > high / 10 { return .None }
+        value = value * 10
+        decimals += 1
+    }
+    return .Some(value)
+}

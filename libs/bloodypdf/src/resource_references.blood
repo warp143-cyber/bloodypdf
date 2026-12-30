@@ -1,0 +1,354 @@
+namespace bloodypdf
+
+/// Points every reference to a duplicate object at its canonical object, then
+/// replaces each duplicate with null. `aliases` maps duplicate to canonical numbers.
+/// `doc` is the parsed form of `data`, a generated part with catalog object 1.
+/// `edits` must be empty and sized for that part, and must be discarded on failure.
+/// Objects without such references get no edit, so assembly copies them exactly.
+priv fn redirect_resources(
+    data: [u8],
+    mut doc: pdf.Doc,
+    aliases: Map<u64, u64>,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    unused_check_input(data, doc, edits)?
+    let total = edits.total
+    if total > max_part_object() + 1 {
+        fail .LimitExceeded { what: "resource reference objects" }
+    }
+    redirect_check_aliases(aliases, total)?
+    if aliases.len() == 0 {
+        return
+    }
+
+    let max_nodes = arena_nodes(doc) + PART_UNUSED_MAX_NODES
+    let written: u64 = 0
+    let num: u32 = 1
+    while num.to_u64() < total {
+        let key = num.to_u64()
+        if !aliases.contains(key) {
+            let id = pdf.get_obj(data, mut doc, num)?
+            if arena_nodes(doc) > max_nodes {
+                fail .LimitExceeded { what: "resource reference scan" }
+            }
+            if redirect_needed(doc, aliases, id, 0)? {
+                let body = redirect_body(data, doc, aliases, id)?
+                add_part_bytes(written, body.len())?
+                written += body.len()
+                put_body(mut edits, key, move body)?
+            }
+        }
+        num += 1
+    }
+
+    let duplicates = aliases.keys_view()
+    for i in 0..duplicates.len() {
+        put_body(mut edits, duplicates[i], std.bytes.of_str("null"))?
+    }
+}
+
+/// Requires both numbers to exist and each canonical object to stay in place.
+/// The catalog and the page tree root can never be duplicates.
+priv fn redirect_check_aliases(aliases: Map<u64, u64>, total: u64) fails { pdf.Error } {
+    let duplicates = aliases.keys_view()
+    for i in 0..duplicates.len() {
+        let num = duplicates[i]
+        if num < 3 || num >= total {
+            fail .InvalidObject { obj_num: num, at: 0 }
+        }
+        let .Some(target) = aliases.lookup(num) else {
+            fail .ObjectNotFound { obj_num: num }
+        }
+        if target == 0 || target >= total || aliases.contains(target) {
+            fail .InvalidObject { obj_num: target, at: 0 }
+        }
+    }
+}
+
+/// Generated objects all have generation zero, so other references name nothing.
+priv fn redirect_target(aliases: Map<u64, u64>, num: u32, gen: u16) -> Option<u64> {
+    if gen != 0 {
+        return .None
+    }
+    return aliases.lookup(num.to_u64())
+}
+
+/// Reports whether a value holds a reference to a duplicate. Stream contents are not read.
+/// `depth` counts the enclosing containers.
+priv fn redirect_needed(
+    doc: pdf.Doc,
+    aliases: Map<u64, u64>,
+    id: pdf.ObjId,
+    depth: u64,
+) -> bool fails { pdf.Error } {
+    match (pdf.arena_get(doc.arena, id)) {
+        .Ref { num, gen } => { return redirect_target(aliases, num, gen).is_some() }
+        .Array { start, len } => {
+            part_value_check_depth(depth)?
+            let items = doc.arena.items()
+            for i in 0..len.to_u64() {
+                if redirect_needed(doc, aliases, items[start.to_u64() + i], depth + 1)? {
+                    return true
+                }
+            }
+            return false
+        }
+        .Dict { start, len } => {
+            part_value_check_depth(depth)?
+            let entries = doc.arena.entries()
+            for i in 0..len.to_u64() {
+                if redirect_needed(doc, aliases, entries[start.to_u64() + i].val, depth + 1)? {
+                    return true
+                }
+            }
+            return false
+        }
+        .Stream { dict, .. } => { return redirect_needed(doc, aliases, dict, depth)? }
+        _ => { return false }
+    }
+}
+
+/// Writes a whole object body. A stream keeps its encoded contents byte for byte.
+priv fn redirect_body(
+    data: [u8],
+    doc: pdf.Doc,
+    aliases: Map<u64, u64>,
+    id: pdf.ObjId,
+) -> Vec<u8> fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, id) else {
+        redirect_value(mut out, data, doc, aliases, id, 0)?
+        return out.into_vec()
+    }
+    redirect_value(mut out, data, doc, aliases, dict, 0)?
+    append_part_text(mut out, "\nstream\n")?
+    // Checked before the copy, because contents may exceed the limit for values.
+    add_part_bytes(out.len(), data_len)?
+    let payload = pdf.ByteSpan { src: data_src, start: data_start, len: data_len }
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), payload)
+    append_part_text(mut out, "\nendstream")?
+    return out.into_vec()
+}
+
+/// Writes one value with its references redirected.
+/// `depth` counts the arrays and dictionaries that enclose this value.
+priv fn redirect_value(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    doc: pdf.Doc,
+    aliases: Map<u64, u64>,
+    id: pdf.ObjId,
+    depth: u64,
+) fails { pdf.Error } {
+    match (pdf.arena_get(doc.arena, id)) {
+        .Ref { num, gen } => {
+            if redirect_target(aliases, num, gen) is .Some(target) {
+                part_value_text(mut out, "$target 0 R")?
+            } else {
+                copy_value(mut out, data, doc, id)?
+            }
+        }
+        .Array { start, len } => {
+            part_value_check_depth(depth)?
+            let items = doc.arena.items()
+            part_value_text(mut out, "[")?
+            for i in 0..len.to_u64() {
+                if i > 0 {
+                    part_value_text(mut out, " ")?
+                }
+                redirect_value(mut out, data, doc, aliases, items[start.to_u64() + i], depth + 1)?
+            }
+            part_value_text(mut out, "]")?
+        }
+        .Dict { start, len } => {
+            part_value_check_depth(depth)?
+            let entries = doc.arena.entries()
+            part_value_text(mut out, "<<")?
+            for i in 0..len.to_u64() {
+                let at = start.to_u64() + i
+                part_value_text(mut out, " ")?
+                copy_key(mut out, data, doc, entries[at].key)?
+                part_value_text(mut out, " ")?
+                redirect_value(mut out, data, doc, aliases, entries[at].val, depth + 1)?
+            }
+            part_value_text(mut out, " >>")?
+        }
+        _ => { copy_value(mut out, data, doc, id)? }
+    }
+}
+
+priv fn redirect_test_alias(duplicate: u64, target: u64) -> Map<u64, u64> {
+    let aliases: Map<u64, u64> = Map.new()
+    aliases.insert(duplicate, target)
+    return aliases
+}
+
+priv fn redirect_test_run(data: [u8], aliases: Map<u64, u64>) -> PartEdits fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let edits = part_test_edits(doc.declared_size)
+    redirect_resources(data, mut doc, aliases, mut edits)?
+    return edits
+}
+
+/// Returns the replacement text of an object, or "unchanged" when it has none.
+priv fn redirect_test_body(edits: PartEdits, num: u64) -> str {
+    if edits.replacements.get_view(num) is .Some(body) {
+        return std.text.from_utf8_slice(body.view_of()) ?? "invalid text"
+    }
+    return "unchanged"
+}
+
+priv fn redirect_test_outcome(data: [u8], aliases: Map<u64, u64>) -> str {
+    return match (try redirect_test_run(data, aliases)) {
+        .Ok(_) => "redirected",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+/// A binary stream whose contents imitate a reference to object 5.
+priv fn redirect_test_stream(entries: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0)
+    payload.push_byte(255)
+    payload.push_str(" << /Fake 5 0 R >>\r\nendobj\n5 0 obj [5 0 R] ")
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Length ${payload.len()} $entries >>\nstream\n")
+    out.push_bytes(payload.view_of())
+    out.push_str("\nendstream")
+    return out.into_vec()
+}
+
+test "redirect rewrites nested references and clears duplicates" {
+    let data = unused_test_part("/First 5 0 R /Second << /Items [5 0 R [4 0 R 6 0 R]] >>", [
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("<< /Other 4 0 R >>"),
+    ])?
+    let edits = redirect_test_run(data.view_of(), redirect_test_alias(5, 4))?
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /First 4 0 R /Second << /Items [4 0 R [4 0 R 6 0 R]] >> >>"
+    assert(redirect_test_body(edits, 3) == page)
+    assert(redirect_test_body(edits, 5) == "null")
+    // Objects 1, 2, 4 and 6 keep their original bytes.
+    assert(edits.replacements.len() == 2)
+
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    let doc = pdf.parse_doc(rebuilt.view_of())?
+    assert(pdf.collect_pages_strict(rebuilt.view_of(), mut doc)?.len() == 1)
+}
+
+test "redirect covers the catalog and canonical objects" {
+    let data = part_test_file([1, 3, 4, 5, 6, 7, 2], [
+        std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R /Extra 5 0 R >>"),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R >>"),
+        std.bytes.of_str("<< /Mask 7 0 R >>"),
+        std.bytes.of_str("<< /Mask 7 0 R >>"),
+        std.bytes.of_str("(mask)"),
+        std.bytes.of_str("(mask)"),
+        part_test_root(),
+    ])?
+    let aliases = redirect_test_alias(5, 4)
+    aliases.insert(7, 6)
+    let edits = redirect_test_run(data.view_of(), aliases)?
+    assert(redirect_test_body(edits, 1) == "<< /Type /Catalog /Pages 2 0 R /Extra 4 0 R >>")
+    assert(redirect_test_body(edits, 4) == "<< /Mask 6 0 R >>")
+    assert(redirect_test_body(edits, 5) == "null")
+    assert(redirect_test_body(edits, 7) == "null")
+    assert(edits.replacements.len() == 4)
+}
+
+test "redirect ignores text that only looks like a reference" {
+    let data = unused_test_part("", [
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("<< /Text (5 0 R) /Name /5#200#20R /Numbers [5 0] >>"),
+        std.bytes.of_str("<< /Text (5 0 R) /Name /5#200#20R /Use 5 0 R >>"),
+        std.bytes.of_str("[5 1 R 55 0 R]"),
+    ])?
+    let edits = redirect_test_run(data.view_of(), redirect_test_alias(5, 4))?
+    assert(redirect_test_body(edits, 6) == "unchanged")
+    assert(redirect_test_body(edits, 7) == "<< /Text <3520302052> /Name /5#200#20R /Use 4 0 R >>")
+    assert(redirect_test_body(edits, 8) == "unchanged")
+    assert(edits.replacements.len() == 2)
+}
+
+test "redirect changes stream dictionaries but not payloads" {
+    let data = unused_test_part("", [
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("(same)"),
+        redirect_test_stream("/SMask 5 0 R"),
+        redirect_test_stream("/SMask 4 0 R"),
+    ])?
+    let edits = redirect_test_run(data.view_of(), redirect_test_alias(5, 4))?
+    let expected = redirect_test_stream("/SMask 4 0 R")
+    let .Some(body) = edits.replacements.get_cloned(6) else {
+        assert(false)
+        return
+    }
+    assert(part_test_same(body.view_of(), expected.view_of()))
+    assert(redirect_test_body(edits, 7) == "unchanged")
+    assert(edits.replacements.len() == 2)
+}
+
+test "redirect without aliases makes no edits" {
+    let data = unused_test_part("/Extra 4 0 R", [std.bytes.of_str("(kept)")])?
+    let aliases: Map<u64, u64> = Map.new()
+    let edits = redirect_test_run(data.view_of(), aliases)?
+    assert(edits.replacements.len() == 0)
+}
+
+test "redirect rejects invalid aliases" {
+    // Objects 1 to 6 exist.
+    let data = unused_test_part("", [
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("(same)"),
+        std.bytes.of_str("(same)"),
+    ])?
+    let view = data.view_of()
+    assert(redirect_test_outcome(view, redirect_test_alias(5, 4)) == "redirected")
+    assert(redirect_test_outcome(view, redirect_test_alias(0, 4)) == "object")
+    assert(redirect_test_outcome(view, redirect_test_alias(1, 4)) == "object")
+    assert(redirect_test_outcome(view, redirect_test_alias(2, 4)) == "object")
+    assert(redirect_test_outcome(view, redirect_test_alias(7, 4)) == "object")
+    assert(redirect_test_outcome(view, redirect_test_alias(5, 0)) == "object")
+    assert(redirect_test_outcome(view, redirect_test_alias(5, 7)) == "object")
+    assert(redirect_test_outcome(view, redirect_test_alias(5, 5)) == "object")
+    let chain = redirect_test_alias(6, 5)
+    chain.insert(5, 4)
+    assert(redirect_test_outcome(view, chain) == "object")
+}
+
+test "redirect rejects edits that are already used" {
+    let data = unused_test_part("", [std.bytes.of_str("(same)"), std.bytes.of_str("(same)")])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    put_body(mut edits, 3, std.bytes.of_str("null"))?
+    let outcome = match (try redirect_resources(data.view_of(), mut doc, redirect_test_alias(5, 4), mut edits)) {
+        .Ok(_) => "redirected",
+        .Err(error) => part_test_error(error),
+    }
+    assert(outcome == "unsupported")
+}
+
+/// Scans and then writes the page as if `depth` containers enclosed it.
+priv fn redirect_test_depth(data: [u8], depth: u64) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let page = pdf.get_obj(data, mut doc, 3)?
+    let aliases = redirect_test_alias(5, 4)
+    let scanned = match (try redirect_needed(doc, aliases, page, depth)) {
+        .Ok(_) => "scanned",
+        .Err(error) => part_value_error(error),
+    }
+    let out = std.bytes.Bytes.new()
+    let written = match (try redirect_value(mut out, data, doc, aliases, page, depth)) {
+        .Ok(_) => "written",
+        .Err(error) => part_value_error(error),
+    }
+    return "$scanned $written"
+}
+
+test "redirect bounds direct nesting" {
+    let data = unused_test_part("", [])?
+    // The page holds a MediaBox array, which is one level below the page.
+    assert(redirect_test_depth(data.view_of(), PART_VALUE_MAX_DEPTH - 2)? == "scanned written")
+    assert(redirect_test_depth(data.view_of(), PART_VALUE_MAX_DEPTH - 1)? == "depth depth")
+}

@@ -1,0 +1,426 @@
+namespace bloodypdf
+
+/// Largest page label array written for one part.
+priv const MAX_LABEL_OUTPUT_BYTES: u64 = 8388608
+
+priv const MAX_LABEL_NODES: u64 = 16384
+priv const MAX_LABEL_ENTRIES: u64 = 131072
+priv const MAX_LABEL_DEPTH: u64 = 32
+
+/// Largest integer that PDF readers portably accept.
+priv const MAX_LABEL_NUMBER: u64 = 2147483647
+
+/// Upper bound for a written run without its prefix text.
+priv const LABEL_RUN_OVERHEAD: u64 = 96
+
+/// A label dictionary and the zero-based source page where it takes effect.
+@derive(Copy)
+priv struct LabelRun {
+    pub page: u64,
+    pub label: pdf.ObjId,
+}
+
+/// Number tree traversal state. `first` and `last` are zero-based source pages.
+/// `runs` keeps the run in effect at `first` and the runs that begin inside the part.
+priv struct LabelScan {
+    pub first: u64,
+    pub last: u64,
+    pub nodes: u64,
+    pub entries: u64,
+    pub previous: u64,
+    pub visited: Set<u32>,
+    pub runs: Vec<LabelRun>,
+}
+
+/// Appends the source page labels for `chapter` to an open catalog dictionary.
+/// Returns false and writes nothing when labels are missing, empty or unsupported.
+/// Fails on cycles, exceeded limits and unreadable objects.
+priv fn append_labels(
+    mut catalog: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    chapter: Chapter,
+) -> bool fails { pdf.Error } {
+    if chapter.first == 0 || chapter.last < chapter.first {
+        fail .InvalidPageRange { msg: "chapter range is not one-based and ascending" }
+    }
+    let .Some(root_ref) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    let root = pdf.get_obj(data, mut doc, root_ref.0)?
+    let .Some(tree) = property_id(data, mut doc, root, "PageLabels")? else {
+        return false
+    }
+    let scan = LabelScan {
+        first: chapter.first - 1,
+        last: chapter.last - 1,
+        nodes: 0,
+        entries: 0,
+        previous: 0,
+        visited: Set.new(),
+        runs: [],
+    }
+    let scanned = scan_label_node(data, mut doc, tree, mut scan, 0)?
+    if scanned == false || scan.entries == 0 {
+        return false
+    }
+    let nums = std.bytes.Bytes.new()
+    let written = write_label_runs(mut nums, data, mut doc, scan)?
+    if written == false {
+        return false
+    }
+    catalog.push_str(" /PageLabels << /Nums [ ")
+    catalog.push_bytes(nums.view_of())
+    catalog.push_str("] >>")
+    return true
+}
+
+/// Visits a number tree in key order. Returns false for an unsupported tree.
+priv fn scan_label_node(
+    data: [u8],
+    mut doc: pdf.Doc,
+    node: pdf.ObjId,
+    mut scan: LabelScan,
+    depth: u64,
+) -> bool fails { pdf.Error } {
+    if depth > MAX_LABEL_DEPTH {
+        fail .DepthLimitExceeded
+    }
+    scan.nodes += 1
+    if scan.nodes > MAX_LABEL_NODES {
+        fail .LimitExceeded { what: "page label nodes" }
+    }
+    let nums = property_id(data, mut doc, node, "Nums")?
+    let kids = property_id(data, mut doc, node, "Kids")?
+    if nums is .Some(leaf) {
+        if kids.is_some() {
+            return false
+        }
+        return scan_label_nums(data, mut doc, leaf, mut scan)?
+    }
+    let .Some(branch) = kids else {
+        return false
+    }
+    return scan_label_kids(data, mut doc, branch, mut scan, depth)?
+}
+
+priv fn scan_label_kids(
+    data: [u8],
+    mut doc: pdf.Doc,
+    kids: pdf.ObjId,
+    mut scan: LabelScan,
+    depth: u64,
+) -> bool fails { pdf.Error } {
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids) else {
+        return false
+    }
+    for i in 0..len.to_u64() {
+        let kid = doc.arena.items()[start.to_u64() + i]
+        if pdf.arena_get(doc.arena, kid) is .Ref { num, .. } {
+            if scan.visited.insert(num) == false {
+                fail .CycleDetected { obj_num: num.to_u64() }
+            }
+        }
+        let supported = scan_label_node(data, mut doc, kid, mut scan, depth + 1)?
+        if supported == false {
+            return false
+        }
+    }
+    return true
+}
+
+/// Requires strictly ascending page indexes across the whole tree.
+priv fn scan_label_nums(
+    data: [u8],
+    mut doc: pdf.Doc,
+    nums: pdf.ObjId,
+    mut scan: LabelScan,
+) -> bool fails { pdf.Error } {
+    let .Array { start, len } = pdf.arena_get(doc.arena, nums) else {
+        return false
+    }
+    let base = start.to_u64()
+    let count = len.to_u64()
+    if count % 2 != 0 {
+        return false
+    }
+    if scan.entries + count / 2 > MAX_LABEL_ENTRIES {
+        fail .LimitExceeded { what: "page label entries" }
+    }
+    for i in 0..count / 2 {
+        let key = doc.arena.items()[base + i * 2]
+        let label = doc.arena.items()[base + i * 2 + 1]
+        let resolved = pdf.resolve_obj(data, mut doc, key)?
+        let .Int(index) = pdf.arena_get(doc.arena, resolved) else {
+            return false
+        }
+        if index < 0 {
+            return false
+        }
+        let page = index.to_u64()
+        if scan.entries > 0 && page <= scan.previous {
+            return false
+        }
+        scan.entries += 1
+        scan.previous = page
+        if page <= scan.first {
+            // A later run at or before the part start replaces the earlier one.
+            scan.runs.clear()
+        }
+        if page <= scan.last {
+            scan.runs.push(LabelRun { page, label })
+        }
+    }
+    return true
+}
+
+/// Writes the retained runs relative to the part start.
+/// Pages before the first source run get their decimal source page number.
+priv fn write_label_runs(
+    mut nums: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    scan: LabelScan,
+) -> bool fails { pdf.Error } {
+    if scan.runs.is_empty() || scan.runs[0].page > scan.first {
+        nums.push_str("0 << /S /D /St ${scan.first + 1} >> ")
+    }
+    for i in 0..scan.runs.len() {
+        let page = scan.runs[i].page
+        let label = scan.runs[i].label
+        let offset = if page > scan.first { page - scan.first } else { 0 }
+        let skipped = if page < scan.first { scan.first - page } else { 0 }
+        let supported = write_label_run(mut nums, data, mut doc, label, offset, skipped)?
+        if supported == false {
+            return false
+        }
+    }
+    return true
+}
+
+/// Writes one run. `skipped` counts the pages of the run that precede the part.
+priv fn write_label_run(
+    mut nums: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    label: pdf.ObjId,
+    offset: u64,
+    skipped: u64,
+) -> bool fails { pdf.Error } {
+    let dict = pdf.resolve_obj(data, mut doc, label)?
+    if dict_of(doc, dict).is_none() {
+        return false
+    }
+    let .Some(style) = label_style(data, mut doc, dict)? else {
+        return false
+    }
+    let prefix = ""
+    if property_id(data, mut doc, dict, "P")? is .Some(value) {
+        let .Str(span) = pdf.arena_get(doc.arena, value) else {
+            return false
+        }
+        if span.len > MAX_TEXT_BYTES {
+            fail .LimitExceeded { what: "page label prefix" }
+        }
+        let .Some(text) = object_text(data, doc, value) else {
+            return false
+        }
+        prefix = text
+    }
+    // Each UTF-8 byte needs at most four hexadecimal digits in UTF-16.
+    if nums.len() + prefix.len() * 4 + LABEL_RUN_OVERHEAD > MAX_LABEL_OUTPUT_BYTES {
+        fail .LimitExceeded { what: "page label bytes" }
+    }
+    nums.push_u64(offset)
+    nums.push_str(" << ")
+    if prefix.is_empty() == false {
+        nums.push_str("/P ")
+        write_utf16(mut nums, prefix)?
+        nums.push_str(" ")
+    }
+    if style.is_empty() == false {
+        let .Some(start) = label_start(data, mut doc, dict)? else {
+            return false
+        }
+        if skipped > MAX_LABEL_NUMBER - start {
+            return false
+        }
+        nums.push_str("/S /$style /St ${start + skipped} ")
+    }
+    nums.push_str(">> ")
+    return true
+}
+
+/// Returns an empty style for a run without numbers and `None` for an unknown style.
+priv fn label_style(
+    data: [u8],
+    mut doc: pdf.Doc,
+    label: pdf.ObjId,
+) -> Option<str> fails { pdf.Error } {
+    let .Some(value) = property_id(data, mut doc, label, "S")? else {
+        return .Some("")
+    }
+    let styles: Vec<str> = ["D", "R", "r", "A", "a"]
+    for i in 0..styles.len() {
+        let name = std.bytes.of_str(styles[i])
+        if pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), value, name.view_of()) {
+            return .Some(styles[i].clone())
+        }
+    }
+    return .None
+}
+
+/// Returns the first number of a run, or `None` when it is not a usable positive integer.
+priv fn label_start(
+    data: [u8],
+    mut doc: pdf.Doc,
+    label: pdf.ObjId,
+) -> Option<u64> fails { pdf.Error } {
+    let .Some(value) = property_id(data, mut doc, label, "St")? else {
+        return .Some(1)
+    }
+    let .Int(number) = pdf.arena_get(doc.arena, value) else {
+        return .None
+    }
+    if number < 1 {
+        return .None
+    }
+    let start = number.to_u64()
+    if start > MAX_LABEL_NUMBER {
+        return .None
+    }
+    return .Some(start)
+}
+
+priv fn label_test_output(data: [u8], first: u64, last: u64) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let catalog = std.bytes.Bytes.new()
+    let written = append_labels(mut catalog, data, mut doc, Chapter { title: "Part", first, last })?
+    if written == false {
+        assert(catalog.is_empty())
+        return "none"
+    }
+    return match (try catalog.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => "invalid text",
+    }
+}
+
+/// Reports the appended catalog text, "none" or the error. Extra objects start at 6.
+priv fn label_test_summary(catalog: str, extra: Vec<str>, first: u64, last: u64) -> str {
+    let data = chapter_test_pdf(catalog, extra)
+    return match (try label_test_output(data.view_of(), first, last)) {
+        .Ok(text) => text,
+        .Err(error) => chapter_error(error),
+    }
+}
+
+priv fn label_test_nums(nums: str, first: u64, last: u64) -> str {
+    return label_test_summary("/PageLabels << /Nums [$nums] >>", [], first, last)
+}
+
+test "part labels rebase runs and continue numbering" {
+    let nums = "0 << /S /r /St 4 >> 2 << /S /D >>"
+    assert(label_test_nums(nums, 1, 3) == " /PageLabels << /Nums [ 0 << /S /r /St 4 >> 2 << /S /D /St 1 >> ] >>")
+    assert(label_test_nums(nums, 2, 3) == " /PageLabels << /Nums [ 0 << /S /r /St 5 >> 1 << /S /D /St 1 >> ] >>")
+    assert(label_test_nums(nums, 2, 2) == " /PageLabels << /Nums [ 0 << /S /r /St 5 >> ] >>")
+    assert(label_test_nums(nums, 3, 3) == " /PageLabels << /Nums [ 0 << /S /D /St 1 >> ] >>")
+}
+
+test "part labels keep every number style" {
+    let styles: Vec<str> = ["D", "R", "r", "A", "a"]
+    for i in 0..styles.len() {
+        let found = label_test_nums("0 << /S /${styles[i]} >>", 3, 3)
+        assert(found == " /PageLabels << /Nums [ 0 << /S /${styles[i]} /St 3 >> ] >>")
+    }
+}
+
+test "part labels keep prefixes and runs without numbers" {
+    assert(label_test_nums("0 << /P (p1) >>", 2, 3) == " /PageLabels << /Nums [ 0 << /P <FEFF00700031> >> ] >>")
+    assert(label_test_nums("0 << /P (p1) /S /D >>", 2, 3) == " /PageLabels << /Nums [ 0 << /P <FEFF00700031> /S /D /St 2 >> ] >>")
+    assert(label_test_nums("0 << >>", 2, 3) == " /PageLabels << /Nums [ 0 << >> ] >>")
+}
+
+test "part labels number pages before the first run" {
+    let nums = "2 << /S /A >>"
+    assert(label_test_nums(nums, 2, 3) == " /PageLabels << /Nums [ 0 << /S /D /St 2 >> 1 << /S /A /St 1 >> ] >>")
+    assert(label_test_nums(nums, 2, 2) == " /PageLabels << /Nums [ 0 << /S /D /St 2 >> ] >>")
+}
+
+test "part labels read nested trees without source references" {
+    let extra: Vec<str> = [
+        "<< /Kids [7 0 R 8 0 R] >>",
+        "<< /Limits [0 0] /Nums [0 9 0 R] >>",
+        "<< /Limits [2 2] /Nums [2 << /S /D /St 10 0 R >>] >>",
+        "<< /S /R /P 11 0 R >>",
+        "7",
+        "(p1)",
+    ]
+    let found = label_test_summary("/PageLabels 6 0 R", extra, 2, 3)
+    assert(found == " /PageLabels << /Nums [ 0 << /P <FEFF00700031> /S /R /St 2 >> 1 << /S /D /St 7 >> ] >>")
+}
+
+test "part labels skip missing and unsupported trees" {
+    assert(label_test_summary("", [], 1, 3) == "none")
+    assert(label_test_summary("/PageLabels 7", [], 1, 3) == "none")
+    assert(label_test_summary("/PageLabels << >>", [], 1, 3) == "none")
+    assert(label_test_summary("/PageLabels << /Kids [] >>", [], 1, 3) == "none")
+    assert(label_test_summary("/PageLabels << /Kids [] /Nums [0 << >>] >>", [], 1, 3) == "none")
+    let malformed: Vec<str> = [
+        "",
+        "0",
+        "/A << >>",
+        "-1 << >>",
+        "0 7",
+        "0 << /S /X >>",
+        "0 << /P 7 >>",
+        "0 << /S /D /St 0 >>",
+        "0 << /S /D /St (1) >>",
+        "0 << /S /D /St 2147483648 >>",
+        "1 << /S /D >> 0 << /S /r >>",
+        "0 << /S /D >> 0 << /S /r >>",
+    ]
+    for i in 0..malformed.len() {
+        assert(label_test_nums(malformed[i], 1, 3) == "none")
+    }
+}
+
+test "part labels reject numbers that grow past the limit" {
+    let nums = "0 << /S /D /St 2147483647 >>"
+    assert(label_test_nums(nums, 1, 3) == " /PageLabels << /Nums [ 0 << /S /D /St 2147483647 >> ] >>")
+    assert(label_test_nums(nums, 2, 3) == "none")
+}
+
+test "part labels reject cycles and deep trees" {
+    assert(label_test_summary("/PageLabels 6 0 R", ["<< /Kids [6 0 R] >>"], 1, 3) == "cycle 6")
+    let extra: Vec<str> = []
+    for i in 0..MAX_LABEL_DEPTH + 1 {
+        extra.push("<< /Kids [${i + 7} 0 R] >>")
+    }
+    extra.push("<< /Nums [0 << /S /D >>] >>")
+    let expected: pdf.Error = .DepthLimitExceeded
+    assert(label_test_summary("/PageLabels 6 0 R", extra, 1, 3) == pdf.format_pdf_error(expected))
+}
+
+test "part labels reject invalid chapter ranges" {
+    let expected: pdf.Error = .InvalidPageRange { msg: "chapter range is not one-based and ascending" }
+    let message = pdf.format_pdf_error(expected)
+    assert(label_test_nums("0 << /S /D >>", 0, 3) == message)
+    assert(label_test_nums("0 << /S /D >>", 3, 2) == message)
+}
+
+test "part labels bound prefix and total output" {
+    let text = "a"
+    while text.len() < MAX_TEXT_BYTES {
+        let half = text.clone()
+        text.push(half)
+    }
+    let nums = ""
+    for i in 0..33 {
+        nums.push("$i << /P 6 0 R >> ")
+    }
+    let catalog = "/PageLabels << /Nums [$nums] >>"
+    assert(label_test_summary(catalog, ["($text)"], 1, 33) == "limit page label bytes")
+    text.push("a")
+    assert(label_test_summary(catalog, ["($text)"], 1, 1) == "limit page label prefix")
+}

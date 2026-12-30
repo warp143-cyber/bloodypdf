@@ -1,0 +1,72 @@
+namespace desktop
+
+/// Native window bridge. Call on the main thread only.
+/// Slices cross as pointer plus size_t and are valid only during the call.
+pub extern service NativeUI {
+    fn open() -> i32 = "bp_ui_open"
+    fn next() -> i32 = "bp_ui_next"
+    fn a() -> u64 = "bp_ui_a"
+    fn b() -> u64 = "bp_ui_b"
+    fn len() -> u64 = "bp_ui_len"
+    fn copy(mut out: [u8]) = "bp_ui_copy"
+    fn options(text: [u8]) = "bp_ui_photo_options"
+    fn update(pages: u64, selected: u64, flags: u64, status: [u8]) = "bp_ui_update"
+    fn preview(pdf: [u8]) = "bp_ui_preview"
+    /// 0 clears After, 1 reuses Before, 2 supplies the completed target PDF.
+    fn compare(mode: u64, pdf: [u8]) = "bp_ui_compare"
+    fn image_start(pdf: [u8], index: u64, format: u64) -> u64 = "bp_image_start"
+    fn image_copy(mut dest: [u8]) = "bp_image_copy"
+    fn cancelled() -> i32 = "bp_ui_cancel_pending"
+    fn close() = "bp_ui_close"
+}
+
+/// Copies the path or target text of the current event.
+/// None means it is over 1 MiB, is not UTF-8 or contains NUL.
+/// An empty string is valid and clears the size target.
+pub fn ui_text() -> Option<str> needs { NativeUI } {
+    let n = NativeUI.len()
+    if (n > 1048576) { return .None }
+    if (n == 0) { return .Some("") }
+    let raw = std.bytes.Bytes.zeroed(n)
+    NativeUI.copy(mut raw.slice_mut(0, n))
+    event_text(raw)
+}
+
+/// Shows the document state and status. Call after every action.
+/// Flag bit 0 is can undo, bit 1 can redo and bit 2 can save.
+pub fn ui_update(pages: u64, selected: u64, flags: u64, status: str) needs { NativeUI } {
+    let raw = std.bytes.of_str(status)
+    NativeUI.update(pages, selected, flags, raw.view_of())
+}
+
+priv fn event_text(raw: std.bytes.Bytes) -> Option<str> {
+    let bytes = raw.view_of()
+    for i in 0..bytes.len() {
+        if (bytes[i] == 0) { return .None }
+    }
+    match (try raw.to_str()) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+test "event text keeps spaces and Unicode" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("/tmp/upload copy/été 写真.pdf")
+    assert((event_text(raw) ?? "") == "/tmp/upload copy/été 写真.pdf")
+}
+
+test "event text rejects embedded NUL" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a.pdf")
+    raw.push_byte(0)
+    raw.push_str("b.pdf")
+    assert(event_text(raw) is .None)
+}
+
+test "event text rejects invalid UTF-8" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a")
+    raw.push_byte(255)
+    assert(event_text(raw) is .None)
+}

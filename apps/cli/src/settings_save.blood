@@ -1,0 +1,149 @@
+namespace cli
+
+/// Saves shared prepare options to a new file. The caller watches for cancellation.
+priv fn save_settings(args: [str], json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    let .Some(text) = settings_content(args) else {
+        if unsafe_settings_usage(args, json) { return 4 }
+        return settings_error(json, error_json("invalid_input", "invalid_arguments", ""),
+            "Usage: bloodypdf settings save FILE [--json] PREPARE_OPTIONS...", 3)
+    }
+    let path = args[2].clone()
+    if reports_into(path, json) { return 4 }
+    let bytes = std.bytes.of_str(text)
+    if output.save(path, [], bytes, []) is .Some(reason) {
+        let error = error_json("output_error", reason, path)
+        if reason == "cancelled" { return settings_error(json, error, "Cancelled", 130) }
+        return settings_error(json, error, "$reason $path", 4)
+    }
+    if json { return send_line(settings_saved_json(path, bytes.len()), false, 0) }
+    send_line("Saved settings $path", false, 0)
+}
+
+/// JSON errors use stdout and human errors use stderr.
+priv fn settings_error(json: bool, value: str, message: str, status: u8) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if json { return send_line(value, false, status) }
+    send_line(message, true, status)
+}
+
+/// True when an error report would be written into the named file, including through a hard link.
+priv fn reports_into(path: str, json: bool) -> bool needs { std.sys.Fs } {
+    let .Some(dest) = redirected_file(if json { 1 } else { 2 }) else { return false }
+    if input_identity(path) is .Some(id) { return id == dest }
+    false
+}
+
+/// A malformed command has no reliable destination, so check every possible file operand.
+priv fn unsafe_settings_usage(args: [str], json: bool) -> bool needs { std.sys.Fs } {
+    let i: u64 = 1
+    while i < args.len() {
+        if !args[i].starts_with("--") && reports_into(args[i], json) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Validated file content with its final LF, or `.None` for a usage error.
+priv fn settings_content(args: [str]) -> Option<str> {
+    let .Some(flags) = settings_flags(args) else { return .None }
+    encode_settings(flags.view_of())
+}
+
+/// Removes the report flag and keeps the remaining options in order.
+/// `encode_settings` decides whether those options are valid.
+priv fn settings_flags(args: [str]) -> Option<Vec<str>> {
+    if args.len() < 4 || args[0] != "settings" || args[1] != "save" { return .None }
+    if args[2].is_empty() || args[2].starts_with("-") { return .None }
+    let flags: Vec<str> = []
+    let seen_json = false
+    let i: u64 = 3
+    while i < args.len() {
+        if args[i] == "--json" {
+            if seen_json { return .None }
+            seen_json = true
+            i += 1
+        } else {
+            // Walk whole options so --json cannot separate a flag from its value.
+            let values = bloodypdf.photo_flag_arity(args[i]) ?? 1
+            if args.len() - i <= values { return .None }
+            flags.push(args[i].clone())
+            for n in 0..values {
+                if !is_value(args[i + 1 + n]) { return .None }
+                flags.push(args[i + 1 + n].clone())
+            }
+            i += 1 + values
+        }
+    }
+    if flags.is_empty() { return .None }
+    .Some(flags)
+}
+
+priv fn settings_saved_json(path: str, size: u64) -> str {
+    let out: str = "{\"outcome\":\"saved\",\"path\":"
+    push_quoted(mut out, path)
+    out.push(",\"actual_bytes\":")
+    out.push("$size")
+    out.push("}")
+    out
+}
+
+priv fn settings_flags_are(args: [str], expected: str) -> bool {
+    let .Some(flags) = settings_flags(args) else { return false }
+    std.text.join(flags, "|") == expected
+}
+
+priv fn refuses_settings(args: [str]) -> bool {
+    settings_content(args) is .None
+}
+
+test "settings content keeps option order and ends with LF" {
+    let content = settings_content([
+        "settings", "save", "upload.json", "--streams", "compress",
+        "--target", "2MB", "--quality-floor", "70", "--json",
+    ])
+    let .Some(text) = content else {
+        assert(false)
+        return
+    }
+    assert(text == "{\"version\":1,\"options\":[\"--streams\",\"compress\",\"--target\",\"2MB\",\"--quality-floor\",\"70\"]}\n")
+}
+
+test "settings json flag may appear between options" {
+    let expected = "--grayscale|--target|2MB"
+    assert(settings_flags_are(["settings", "save", "a.json", "--grayscale", "--target", "2MB"], expected))
+    assert(settings_flags_are(["settings", "save", "a.json", "--json", "--grayscale", "--target", "2MB"], expected))
+    assert(settings_flags_are(["settings", "save", "a.json", "--grayscale", "--json", "--target", "2MB"], expected))
+    assert(settings_flags_are(["settings", "save", "a.json", "--grayscale", "--target", "2MB", "--json"], expected))
+}
+
+test "settings json flag cannot repeat or replace a value" {
+    assert(refuses_settings(["settings", "save", "a.json", "--json", "--grayscale", "--json"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--target", "--json", "2MB"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--rotate", "--json", "90"]))
+}
+
+test "settings save needs an ordinary file and an option" {
+    assert(refuses_settings([]))
+    assert(refuses_settings(["settings"]))
+    assert(refuses_settings(["settings", "load", "a.json", "--grayscale"]))
+    assert(refuses_settings(["settings", "save", "a.json"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--json"]))
+    assert(refuses_settings(["settings", "save", "", "--grayscale"]))
+    assert(refuses_settings(["settings", "save", "-", "--grayscale"]))
+    assert(refuses_settings(["settings", "save", "--json", "a.json", "--grayscale"]))
+}
+
+test "settings save rejects invalid and unshared options" {
+    assert(refuses_settings(["settings", "save", "a.json", "--target"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--quality-floor", "101"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--grayscale", "--grayscale"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--output", "o.pdf"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--pages", "2"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--settings", "b.json"]))
+    assert(refuses_settings(["settings", "save", "a.json", "--grayscale", "input.pdf"]))
+}
+
+test "settings saved reply has exact keys and escapes the path" {
+    assert(settings_saved_json("upload.json", 97) == "{\"outcome\":\"saved\",\"path\":\"upload.json\",\"actual_bytes\":97}")
+    assert(settings_saved_json("a\"b.json", 1) == "{\"outcome\":\"saved\",\"path\":\"a\\\"b.json\",\"actual_bytes\":1}")
+}

@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: ["libs/bloodypdf", "libs/revisions", "libs/layers", "libs/reading", "libs/pdfium_text", "libs/output", "apps/cli", "apps/reader", "apps/desktop", "libs/photocodec", "tests/fixtures/photo_consumer"]
+}

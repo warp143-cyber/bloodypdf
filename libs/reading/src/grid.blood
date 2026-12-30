@@ -1,0 +1,245 @@
+namespace reading
+
+// Reads tables whose cells are drawn with lines. Distances are thousandths of a point.
+
+/// Lines this close together count as one, which covers double borders.
+priv const LINE_SNAP: i64 = 3000
+
+/// The pieces of a broken line may be this far apart.
+priv const LINE_GAP: i64 = 6000
+
+/// A line that runs this far past the last crossing line opens one more column or row.
+priv const OPEN_REACH: i64 = 8000
+
+/// Comparisons allowed on one page. Beyond it, the remaining grids are not read.
+priv const GRID_STEPS: u64 = 50000000
+
+/// Cells allowed on one page, for the same reason.
+priv const GRID_CELLS: u64 = 250000
+
+@derive(Copy) priv struct GridLine { pub upright: bool, pub at: i64, pub start: i64, pub end: i64 }
+
+/// Lines that touch each other. `columns` and `rows` hold the sorted cell edges.
+/// `open` means that a side border is missing. `first` identifies the group.
+priv struct Grid {
+    pub lines: Vec<GridLine>,
+    pub columns: Vec<i64>,
+    pub rows: Vec<i64>,
+    pub open: bool,
+    pub first: u64,
+}
+
+/// Returns the tables drawn with lines and marks their words in `taken`.
+/// Smaller grids go first, so a table inside a cell keeps its own words.
+priv fn ruled_tables(items: [Word], rules: [Rect], mut taken: Vec<bool>) -> Vec<PageTable> {
+    let tables: Vec<PageTable> = []
+    let lines = joined_lines(rules)
+    let steps = GRID_STEPS
+    let .Some(roots) = connected_lines(lines.view_of(), mut steps) else { return tables }
+    let spots = word_spots(items)
+    let parts = grids_of(lines.view_of(), mut roots)
+    join_sections(parts.view_of(), spots.view_of(), mut roots, mut steps)
+    let grids = grids_of(lines.view_of(), mut roots)
+    grids.sort_by { a, b => compare_grids(a, b) }
+    let cells = GRID_CELLS
+    for g in 0..grids.len() {
+        if read_grid(items, spots.view_of(), grids[g], taken.view_of(), mut steps, mut cells) is .Some(table) {
+            for m in 0..table.members.len() {
+                taken[table.members[m]] = true
+            }
+            tables.push(table)
+        }
+    }
+    return tables
+}
+
+priv fn compare_grids(a: Grid, b: Grid) -> Ordering {
+    if grid_area(a) != grid_area(b) { return grid_area(a).cmp(grid_area(b)) }
+    return a.first.cmp(b.first)
+}
+
+/// Coordinates are bounded, so the product fits.
+priv fn grid_area(grid: Grid) -> i64 {
+    let width = grid.columns[grid.columns.len() - 1] - grid.columns[0]
+    return width * (grid.rows[grid.rows.len() - 1] - grid.rows[0])
+}
+
+/// Returns horizontal lines and then vertical lines, each sorted by position,
+/// with the pieces of broken lines joined.
+priv fn joined_lines(rules: [Rect]) -> Vec<GridLine> {
+    let flat: Vec<GridLine> = []
+    let upright: Vec<GridLine> = []
+    for i in 0..rules.len() {
+        if grid_line(rules[i]) is .Some(line) {
+            if line.upright { upright.push(line) } else { flat.push(line) }
+        }
+    }
+    let joined: Vec<GridLine> = []
+    join_pieces(mut joined, mut flat)
+    join_pieces(mut joined, mut upright)
+    return joined
+}
+
+priv fn grid_line(rule: Rect) -> Option<GridLine> {
+    let left = bounded_place(rule.left)
+    let right = bounded_place(rule.right)
+    let top = bounded_place(rule.top)
+    let bottom = bounded_place(rule.bottom)
+    if right < left || bottom < top { return .None }
+    if table_min(right - left, bottom - top) > LINE_GAP { return .None }
+    if bottom - top > right - left {
+        return .Some(GridLine { upright: true, at: (left + right) / 2, start: top, end: bottom })
+    }
+    return .Some(GridLine { upright: false, at: (top + bottom) / 2, start: left, end: right })
+}
+
+/// Moves pieces within a point of each other to one position before joining them.
+priv fn join_pieces(mut joined: Vec<GridLine>, mut pieces: Vec<GridLine>) {
+    if pieces.is_empty() { return }
+    pieces.sort_by { a, b => compare_lines(a, b) }
+    let at = pieces[0].at
+    for i in 0..pieces.len() {
+        if pieces[i].at - at > 1000 { at = pieces[i].at }
+        pieces[i].at = at
+    }
+    pieces.sort_by { a, b => compare_lines(a, b) }
+    let line = pieces[0]
+    for i in 1..pieces.len() {
+        if pieces[i].at == line.at && pieces[i].start - line.end <= LINE_GAP {
+            line.end = table_max(line.end, pieces[i].end)
+        } else {
+            joined.push(line)
+            line = pieces[i]
+        }
+    }
+    joined.push(line)
+}
+
+priv fn compare_lines(a: GridLine, b: GridLine) -> Ordering {
+    if a.at != b.at { return a.at.cmp(b.at) }
+    if a.start != b.start { return a.start.cmp(b.start) }
+    return a.end.cmp(b.end)
+}
+
+/// Gives every line the smallest index among the lines it touches, directly or
+/// through others. None means that the page has too many lines to compare.
+priv fn connected_lines(lines: [GridLine], mut steps: u64) -> Option<Vec<u64>> {
+    let roots: Vec<u64> = []
+    let uprights: u64 = 0
+    for i in 0..lines.len() {
+        roots.push(i)
+        if !lines[i].upright { uprights += 1 }
+    }
+    for i in 0..uprights {
+        let flat = lines[i]
+        let k = first_upright(lines, uprights, flat.start - LINE_SNAP)
+        while k < lines.len() && lines[k].at <= flat.end + LINE_SNAP {
+            if steps == 0 { return .None }
+            steps -= 1
+            if lines[k].start - LINE_SNAP <= flat.at && flat.at <= lines[k].end + LINE_SNAP {
+                unite(mut roots, i, k)
+            }
+            k += 1
+        }
+    }
+    return .Some(roots)
+}
+
+/// Finds the first vertical line at or after `place`. They begin at `low`.
+priv fn first_upright(lines: [GridLine], low: u64, place: i64) -> u64 {
+    let from = low
+    let to = lines.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if lines[middle].at < place { from = middle + 1 } else { to = middle }
+    }
+    return from
+}
+
+priv fn root_of(mut roots: Vec<u64>, index: u64) -> u64 {
+    let at = index
+    while roots[at] != at {
+        // Halving the path keeps later searches short.
+        roots[at] = roots[roots[at]]
+        at = roots[at]
+    }
+    return at
+}
+
+priv fn unite(mut roots: Vec<u64>, a: u64, b: u64) {
+    let first = root_of(mut roots, a)
+    let second = root_of(mut roots, b)
+    roots[std.num.max(first, second)] = std.num.min(first, second)
+}
+
+/// Builds one grid for each group of connected lines.
+priv fn grids_of(lines: [GridLine], mut roots: Vec<u64>) -> Vec<Grid> {
+    let count = lines.len()
+    let keys: Vec<u64> = []
+    for i in 0..count {
+        keys.push(root_of(mut roots, i) * count + i)
+    }
+    keys.sort()
+    let grids: Vec<Grid> = []
+    let group: Vec<GridLine> = []
+    for i in 0..count {
+        group.push(lines[keys[i] % count])
+        if i + 1 == count || keys[i + 1] / count != keys[i] / count {
+            grids.push(new_grid(group.view_of(), keys[i] / count))
+            group.clear()
+        }
+    }
+    return grids
+}
+
+/// Measures a non-empty group that keeps the order of `joined_lines`.
+priv fn new_grid(lines: [GridLine], first: u64) -> Grid {
+    let grid = Grid { lines: [], columns: [], rows: [], open: false, first }
+    let across: Vec<i64> = []
+    let down: Vec<i64> = []
+    let left = std.i64.MAX
+    let right = std.i64.MIN
+    let top = std.i64.MAX
+    let bottom = std.i64.MIN
+    for i in 0..lines.len() {
+        let line = lines[i]
+        grid.lines.push(line)
+        if line.upright {
+            across.push(line.at)
+            top = table_min(top, line.start)
+            bottom = table_max(bottom, line.end)
+        } else {
+            down.push(line.at)
+            left = table_min(left, line.start)
+            right = table_max(right, line.end)
+        }
+    }
+    grid.open = runs_before(across.view_of(), left) || runs_after(across.view_of(), right)
+    grid.columns = cell_edges(across.view_of(), left, right)
+    grid.rows = cell_edges(down.view_of(), top, bottom)
+    return grid
+}
+
+priv fn runs_before(places: [i64], low: i64) -> bool {
+    return places.is_empty() || low < places[0] - OPEN_REACH
+}
+
+priv fn runs_after(places: [i64], high: i64) -> bool {
+    return places.is_empty() || high > places[places.len() - 1] + OPEN_REACH
+}
+
+/// Turns sorted line positions into cell edges. Crossing lines that run from
+/// `low` to `high` add an edge where no line closes the grid.
+priv fn cell_edges(places: [i64], low: i64, high: i64) -> Vec<i64> {
+    let edges: Vec<i64> = []
+    if runs_before(places, low) { edges.push(low) }
+    let first: u64 = 0
+    for i in 1..=places.len() {
+        if i == places.len() || places[i] - places[first] > LINE_SNAP {
+            if first < places.len() { edges.push((places[first] + places[i - 1]) / 2) }
+            first = i
+        }
+    }
+    if runs_after(places, high) { edges.push(high) }
+    return edges
+}

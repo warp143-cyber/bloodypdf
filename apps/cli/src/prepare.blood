@@ -1,0 +1,335 @@
+namespace cli
+
+/// One input in command-line order. The library interprets the page list.
+pub struct ArgSource {
+    pub name: str
+    pub selection: Option<str>
+    pub view: bloodypdf.PageView = bloodypdf.PageView {}
+}
+
+/// `output` is a file for prepare and a directory for split.
+/// `before` is set only for split and holds the first page of every part after the first.
+pub struct Options {
+    pub inputs: Vec<ArgSource>
+    pub output: str
+    pub limit: Option<u64>
+    pub floor: u32
+    pub edge: Option<u32>
+    pub before: Option<Vec<u64>>
+    pub photo: bloodypdf.PhotoFlags = bloodypdf.PhotoFlags {}
+    /// Set only for prepare. `.None` means the flag was not given.
+    pub streams: Option<bloodypdf.StreamMode> = .None
+    pub json: bool
+}
+
+/// Parses `prepare` or `split` arguments. Any usage error returns `.None`.
+pub fn parse_args(args: [str]) -> Option<Options> {
+    if args.is_empty() { return .None }
+    let splitting = args[0] == "split"
+    if !splitting && args[0] != "prepare" { return .None }
+
+    // An empty output and a zero floor mean "not given" until the end.
+    let options = Options {
+        inputs: [],
+        output: "",
+        limit: .None,
+        floor: 0,
+        edge: .None,
+        before: .None,
+        json: false,
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let used = read_argument(mut options, args, i, splitting)
+        if used == 0 { return .None }
+        i += used
+    }
+
+    if options.inputs.is_empty() || options.output.is_empty() { return .None }
+    if splitting && (options.inputs.len() != 1 || options.before is .None) { return .None }
+    if options.floor == 0 { options.floor = 55 }
+    return .Some(options)
+}
+
+/// Returns how many arguments were consumed, or zero for a usage error.
+priv fn read_argument(mut options: Options, args: [str], i: u64, splitting: bool) -> u64 {
+    let left = args.len() - i
+    if args[i] == "--json" {
+        if options.json { return 0 }
+        options.json = true
+        return 1
+    }
+    if is_page_flag(args[i]) {
+        if splitting { return 0 }
+        return read_paged_source(mut options, args, i)
+    }
+    if !splitting {
+        if bloodypdf.photo_flag_arity(args[i]) is .Some(n) {
+            if left <= n { return 0 }
+            let value = if n == 0 { "" } else { args[i + 1].clone() }
+            if !bloodypdf.set_photo_flag(mut options.photo, args[i], value) { return 0 }
+            return 1 + n
+        }
+    }
+    if args[i].starts_with("-") && args[i] != "-" {
+        if left < 2 || !is_value(args[i + 1]) { return 0 }
+        let accepted = if splitting {
+            set_split(mut options, args[i], args[i + 1])
+        } else {
+            set_prepare(mut options, args[i], args[i + 1])
+        }
+        if !accepted { return 0 }
+        return 2
+    }
+    if !add_source(mut options, args[i], .None, bloodypdf.PageView {}, splitting) { return 0 }
+    return 1
+}
+
+priv fn is_value(text: str) -> bool {
+    return !text.is_empty() && !text.starts_with("--")
+}
+
+/// `-` names stdin, which only prepare accepts and only once.
+priv fn add_source(
+    mut options: Options,
+    name: str,
+    move selection: Option<str>,
+    view: bloodypdf.PageView,
+    splitting: bool,
+) -> bool {
+    if name == "-" {
+        if splitting || has_stdin(options) { return false }
+    } else if name.is_empty() || name.starts_with("-") {
+        return false
+    }
+    options.inputs.push(ArgSource { name: name.clone(), selection: selection, view })
+    return true
+}
+
+priv fn has_stdin(options: Options) -> bool {
+    for i in 0..options.inputs.len() {
+        if options.inputs[i].name == "-" { return true }
+    }
+    return false
+}
+
+/// Finds a literal `--output -` pair in a prepare command, even a malformed one.
+/// Callers use it to keep usage errors off a stdout reserved for PDF bytes.
+priv fn requests_binary(args: [str]) -> bool {
+    if args.is_empty() || args[0] != "prepare" { return false }
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        if args[i] == "--output" && args[i + 1] == "-" { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Unknown and repeated flags both fall through to false.
+priv fn set_split(mut options: Options, flag: str, value: str) -> bool {
+    if flag == "--output-dir" && options.output.is_empty() {
+        options.output = value.clone()
+        return true
+    }
+    if flag == "--before" && options.before is .None {
+        options.before = parse_positions(value)
+        return options.before.is_some()
+    }
+    return false
+}
+
+/// Unknown and repeated flags both fall through to false.
+priv fn set_prepare(mut options: Options, flag: str, value: str) -> bool {
+    if flag == "--output" && options.output.is_empty() {
+        options.output = value.clone()
+        return true
+    }
+    if flag == "--target" && options.limit is .None {
+        options.limit = bloodypdf.parse_limit(value)
+        return options.limit.is_some()
+    }
+    if flag == "--quality-floor" && options.floor == 0 {
+        let .Some(floor) = parse_bounded(value, 100) else { return false }
+        options.floor = floor.to_u32()
+        return true
+    }
+    if flag == "--max-edge" && options.edge is .None {
+        let .Some(edge) = parse_bounded(value, 100000) else { return false }
+        options.edge = .Some(edge.to_u32())
+        return true
+    }
+    if flag == "--streams" && options.streams is .None {
+        options.streams = parse_stream_mode(value)
+        return options.streams.is_some()
+    }
+    return false
+}
+
+priv fn parse_stream_mode(text: str) -> Option<bloodypdf.StreamMode> {
+    if text == "keep" { return .Some(.Keep) }
+    if text == "compress" { return .Some(.Compress) }
+    return .None
+}
+
+/// Accepts plain decimal digits from 1 to `high`, which must be at least 9.
+priv fn parse_bounded(text: str, high: u64) -> Option<u64> {
+    let value: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { return .None }
+        let digit = (text.byte(i) - 48).to_u64()
+        if value > (high - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    if value == 0 { return .None }
+    return .Some(value)
+}
+
+priv fn selects(source: ArgSource, name: str, pages: str) -> bool {
+    if source.name != name { return false }
+    if source.selection is .Some(actual) { return actual == pages }
+    return pages.is_empty()
+}
+
+priv fn rejects(args: [str]) -> bool {
+    return parse_args(args) is .None
+}
+
+test "prepare keeps source order and selections" {
+    let parsed = parse_args([
+        "prepare", "photo A.jpg", "--pages", "2", "statement.pdf", "B.png",
+        "--pages", "5", "statement.pdf", "C.jpg", "--target", "2MB",
+        "--output", "upload copy.pdf", "--json",
+    ])
+    let .Some(options) = parsed else {
+        assert(false)
+        return
+    }
+    assert(options.inputs.len() == 5)
+    assert(selects(options.inputs[0], "photo A.jpg", ""))
+    assert(selects(options.inputs[1], "statement.pdf", "2"))
+    assert(selects(options.inputs[2], "B.png", ""))
+    assert(selects(options.inputs[3], "statement.pdf", "5"))
+    assert(selects(options.inputs[4], "C.jpg", ""))
+    assert(options.output == "upload copy.pdf" && (options.limit ?? 0) == 2000000)
+    assert(options.floor == 55 && options.edge is .None)
+    assert(options.before is .None && options.json)
+}
+
+test "prepare reads repeated pages and bounds" {
+    let parsed = parse_args([
+        "prepare", "--pages", "2,1,2", "a.pdf", "--quality-floor", "70",
+        "--max-edge", "600", "--output", "out.pdf",
+    ])
+    let .Some(options) = parsed else {
+        assert(false)
+        return
+    }
+    assert(selects(options.inputs[0], "a.pdf", "2,1,2"))
+    assert(options.floor == 70 && (options.edge ?? 0) == 600)
+    assert(options.limit is .None && !options.json)
+}
+
+test "split reads position and directory" {
+    let parsed = parse_args(["split", "merged.pdf", "--before", "3", "--output-dir", "parts"])
+    let .Some(options) = parsed else {
+        assert(false)
+        return
+    }
+    assert(selects(options.inputs[0], "merged.pdf", ""))
+    assert((options.before ?? []) == [3] && options.output == "parts")
+    assert(rejects(["split", "a.pdf", "b.pdf", "--before", "3", "--output-dir", "parts"]))
+    assert(rejects(["split", "a.pdf", "--output-dir", "parts"]))
+    assert(rejects(["split", "a.pdf", "--before", "0", "--output-dir", "parts"]))
+}
+
+/// Stream mode of a valid command, or `.None` when it is absent or rejected.
+priv fn streams_of(args: [str]) -> Option<bloodypdf.StreamMode> {
+    let .Some(options) = parse_args(args) else { return .None }
+    return options.streams
+}
+
+test "prepare reads the stream mode" {
+    assert(streams_of(["prepare", "a.pdf", "--streams", "keep", "--output", "o.pdf"]) == .Some(.Keep))
+    assert(streams_of(["prepare", "--streams", "compress", "a.pdf", "--output", "o.pdf"]) == .Some(.Compress))
+    assert(!rejects(["prepare", "a.pdf", "--output", "o.pdf"]))
+    assert(streams_of(["prepare", "a.pdf", "--output", "o.pdf"]) is .None)
+}
+
+test "invalid stream modes are rejected" {
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams"]))
+    assert(rejects(["prepare", "a.pdf", "--streams", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams", "--json"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams", ""]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams", "Keep"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams", "auto"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams", "keep", "--streams", "keep"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--streams", "keep", "--streams", "compress"]))
+}
+
+test "split rejects the stream mode" {
+    assert(!rejects(["split", "a.pdf", "--before", "3", "--output-dir", "parts"]))
+    assert(rejects(["split", "a.pdf", "--before", "3", "--output-dir", "parts", "--streams", "keep"]))
+    assert(rejects(["split", "a.pdf", "--before", "3", "--output-dir", "parts", "--streams", "compress"]))
+}
+
+test "prepare accepts stdin once" {
+    let parsed = parse_args(["prepare", "a.pdf", "-", "./-", "--output", "o.pdf"])
+    let .Some(options) = parsed else {
+        assert(false)
+        return
+    }
+    assert(options.inputs.len() == 3)
+    assert(selects(options.inputs[1], "-", ""))
+    assert(selects(options.inputs[2], "./-", ""))
+
+    let paged = parse_args(["prepare", "--pages", "2-5", "-", "--output", "-", "--json"])
+    let .Some(selected) = paged else {
+        assert(false)
+        return
+    }
+    assert(selected.inputs.len() == 1 && selects(selected.inputs[0], "-", "2-5"))
+    assert(selected.output == "-" && selected.json)
+}
+
+test "repeated stdin and split stdin are rejected" {
+    assert(rejects(["prepare", "-", "-", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "-", "--pages", "1", "-", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "--pages", "1", "-", "--pages", "2", "-", "--output", "-"]))
+    assert(rejects(["prepare", "--output", "-"]))
+    assert(rejects(["prepare", "-x", "--output", "o.pdf"]))
+    assert(rejects(["split", "-", "--before", "3", "--output-dir", "parts"]))
+}
+
+test "binary output is found in valid and malformed prepare commands" {
+    assert(!rejects(["prepare", "a.pdf", "--output", "-"]))
+    assert(requests_binary(["prepare", "a.pdf", "--output", "-"]))
+    assert(requests_binary(["prepare", "-", "-", "--output", "-", "--json"]))
+    assert(requests_binary(["prepare", "--output", "-", "--unknown"]))
+    assert(requests_binary(["prepare", "a.pdf", "--output", "o.pdf", "--output", "-"]))
+}
+
+test "other commands and destinations do not request binary output" {
+    assert(!requests_binary([]) && !requests_binary(["prepare"]))
+    assert(!requests_binary(["prepare", "-", "--output"]))
+    assert(!requests_binary(["prepare", "-", "--output", "o.pdf"]))
+    assert(!requests_binary(["prepare", "a.pdf", "--output", "./-"]))
+    assert(!requests_binary(["prepare", "a.pdf", "--output-dir", "-"]))
+    assert(rejects(["prepare", "a.pdf", "--output-dir", "-"]))
+    assert(!requests_binary(["split", "a.pdf", "--before", "3", "--output-dir", "-"]))
+    assert(!rejects(["split", "a.pdf", "--before", "3", "--output-dir", "-"]))
+    assert(!requests_binary(["split", "a.pdf", "--output", "-"]))
+}
+
+test "usage errors are rejected" {
+    assert(rejects([]) && rejects(["merge", "a.pdf", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "a.pdf"]) && rejects(["prepare", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "--json"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--output", "p.pdf"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--json", "--json"]))
+    assert(!rejects(["prepare", "a.pdf", "--output", "o.pdf", "--paper", "A4"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--paper", "A0"]))
+    assert(rejects(["prepare", "--pages", "2", "--json", "a.pdf", "--output", "o.pdf"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--quality-floor", "101"]))
+    assert(rejects(["prepare", "a.pdf", "--output", "o.pdf", "--max-edge", "100001"]))
+}

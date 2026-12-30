@@ -1,0 +1,162 @@
+namespace bloodypdf
+
+/// Appends the selected one-based pages in the requested order, repeats included.
+/// The whole selection is resolved before anything is written.
+pub fn append_pdf(mut writer: pdf.Writer, data: [u8], selection: Option<str>) -> u64 fails { pdf.Error } {
+    return try {
+        append_view(mut writer, data, selection, PageView {})?
+    } catch {
+        PageFault.UnreadableSelection => fail .InvalidPageRange { msg: "unreadable page selection" }
+        PageFault.CropOutside => fail .InvalidPageRange { msg: "crop outside the page" }
+        error => fail error
+    }
+}
+
+/// Appends pages with their own turn and crop, outside any merge plan.
+priv fn append_view(
+    mut writer: pdf.Writer,
+    data: [u8],
+    selection: Option<str>,
+    view: PageView,
+) -> u64 fails { pdf.Error, PageFault } {
+    let plan = new_merge_plan()
+    return append_selected(mut writer, data, selection, mut plan, 0, .None, view)?
+}
+
+/// Splits the whole document so that page `before` starts the second part.
+/// `source.selection` is not applied. Bytes are returned only when both parts are ready.
+pub fn split(source: Source, before: u64) -> SplitResult {
+    let warnings: Vec<str> = []
+    return split_with_warnings(source, before, mut warnings)
+}
+
+/// Like split, appending document warnings only after both parts are ready.
+pub fn split_with_warnings(source: Source, before: u64, mut warnings: Vec<str>) -> SplitResult {
+    return match (try split_parts(source.bytes.view_of(), before, mut warnings)) {
+        .Ok(parts) => parts,
+        .Err(error) => SplitResult.InvalidInput { reason: input_reason(error), path: source.name.clone() },
+    }
+}
+
+priv fn append_selected(
+    mut writer: pdf.Writer,
+    data: [u8],
+    selection: Option<str>,
+    mut plan: MergePlan,
+    offset: u64,
+    source: Option<u64>,
+    view: PageView,
+) -> u64 fails { pdf.Error, PageFault } {
+    let spec = selection.clone() ?? "1-"
+    if spec.trim().is_empty() { fail PageFault.UnreadableSelection }
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let selected = select_pages(spec, pages.len())?
+    let scan = inventory_scan(move doc)
+    include_layers(data, mut scan.doc, mut plan.layers)?
+    if source is .Some(index) {
+        record_document(mut plan, data, mut scan, pages.view_of(), selected.view_of(), offset, index)?
+    } else if plan.layers.states.len() > 0 {
+        fail .Unsupported { what: "use prepare for layered documents" }
+    }
+    if has_view(view) { set_page_views(data, mut scan.doc, mut pages, selected.view_of(), view)? }
+    let start = writer.out.len()
+    pdf.append_doc_pages(mut writer, data, mut scan.doc, pages.view_of(), selected.view_of())?
+    capture_layers(mut plan.layers, start, writer.out.len())?
+    return selected.len()
+}
+
+priv fn split_parts(data: [u8], before: u64, mut warnings: Vec<str>) -> SplitResult fails { pdf.Error } {
+    if before < 2 {
+        fail .InvalidPageRange { msg: "split must leave a page in the first part" }
+    }
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let page_count = pages.len()
+    if before > page_count {
+        fail .InvalidPageRange { msg: "split position is past the last page" }
+    }
+    let found = inventory(data)?
+    let losses = PartLosses { removed_links: 0, missing_labels: false }
+    let layers = empty_layers()
+    include_layers(data, mut doc, mut layers)?
+    let left = Chapter { title: "", first: 1, last: before - 1 }
+    let right = Chapter { title: "", first: before, last: page_count }
+    let first = write_preserved(data, mut doc, pages.view_of(), left, mut losses, layers)?
+    let second = write_preserved(data, mut doc, pages.view_of(), right, mut losses, layers)?
+    let notices = loss_warnings(found, losses)
+    layer_notices(mut notices, layers)
+    for i in 0..notices.len() {
+        warnings.push(notices[i].clone())
+    }
+    return SplitResult.Parts { first, second, page_count }
+}
+
+test "numeric split preserves labels without inventing bookmarks" {
+    let data = marked_book("/PageLabels << /Nums [0 << /S /D >>] >>", [])
+    let source = Source { name: "test.pdf", bytes: move data }
+    let warnings: Vec<str> = ["earlier"]
+    let result = split_with_warnings(source, 2, mut warnings)
+    let .Parts { first, second, .. } = result else {
+        assert(false)
+        return
+    }
+    assert(inventory(first.view_of())?.labels)
+    assert(inventory(second.view_of())?.labels)
+    assert(warnings.len() == 1 && warnings[0] == "earlier")
+    let _ = split_with_warnings(source, 0, mut warnings)
+    assert(warnings.len() == 1)
+}
+
+priv fn write_part(data: [u8], spec: str) -> Vec<u8> fails { pdf.Error } {
+    let w = pdf.Writer.new(4096)
+    let _ = append_pdf(mut w, data, .Some(spec.clone()))?
+    pdf.finish_pdf(mut w)?
+    return w.out.into_vec()
+}
+
+priv fn input_reason(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidPageRange { .. } => "page_missing",
+        _ => "unsupported_pdf",
+    }
+}
+
+priv fn split_reason(text: str, before: u64) -> str {
+    let source = Source { name: "input.pdf", bytes: std.bytes.of_str(text) }
+    return match (split(source, before)) {
+        .Parts { .. } => "parts",
+        .InvalidInput { reason, path } => "$reason $path",
+    }
+}
+
+test "test split names reason and source" {
+    assert(split_reason("not a pdf", 2) == "unsupported_pdf input.pdf")
+    assert(split_reason("trailer << /Encrypt 5 0 R >>", 2) == "unsupported_pdf input.pdf")
+    assert(split_reason("not a pdf", 0) == "page_missing input.pdf")
+    assert(split_reason("not a pdf", 1) == "page_missing input.pdf")
+}
+
+test "selection keeps order and repeats" {
+    let selected = pdf.parse_page_spec("2,1,2", 2)?
+    assert(selected.len() == 3)
+    assert(selected[0] == selected[2])
+    assert(selected[0] > selected[1])
+}
+
+test "test missing page is page missing" {
+    let reason = match (try pdf.parse_page_spec("3", 2)) {
+        .Ok(_) => "selected",
+        .Err(error) => input_reason(error),
+    }
+    assert(reason == "page_missing")
+}
+
+test "test append rejects empty selection" {
+    let w = pdf.Writer.new(64)
+    let reason = match (try append_pdf(mut w, std.bytes.of_str("not a pdf").view_of(), .Some(" "))) {
+        .Ok(_) => "appended",
+        .Err(error) => input_reason(error),
+    }
+    assert(reason == "page_missing")
+}

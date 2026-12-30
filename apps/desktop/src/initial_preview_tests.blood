@@ -1,0 +1,148 @@
+namespace desktop
+
+priv fn initial_preview_add(mut doc: Document, name: str, move bytes: Vec<u8>, converted_photo: bool, mut initial: Vec<u8>) -> Option<str> {
+    let length = bytes.len()
+    add_decoded(mut doc, name, move bytes, converted_photo, length, mut initial)
+}
+
+priv fn initial_preview_same(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] { return false }
+    }
+    true
+}
+
+/// The first PDF or unconverted photo must give the exact bytes that a separate
+/// prepare would give, and must leave the original, page order and undo as they
+/// were without reuse.
+priv fn initial_preview_matches(name: str, move bytes: Vec<u8>, count: u64) {
+    let doc = new_document()
+    let initial: Vec<u8> = Vec.new()
+    let original = bytes.slice(0, bytes.len())
+    let reason = initial_preview_add(mut doc, name, move bytes, false, mut initial)
+    assert(reason is .None)
+    let result = document_prepare(doc, .None)
+    assert(ready_pages(result) == count)
+    let expected = ready_bytes(result)
+    assert(expected.len() > 0)
+    assert(initial_preview_same(initial.view_of(), expected.view_of()))
+    assert(doc.sources.len() == 1 && doc.lengths[0] == original.len())
+    assert(!doc.sources[0].converted_photo)
+    assert(initial_preview_same(doc.sources[0].bytes.view_of(), original.view_of()))
+    let order = history_order(doc.history)
+    assert(order.len() == count && doc.pages.len() == count)
+    for i in 0..order.len() { assert(order[i] == i) }
+    assert(!can_undo(doc.history))
+}
+
+/// A successful first import under explicit settings must not be reused.
+priv fn initial_preview_skips_layout(name: str, move bytes: Vec<u8>, options: str) {
+    let doc = new_document()
+    doc.history.photo_options = options.clone()
+    let initial: Vec<u8> = Vec.new()
+    let reason = initial_preview_add(mut doc, name, move bytes, false, mut initial)
+    assert(reason is .None)
+    assert(initial.len() == 0)
+    assert(doc.sources.len() == 1 && doc.history.photo_options == options)
+}
+
+test "initial preview matches a separate prepare for one page" {
+    initial_preview_matches("first.pdf", sample_pdf(1), 1)
+}
+
+test "initial preview matches a separate prepare for 200 pages" {
+    initial_preview_matches("first.pdf", sample_pdf(200), 200)
+}
+
+test "initial preview stays empty for malformed input and then recovers" {
+    let doc = new_document()
+    let initial: Vec<u8> = Vec.new()
+    let text = std.bytes.of_str("not a document")
+    let refused = initial_preview_add(mut doc, "notes.txt", move text, false, mut initial)
+    assert((refused ?? "") == "decode_failed")
+    assert(initial.len() == 0)
+    let broken = std.bytes.of_str("%PDF-1.4\nnot a document")
+    let malformed = initial_preview_add(mut doc, "broken.pdf", move broken, false, mut initial)
+    assert(malformed is .Some(_))
+    assert(initial.len() == 0)
+    assert(doc.sources.len() == 0 && doc.pages.len() == 0 && doc.lengths.len() == 0)
+    // A failed import adds no source, so the next PDF is still the first one.
+    let valid = sample_pdf(1)
+    let added = initial_preview_add(mut doc, "valid.pdf", move valid, false, mut initial)
+    assert(added is .None)
+    let expected = ready_bytes(document_prepare(doc, .None))
+    assert(expected.len() > 0)
+    assert(initial_preview_same(initial.view_of(), expected.view_of()))
+}
+
+test "initial preview matches a separate prepare for an unconverted PNG" {
+    initial_preview_matches("photo.png", sample_png(), 1)
+}
+
+test "initial preview stays empty for a truncated PNG" {
+    let doc = new_document()
+    let initial: Vec<u8> = Vec.new()
+    // The signature is intact, but the header chunk is cut short.
+    let bytes = sample_png().slice(0, 20)
+    let reason = initial_preview_add(mut doc, "broken.png", move bytes, false, mut initial)
+    assert(reason is .Some(_))
+    assert(initial.len() == 0)
+    assert(doc.sources.len() == 0 && doc.pages.len() == 0 && doc.lengths.len() == 0)
+}
+
+test "initial preview stays empty for converted input" {
+    let doc = new_document()
+    let initial: Vec<u8> = Vec.new()
+    let bytes = sample_png()
+    let reason = initial_preview_add(mut doc, "photo.heic", move bytes, true, mut initial)
+    assert(reason is .None)
+    assert(initial.len() == 0 && doc.sources[0].converted_photo)
+    // The converted flag alone also prevents reuse, whatever the signature is.
+    let flagged = new_document()
+    let pdf_bytes = sample_pdf(1)
+    let accepted = initial_preview_add(mut flagged, "flagged.pdf", move pdf_bytes, true, mut initial)
+    assert(accepted is .None)
+    assert(initial.len() == 0)
+}
+
+test "initial preview stays empty after an existing source" {
+    let doc = new_document()
+    assert(add_sample(mut doc, "A.pdf", 1))
+    let initial: Vec<u8> = Vec.new()
+    let bytes = sample_pdf(2)
+    let reason = initial_preview_add(mut doc, "B.pdf", move bytes, false, mut initial)
+    assert(reason is .None)
+    assert(initial.len() == 0)
+    assert(doc.sources.len() == 2 && history_order(doc.history).len() == 3)
+}
+
+test "initial preview stays empty when the existing source was deleted" {
+    let doc = new_document()
+    assert(add_sample(mut doc, "A.pdf", 1))
+    assert(history_delete(mut doc.history, 0))
+    let initial: Vec<u8> = Vec.new()
+    let bytes = sample_pdf(1)
+    let reason = initial_preview_add(mut doc, "B.pdf", move bytes, false, mut initial)
+    assert(reason is .None)
+    assert(initial.len() == 0)
+    assert(doc.sources.len() == 2 && history_order(doc.history).len() == 1)
+}
+
+test "initial preview stays empty for explicit layout" {
+    initial_preview_skips_layout("first.pdf", sample_pdf(1), "--per-sheet\t2")
+    initial_preview_skips_layout("first.pdf", sample_pdf(1), "--paper\tA4")
+    initial_preview_skips_layout("photo.png", sample_png(), "--per-sheet\t2")
+    initial_preview_skips_layout("photo.png", sample_png(), "--paper\tA4")
+}
+
+test "initial preview stays empty when the layout is invalid" {
+    let doc = new_document()
+    doc.history.photo_options = "invalid"
+    let initial: Vec<u8> = Vec.new()
+    let bytes = sample_pdf(1)
+    let reason = initial_preview_add(mut doc, "first.pdf", move bytes, false, mut initial)
+    assert((reason ?? "") == "invalid_layout")
+    assert(initial.len() == 0)
+    assert(doc.sources.len() == 0 && doc.pages.len() == 0)
+}

@@ -1,0 +1,130 @@
+namespace layers
+
+/// Most dictionary entries, array items and references examined in one file.
+priv const MAX_LAYER_WORK: u64 = 20000000
+
+/// Most decoded name and string bytes held for one file.
+priv const MAX_LAYER_POOL: u64 = 67108864
+
+/// Longest accepted chain of references that lead to other references.
+priv const MAX_LAYER_HOPS: u64 = 64
+
+/// A parsed file and the work already spent on it.
+priv struct Source {
+    priv doc: pdf.Doc,
+    priv work: u64,
+}
+
+/// An indirect object of the file.
+@derive(Copy)
+priv struct Owner {
+    priv number: u32,
+    priv root: pdf.ObjId,
+}
+
+/// A resolved value and the indirect object whose bytes contain it.
+/// Changing the value means writing that object again.
+@derive(Copy)
+priv struct Place {
+    priv id: pdf.ObjId,
+    priv owner: Owner,
+}
+
+/// Counts work, so that shared or repeated values cannot make reading endless.
+priv fn charge(mut source: Source, amount: u64) fails { pdf.Error } {
+    source.work += amount
+    if source.work > MAX_LAYER_WORK || source.doc.arena.pool().len() > MAX_LAYER_POOL {
+        fail .LimitExceeded { what: "layer work" }
+    }
+}
+
+/// Follows references. Null and missing objects are absent, as in every viewer.
+/// Like PDFium this ignores generations. Otherwise a wrong one would leave a
+/// layer unmarked that PDFium still finds.
+priv fn follow(data: [u8], mut source: Source, id: pdf.ObjId, owner: Owner) -> Option<Place> fails { pdf.Error } {
+    let place = Place { id, owner }
+    for _ in 0..MAX_LAYER_HOPS {
+        charge(mut source, 1)?
+        let value = pdf.arena_get(source.doc.arena, place.id)
+        if value is .Null { return .None }
+        let .Ref { num, .. } = value else { return .Some(place) }
+        let root = pdf.get_obj(data, mut source.doc, num)?
+        place = Place { id: root, owner: Owner { number: num, root } }
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Reads one entry of a dictionary or stream. Other values have no entries.
+/// The last of repeated keys counts, as in PDFium and MuPDF.
+priv fn lookup(data: [u8], mut source: Source, place: Place, key: str) -> Option<Place> fails { pdf.Error } {
+    let dict = match (pdf.arena_get(source.doc.arena, place.id)) {
+        .Stream { dict, .. } => dict,
+        _ => place.id,
+    }
+    let .Dict { start, len } = pdf.arena_get(source.doc.arena, dict) else { return .None }
+    charge(mut source, len.to_u64())?
+    let name = std.bytes.of_str(key)
+    let found: Option<pdf.ObjId> = .None
+    for i in 0..len.to_u64() {
+        let entry = source.doc.arena.entries()[start.to_u64() + i]
+        if span_is(data, source.doc, entry.key, name.view_of()) { found = .Some(entry.val) }
+    }
+    let .Some(id) = found else { return .None }
+    return follow(data, mut source, id, place.owner)?
+}
+
+/// Lists the unresolved values of an array or dictionary.
+priv fn values(mut source: Source, place: Place) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let found: Vec<pdf.ObjId> = []
+    match (pdf.arena_get(source.doc.arena, place.id)) {
+        .Array { start, len } => {
+            charge(mut source, len.to_u64())?
+            for i in 0..len.to_u64() { found.push(source.doc.arena.items()[start.to_u64() + i]) }
+        }
+        .Dict { start, len } => {
+            charge(mut source, len.to_u64())?
+            for i in 0..len.to_u64() { found.push(source.doc.arena.entries()[start.to_u64() + i].val) }
+        }
+        _ => { fail .Unsupported { what: "layer list" } }
+    }
+    return found
+}
+
+/// Resolves every item of an array. An absent array is empty.
+priv fn members(data: [u8], mut source: Source, list: Option<Place>) -> Vec<Place> fails { pdf.Error } {
+    let found: Vec<Place> = []
+    let .Some(array) = list else { return found }
+    if !is_array(source, array) { fail .Unsupported { what: "layer list" } }
+    for id in values(mut source, array)? {
+        if follow(data, mut source, id, array.owner)? is .Some(place) { found.push(place) }
+    }
+    return found
+}
+
+priv fn is_array(source: Source, place: Place) -> bool {
+    return pdf.arena_get(source.doc.arena, place.id) is .Array { .. }
+}
+
+priv fn is_dict(source: Source, place: Place) -> bool {
+    return pdf.arena_get(source.doc.arena, place.id) is .Dict { .. }
+}
+
+/// Compares a name. Viewers also accept a string where a name belongs.
+priv fn is_word(data: [u8], source: Source, place: Place, word: str) -> bool {
+    let name = std.bytes.of_str(word)
+    return match (pdf.arena_get(source.doc.arena, place.id)) {
+        .Name(span) => span_is(data, source.doc, span, name.view_of()),
+        .Str(span) => span_is(data, source.doc, span, name.view_of()),
+        _ => false,
+    }
+}
+
+priv fn span_is(data: [u8], doc: pdf.Doc, span: pdf.ByteSpan, text: [u8]) -> bool {
+    return pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), span, text)
+}
+
+/// Returns the number of a value that is a whole indirect object.
+priv fn number_of(place: Place) -> Option<u32> {
+    if place.id == place.owner.root { return .Some(place.owner.number) }
+    return .None
+}

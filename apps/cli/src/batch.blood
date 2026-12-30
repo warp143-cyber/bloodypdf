@@ -1,0 +1,216 @@
+namespace cli
+
+@derive(Copy)
+priv enum BatchFormat { JsonLines, Json, Csv }
+priv struct BatchSpec {
+    base: Options
+    recursive: bool
+    jobs: u64
+    format: BatchFormat
+}
+priv struct BatchItem {
+    name: str
+    problem: Option<str> = .None
+    size: u64 = 0
+}
+priv struct BatchRow {
+    index: u64
+    input: str
+    output: str
+    outcome: str
+    reason: str = ""
+    pages: Option<u64> = .None
+    actual: Option<u64> = .None
+    limit: Option<u64> = .None
+    warnings: Vec<str> = []
+}
+
+priv enum BatchWork {
+    Job(bloodypdf.Job)
+    Rejected(str)
+}
+
+/// One independent result per input. Use the library directly, with no shared writer or file I/O.
+priv fn compute_batch(work: BatchWork) -> bloodypdf.Result {
+    match work {
+        .Job(job) => bloodypdf.prepare(job)
+        .Rejected(reason) => .InvalidInput { reason: reason.clone(), path: "" }
+    }
+}
+
+priv fn batch_window(work: [BatchWork]) -> Vec<bloodypdf.Result> needs { std.tasks.Tasks } {
+    if work.len() == 1 { return [compute_batch(work[0])] }
+    std.tasks.par_map(work, |item: BatchWork| -> bloodypdf.Result { compute_batch(item) })
+}
+
+test "batch task pool preserves rejection order" {
+    let work: Vec<BatchWork> = [.Rejected("first"), .Rejected("second"), .Rejected("third")]
+    provide { std.tasks.PoolTasks } {
+        let results = batch_window(work.view_of())
+        assert(results.len() == 3)
+        for i in 0..results.len() {
+            let .InvalidInput { reason, .. } = results[i] else {
+                assert(false)
+                continue
+            }
+            assert(reason == ["first", "second", "third"][i])
+        }
+    }
+}
+
+
+/// Keep a single large input possible without multiplying its budget by the worker count.
+priv const BATCH_WINDOW_BYTES: u64 = 67108864
+
+priv fn batch_room(items: [BatchItem], start: u64, jobs: u64) -> u64 {
+    let count: u64 = 0
+    let left = BATCH_WINDOW_BYTES
+    while start + count < items.len() && count < jobs {
+        let size = items[start + count].size
+        if size > left { break }
+        left -= size
+        count += 1
+    }
+    if count == 0 { 1 } else { count }
+}
+
+priv fn batch_path(dir: str, index: u64) -> str {
+    let number = "$index"
+    let leaf = "000000"[number.len()..6].clone()
+    leaf.push(number)
+    leaf.push(".pdf")
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
+}
+
+priv fn save_batch_item(mut row: BatchRow, result: bloodypdf.Result) -> u8
+    needs { std.sys.Fs, output.Publication, output.CancelGate } {
+    match result {
+        .Ready { bytes, page_count, limit_bytes, warnings } => {
+            if output.save(row.output, [], bytes, []) is .Some(reason) {
+                if reason == "cancelled" { return 130 }
+                row.outcome = "output_error"
+                row.reason = reason.clone()
+                return 4
+            }
+            row.outcome = "saved"
+            row.actual = .Some(bytes.len())
+            row.pages = .Some(page_count)
+            row.limit = limit_bytes
+            row.warnings = warnings.clone()
+            0
+        }
+        .LimitMissed { actual_bytes, limit_bytes } => {
+            row.outcome = "limit_missed"
+            row.actual = .Some(actual_bytes)
+            row.limit = .Some(limit_bytes)
+            2
+        }
+        .InvalidInput { reason, .. } => {
+            row.outcome = "invalid_input"
+            row.reason = reason.clone()
+            3
+        }
+    }
+}
+
+priv fn report_batch_item(row: BatchRow, format: BatchFormat, count: u64) -> str {
+    match format {
+        .JsonLines => batch_json(row)
+        .Csv => batch_csv(row)
+        .Json => {
+            let text = if row.index == 1 { "[" } else { "," }
+            text.push(batch_json(row))
+            if row.index == count { text.push("]") }
+            text
+        }
+    }
+}
+
+priv fn run_batch(spec: BatchSpec, items: [BatchItem], mut reported: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder, std.tasks.Tasks } {
+    let code: u8 = 0
+    if spec.format is .Csv {
+        let header = send_line(batch_header(), false, 0)
+        if header != 0 { return header }
+    }
+    let start: u64 = 0
+    while start < items.len() {
+        let n = batch_room(items, start, spec.jobs)
+        let work: Vec<BatchWork> = Vec.new()
+        let held: u64 = 0
+        for offset in 0..n {
+            if output.CancelGate.cancelled() { return 130 }
+            let next = load_batch(items[start + offset], spec.base)
+            if next is .Job(job) { held += job.sources[0].bytes.len() }
+            work.push(move next)
+            // A converted photo may expand. Stop admitting more work after it crosses the cap.
+            if held >= BATCH_WINDOW_BYTES { break }
+        }
+        if output.CancelGate.cancelled() { return 130 }
+        let results = batch_window(work.view_of())
+        for i in 0..results.len() {
+            if output.CancelGate.cancelled() { return 130 }
+            let index = start + i + 1
+            let row = BatchRow { index, input: items[start + i].name.clone(),
+                output: batch_path(spec.base.output, index), outcome: "" }
+            let status = save_batch_item(mut row, results[i])
+            if status == 130 { return 130 }
+            if status > code { code = status }
+            if status == 0 && work[i] is .Job(job) {
+                if leaves_pages_unchanged(job.photos, job.sources.view_of()) { row.warnings.push(UNCHANGED_PAGES.clone()) }
+            }
+            let delivered = false
+            let sent = send_line_tracked(report_batch_item(row, spec.format, items.len()), false, 0, mut delivered)
+            // Count a complete row even if a signal arrived just after it was written.
+            if delivered { reported = index }
+            if sent != 0 { return sent }
+        }
+        start += results.len()
+    }
+    code
+}
+
+priv fn batch_command(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder, std.tasks.Tasks } {
+    if unsafe_usage(args, true) { return 4 }
+    let .Some(spec) = parse_batch(args) else {
+        return send_line(error_json("invalid_input", "invalid_arguments", ""), true, 3)
+    }
+    let items: Vec<BatchItem> = []
+    let discovered = discover_batch(spec, mut items)
+    let out = redirected_file(1)
+    let err = redirected_file(2)
+    let aliases_output = false
+    if out.is_some() || err.is_some() {
+        for i in 0..items.len() {
+            if input_identity(items[i].name) is .Some(source) {
+                if err is .Some(id) && source == id { return 4 }
+                if out is .Some(id) && source == id { aliases_output = true }
+            }
+        }
+    }
+    if !discovered { return send_line(error_json("invalid_input", "discovery_failed", ""), true, 3) }
+    let dir = spec.base.output
+    if aliases_output { return send_line(error_json("output_error", "source_alias", dir), true, 4) }
+    if output.CancelGate.cancelled() { return send_line(error_json("output_error", "cancelled", dir), true, 130) }
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return send_line(error_json("output_error", "create_failed", dir), true, 4)
+    let reported: u64 = 0
+    let status = run_batch(spec, items.view_of(), mut reported)
+    if status == 130 {
+        if spec.format is .Json && reported < items.len() {
+            let _ = send_line(if reported == 0 { "[]" } else { "]" }, false, 130)
+        }
+        return send_line(error_json("output_error", "cancelled", dir), true, 130)
+    }
+    status
+}
+
+test "batch limits task count and isolates large inputs" {
+    let small = BatchItem { name: "a", size: 1 }
+    let items: Vec<BatchItem> = [small.clone(), small.clone(),
+        BatchItem { name: "large", size: BATCH_WINDOW_BYTES + 1 }, small]
+    assert(batch_room(items.view_of(), 0, 1) == 1)
+    assert(batch_room(items.view_of(), 0, 8) == 2)
+    assert(batch_room(items.view_of(), 2, 4) == 1)
+    assert(batch_room(items.view_of(), 3, 8) == 1)
+}

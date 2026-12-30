@@ -1,0 +1,286 @@
+namespace bloodypdf
+
+/// One PDF per top-level bookmark range. `files[i]` holds the pages of `ranges[i]`.
+pub struct BookParts {
+    pub ranges: Vec<Chapter>,
+    pub files: Vec<Vec<u8>>,
+    /// Losses the caller must report. Always reports adjustments to document settings.
+    pub warnings: Vec<str>,
+}
+
+priv fn max_book_parts() -> u64 {
+    return 1024
+}
+
+priv fn max_book_bytes() -> u64 {
+    return 536870912
+}
+
+/// Splits a document at its top-level bookmarks.
+/// Fails without a partial result when bookmarks are unusable or a limit is exceeded.
+pub fn split_bookmarks(data: [u8]) -> BookParts fails { pdf.Error } {
+    let ranges = chapters(data)?
+    check_part_count(ranges.len())?
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    return write_ranges(data, mut doc, pages.view_of(), move ranges)?
+}
+
+/// Writes one file per range and stops at the shared limits.
+/// One parsed document serves every part, so parsing does not repeat per range.
+priv fn write_ranges(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    move ranges: Vec<Chapter>,
+) -> BookParts fails { pdf.Error } {
+    let found = inventory(data)?
+    let losses = PartLosses { removed_links: 0, missing_labels: false }
+    let layers = empty_layers()
+    include_layers(data, mut doc, mut layers)?
+    if ranges.len() > 0 && doc.declared_size > 67108864 / ranges.len() {
+        fail .LimitExceeded { what: "bookmark processing" }
+    }
+    let files: Vec<Vec<u8>> = []
+    let total_bytes: u64 = 0
+    for i in 0..ranges.len() {
+        let file = write_preserved(data, mut doc, pages, ranges[i], mut losses, layers)?
+        total_bytes = add_part_bytes(total_bytes, file.len())?
+        files.push(move file)
+    }
+    let warnings = loss_warnings(found, losses)
+    layer_notices(mut warnings, layers)
+    return BookParts { ranges, files, warnings }
+}
+
+priv fn write_preserved(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    chapter: Chapter,
+    mut losses: PartLosses,
+    layers: LayerPlan,
+) -> Vec<u8> fails { pdf.Error } {
+    let generated = write_chapter(data, mut doc, pages, chapter)?
+    return restore_part(data, mut doc, pages, chapter, generated.view_of(), mut losses, layers)?
+}
+
+priv fn write_chapter(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    chapter: Chapter,
+) -> Vec<u8> fails { pdf.Error } {
+    // Chapters count pages from one and the writer counts from zero.
+    let selected: Vec<u64> = []
+    for page in chapter.first..=chapter.last {
+        selected.push(page - 1)
+    }
+    let w = pdf.Writer.new(4096)
+    pdf.append_doc_pages(mut w, data, mut doc, pages, selected.view_of())?
+    pdf.finish_pdf(mut w)?
+    return w.out.into_vec()
+}
+
+priv fn check_part_count(count: u64) fails { pdf.Error } {
+    if count > max_book_parts() {
+        fail .LimitExceeded { what: "bookmark parts" }
+    }
+}
+
+/// Returns the new running total. Expects `total` to be within the limit already.
+priv fn add_part_bytes(total: u64, added: u64) -> u64 fails { pdf.Error } {
+    if added > max_book_bytes() - total {
+        fail .LimitExceeded { what: "bookmark part bytes" }
+    }
+    return total + added
+}
+
+@derive(Copy)
+priv struct PartLosses {
+    priv removed_links: u64,
+    priv missing_labels: bool,
+}
+
+/// The wording and order are stable because callers print these strings.
+priv fn loss_warnings(found: Inventory, losses: PartLosses) -> Vec<str> {
+    let warnings: Vec<str> = []
+    if found.outlines {
+        warnings.push("bookmarks open in page fit mode and unsupported bookmarks or settings may be lost")
+    }
+    if found.labels && losses.missing_labels {
+        warnings.push("some page labels could not be copied")
+    }
+    if found.forms {
+        warnings.push("form settings may be incomplete")
+    }
+    if found.attachments {
+        warnings.push("attachments may be lost")
+    }
+    if found.annotations {
+        warnings.push("annotations may be lost or incomplete")
+    }
+    if losses.removed_links > 0 {
+        let count = losses.removed_links
+        warnings.push("removed links with unavailable local destinations ($count)")
+    }
+    if found.signatures {
+        warnings.push("digital signatures will not remain valid")
+    }
+    if found.named_destinations {
+        warnings.push("named destinations may be lost")
+    }
+    if found.structure {
+        warnings.push("accessibility structure may be lost")
+    }
+    if found.metadata {
+        warnings.push("document metadata is omitted")
+    }
+    return warnings
+}
+
+/// Builds the three-page chapter fixture with page widths 10, 20 and 30.
+/// Each replacement box has the original length, so xref offsets stay valid.
+priv fn marked_book(catalog: str, extra: Vec<str>) -> Vec<u8> {
+    let text = std.text.from_utf8(chapter_test_pdf(catalog, extra)) ?? ""
+    let pieces = text.split("[0 0 72 72]")
+    assert(pieces.len() == 4)
+    let out = std.bytes.Bytes.new()
+    out.push_str(pieces[0])
+    for i in 1..pieces.len() {
+        out.push_str("[0 0 ${i}0 ${i}0]")
+        out.push_str(pieces[i])
+    }
+    return out.into_vec()
+}
+
+/// Lists page widths, which identify the source pages of a marked book.
+priv fn page_widths(data: [u8]) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let widths: Vec<str> = []
+    for i in 0..pages.len() {
+        let page = pdf.get_obj(data, mut doc, pages[i].obj_num)?
+        let .Some(media_box) = property_id(data, mut doc, page, "MediaBox")? else {
+            fail .Unsupported { what: "test page has no MediaBox" }
+        }
+        let .Array { start, .. } = pdf.arena_get(doc.arena, media_box) else {
+            fail .Unsupported { what: "test MediaBox is not an array" }
+        }
+        let .Int(width) = pdf.arena_get(doc.arena, doc.arena.items()[start.to_u64() + 2]) else {
+            fail .Unsupported { what: "test page width is not an integer" }
+        }
+        widths.push("$width")
+    }
+    return std.text.join(widths, ",")
+}
+
+priv fn book_outcome(data: [u8]) -> str {
+    return match (try split_bookmarks(data)) {
+        .Ok(_) => "split",
+        .Err(error) => chapter_error(error),
+    }
+}
+
+test "book parts hold the pages of their ranges" {
+    let data = marked_book("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 7 0 R /Count 1 >>",
+        "<< /Title (One) /Parent 6 0 R /Dest [4 0 R /Fit] >>",
+    ])
+    let parts = split_bookmarks(data.view_of())?
+    assert(parts.ranges.len() == 2)
+    assert(parts.files.len() == 2)
+    assert(page_widths(parts.files[0].view_of())? == "10")
+    assert(page_widths(parts.files[1].view_of())? == "20,30")
+    assert(chapter_list(parts.ranges) == "Front matter 1-1, One 2-3")
+}
+
+test "book parts follow page order when bookmarks do not" {
+    let data = marked_book("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 9 0 R /Count 3 >>",
+        "<< /Title (C) /Parent 6 0 R /Next 8 0 R /Dest [5 0 R /Fit] >>",
+        "<< /Title (A) /Parent 6 0 R /Next 9 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title (B) /Parent 6 0 R /Dest [4 0 R /Fit] >>",
+    ])
+    let parts = split_bookmarks(data.view_of())?
+    assert(parts.files.len() == 3)
+    assert(page_widths(parts.files[0].view_of())? == "10")
+    assert(page_widths(parts.files[1].view_of())? == "20")
+    assert(page_widths(parts.files[2].view_of())? == "30")
+}
+
+test "book parts always warn about bookmarks" {
+    let extra: Vec<str> = [
+        "<< /First 7 0 R /Last 7 0 R /Count 1 >>",
+        "<< /Title (One) /Parent 6 0 R /Dest [3 0 R /Fit] >>",
+    ]
+    let plain = split_bookmarks(chapter_test_pdf("/Outlines 6 0 R", extra).view_of())?
+    assert(plain.warnings.len() == 1)
+    assert(plain.warnings[0] == "bookmarks open in page fit mode and unsupported bookmarks or settings may be lost")
+
+    let labels = "/Outlines 6 0 R /PageLabels << /Nums [0 << /S /D >>] >>"
+    let labelled = split_bookmarks(chapter_test_pdf(labels, extra).view_of())?
+    assert(labelled.warnings.len() == 1)
+    let unknown = "/Outlines 6 0 R /PageLabels << /Nums [0 << /S /Z >>] >>"
+    let missing = split_bookmarks(chapter_test_pdf(unknown, extra).view_of())?
+    assert(missing.warnings.len() == 2)
+    assert(missing.warnings[1] == "some page labels could not be copied")
+}
+
+test "book part warnings cover every inventory feature" {
+    let warnings = loss_warnings(Inventory {
+        outlines: true,
+        labels: true,
+        forms: true,
+        layers: true,
+        attachments: true,
+        annotations: true,
+        links: true,
+        signatures: true,
+        named_destinations: true,
+        structure: true,
+        metadata: true,
+    }, PartLosses { removed_links: 2, missing_labels: true })
+    let expected: Vec<str> = [
+        "bookmarks open in page fit mode and unsupported bookmarks or settings may be lost",
+        "some page labels could not be copied",
+        "form settings may be incomplete",
+        "attachments may be lost",
+        "annotations may be lost or incomplete",
+        "removed links with unavailable local destinations (2)",
+        "digital signatures will not remain valid",
+        "named destinations may be lost",
+        "accessibility structure may be lost",
+        "document metadata is omitted",
+    ]
+    assert(std.text.join(warnings, "\n") == std.text.join(expected, "\n"))
+}
+
+test "book parts reject unusable input" {
+    let plain = chapter_test_pdf("", [])
+    assert(book_outcome(plain.view_of()) == "unsupported document has no bookmarks")
+    let named = chapter_test_pdf("/Outlines 6 0 R", [
+        "<< /First 7 0 R /Last 7 0 R /Count 1 >>",
+        "<< /Title (One) /Parent 6 0 R /Dest (intro) >>",
+    ])
+    assert(book_outcome(named.view_of()) == "unsupported named bookmark destination")
+    assert(book_outcome(std.bytes.of_str("not a pdf").view_of()) != "split")
+}
+
+test "book parts limit the part count" {
+    check_part_count(max_book_parts())?
+    let outcome = match (try check_part_count(max_book_parts() + 1)) {
+        .Ok(_) => "allowed",
+        .Err(error) => chapter_error(error),
+    }
+    assert(outcome == "limit bookmark parts")
+}
+
+test "book parts limit the total size" {
+    assert(add_part_bytes(max_book_bytes() - 1, 1)? == max_book_bytes())
+    let outcome = match (try add_part_bytes(max_book_bytes(), 1)) {
+        .Ok(_) => "allowed",
+        .Err(error) => chapter_error(error),
+    }
+    assert(outcome == "limit bookmark part bytes")
+}

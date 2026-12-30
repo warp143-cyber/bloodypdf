@@ -1,0 +1,6 @@
+Package {
+    name: "consumer"
+    entry: "consumer.main"
+    caps: [.Fs, .Stdio]
+    deps: [Dep { name: "bloodypdf", source: .Path { path: "../../../libs/bloodypdf" }, caps: [] }]
+}

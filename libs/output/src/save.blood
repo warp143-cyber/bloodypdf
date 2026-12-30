@@ -1,0 +1,91 @@
+namespace output
+
+pub extern service Publication {
+    fn watch() -> i32 = "bp_watch_cancel"
+    fn cancelled() -> i32 = "bp_cancelled"
+    /// Arm stdin (0), stdout (1) or stderr (2) only during blocking CLI I/O. Disarm with -1.
+    /// Returns the cancellation status. Never arm during file publication.
+    fn stream_fd(fd: i32) -> i32 = "bp_stream_fd"
+    /// Permit a best-effort cancellation notice, followed by stream_fd(-1).
+    fn begin_notice(fd: i32, size: u64) -> i32 = "bp_begin_notice"
+    fn publish(old_path: [u8], new_path: [u8]) -> i32 = "bp_publish"
+}
+
+/// Last chance to cancel before a staged copy is published.
+pub service CancelGate {
+    fn cancelled() -> bool
+}
+
+/// Cancels on the process signal watched by Publication.
+pub layer SignalGate: CancelGate needs { Publication } {
+    fn cancelled() -> bool { Publication.cancelled() != 0 }
+}
+
+priv fn identity(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) ?? return .None
+    meta.file_id()
+}
+
+priv fn collision(path: str, ids: [std.sys.FileId]) -> str needs { std.sys.Fs } {
+    if identity(path) is .Some(id) {
+        for i in 0..ids.len() {
+            if ids[i] == id { return "source_alias" }
+        }
+    }
+    "already_exists"
+}
+
+priv fn staging(path: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? return .None
+    let (pid, n) = std.sys.Fs.temp_seed(path)
+    let dir = std.path.join_in(flavor, parent, ".bloodypdf-$pid-$n")
+    if dir == path { return .None }
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return .None
+    .Some(dir)
+}
+
+priv fn write_part(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew) ?? return false
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close(move fd) ?? return false
+    ok
+}
+
+/// Stage under the destination's parent. Publish the whole directory for split jobs.
+pub fn save(path: str, ids: [std.sys.FileId], first: [u8], second: [u8])
+    -> Option<str> needs { std.sys.Fs, Publication, CancelGate } {
+    if Publication.cancelled() != 0 { return .Some("cancelled") }
+    let occupied = std.sys.Fs.exists(path) ?? return .Some("write_failed")
+    if occupied { return .Some(collision(path, ids)) }
+    let dir = staging(path) ?? return .Some("write_failed")
+    let a = std.path.join_in(std.path.host_flavor(), dir, "part-1.pdf")
+    let b = std.path.join_in(std.path.host_flavor(), dir, "part-2.pdf")
+    let split_job = second.len() > 0
+    let published_dir = false
+    defer {
+        if !published_dir {
+            std.sys.Fs.remove(a) ?? ()
+            if split_job { std.sys.Fs.remove(b) ?? () }
+            std.sys.Fs.remove(dir) ?? ()
+        }
+    }
+    if !write_part(a, first) || (split_job && !write_part(b, second)) {
+        return .Some("write_failed")
+    }
+    let from = std.bytes.of_str(if split_job { dir } else { a })
+    let dest = std.bytes.of_str(path)
+    if CancelGate.cancelled() { return .Some("cancelled") }
+    let code = Publication.publish(from.view_of(), dest.view_of())
+    if code == 1 { return .Some(collision(path, ids)) }
+    if code != 0 { return .Some("write_failed") }
+    published_dir = split_job
+    .None
+}

@@ -1,0 +1,185 @@
+namespace bloodypdf
+
+/// Keep existing encodings or try lossless compression on eligible raw streams.
+@derive(Copy, Eq)
+pub enum StreamMode {
+    Keep
+    Compress
+}
+
+/// Read a raw entry, without following an indirect reference.
+priv fn resource_entry(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    return pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, std.bytes.of_str(key).view_of())
+}
+
+/// Work allowed for the optional passes. Tests lower these to reach the fallback.
+@derive(Copy)
+priv struct ResourceLimits {
+    priv match_objects: u64,
+    priv match_bytes: u64,
+    priv contents_steps: u64,
+}
+
+priv fn resource_limits() -> ResourceLimits {
+    return ResourceLimits {
+        match_objects: RESOURCE_MATCH_MAX_OBJECTS,
+        match_bytes: RESOURCE_MATCH_MAX_BYTES,
+        contents_steps: CONTENTS_MAX_STEPS,
+    }
+}
+
+/// Work on the completed file, where every reference has its final number.
+/// Target-size decisions must use this length, including the xref and trailer.
+/// A pass that exceeds a work or depth limit is skipped. Other errors still fail.
+priv fn optimize_resources(move bytes: Vec<u8>, mode: StreamMode) -> Vec<u8> fails { pdf.Error } {
+    return optimize_resources_within(move bytes, mode, resource_limits())?
+}
+
+priv fn optimize_resources_within(
+    move bytes: Vec<u8>,
+    mode: StreamMode,
+    limits: ResourceLimits,
+) -> Vec<u8> fails { pdf.Error } {
+    let shared = share_resources(move bytes, limits)?
+    if mode is .Keep { return shared }
+    return compress_resources(move shared, limits)?
+}
+
+/// Returns `bytes` unchanged when sharing does not help or exceeds a limit.
+priv fn share_resources(move bytes: Vec<u8>, limits: ResourceLimits) -> Vec<u8> fails { pdf.Error } {
+    let data = bytes.view_of()
+    // Parsing stays outside the fallback, so an unreadable file is never accepted.
+    let doc = pdf.parse_doc(data)?
+    let attempt: Option<Vec<u8>> = match (try try_share(data, mut doc, limits)) {
+        .Ok(found) => found,
+        .Err(error) => none_if_limited(move error)?,
+    }
+    let .Some(smaller) = attempt else { return bytes }
+    return smaller
+}
+
+/// Returns `bytes` unchanged when compression does not help or exceeds a limit.
+priv fn compress_resources(move bytes: Vec<u8>, limits: ResourceLimits) -> Vec<u8> fails { pdf.Error } {
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let attempt: Option<Vec<u8>> = match (try try_compress(data, mut doc, limits)) {
+        .Ok(found) => found,
+        .Err(error) => none_if_limited(move error)?,
+    }
+    let .Some(smaller) = attempt else { return bytes }
+    return smaller
+}
+
+/// Builds a smaller file with shared resources. The edits never outlive this call.
+priv fn try_share(data: [u8], mut doc: pdf.Doc, limits: ResourceLimits) -> Option<Vec<u8>> fails { pdf.Error } {
+    let aliases = resource_aliases_within(data, mut doc, limits.match_objects, limits.match_bytes)?
+    if aliases.len() == 0 { return .None }
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    redirect_resources(data, mut doc, aliases, mut edits)?
+    return assemble_smaller(data, edits)?
+}
+
+/// Builds a smaller file with compressed streams. The edits never outlive this call.
+priv fn try_compress(data: [u8], mut doc: pdf.Doc, limits: ResourceLimits) -> Option<Vec<u8>> fails { pdf.Error } {
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let contents = resource_contents_within(data, mut doc, pages.view_of(), limits.contents_steps)?
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    compress_resource_streams(data, mut doc, contents, mut edits)?
+    if edits.replacements.len() == 0 { return .None }
+    return assemble_smaller(data, edits)?
+}
+
+priv fn assemble_smaller(data: [u8], edits: PartEdits) -> Option<Vec<u8>> fails { pdf.Error } {
+    let rebuilt = assemble_part(data, edits)?
+    if rebuilt.len() >= data.len() { return .None }
+    return .Some(rebuilt)
+}
+
+/// An optional pass may give up at a limit. Every other error is passed on.
+priv fn none_if_limited(move error: pdf.Error) -> Option<Vec<u8>> fails { pdf.Error } {
+    return match (error) {
+        .LimitExceeded { .. } => .None,
+        .DepthLimitExceeded => .None,
+        other => fail other,
+    }
+}
+
+/// Object 4 is page content, 5 and 6 are equal images, and 7 is a nested array.
+priv fn resource_pass_test_file(levels: u64) -> Vec<u8> fails { pdf.Error } {
+    let nested = std.bytes.Bytes.new()
+    for _ in 0..levels { nested.push_str("[") }
+    for _ in 0..levels { nested.push_str("]") }
+    return unused_test_part("/Contents 4 0 R /First 5 0 R /Second 6 0 R", [
+        compress_test_plain(""),
+        compress_test_plain("/Subtype /Image"),
+        compress_test_plain("/Subtype /Image"),
+        nested.into_vec(),
+    ])?
+}
+
+test "resource pass shares and then compresses" {
+    let data = resource_pass_test_file(1)?
+    let shared = optimize_resources(resource_pass_test_file(1)?, .Keep)?
+    let packed = optimize_resources(resource_pass_test_file(1)?, .Compress)?
+    assert(shared.len() < data.len())
+    assert(packed.len() < shared.len())
+    let payload: Vec<u8> = Vec.filled(400, 0x41)
+    assert(compress_test_decodes(packed.view_of(), 4, payload.view_of())?)
+    assert(compress_test_decodes(packed.view_of(), 5, payload.view_of())?)
+}
+
+test "resource pass keeps its input when matching exceeds a limit" {
+    let data = resource_pass_test_file(1)?
+    let few_objects = resource_limits()
+    few_objects.match_objects = 1
+    let by_objects = optimize_resources_within(resource_pass_test_file(1)?, .Keep, few_objects)?
+    assert(part_test_same(by_objects.view_of(), data.view_of()))
+
+    let few_bytes = resource_limits()
+    few_bytes.match_bytes = 1
+    let by_bytes = optimize_resources_within(resource_pass_test_file(1)?, .Keep, few_bytes)?
+    assert(part_test_same(by_bytes.view_of(), data.view_of()))
+}
+
+test "resource pass discards partial edits at the depth limit" {
+    // The page is redirected before the scan reaches the nested array in object 7.
+    let levels = PART_VALUE_MAX_DEPTH + 1
+    let data = resource_pass_test_file(levels)?
+    let kept = optimize_resources(resource_pass_test_file(levels)?, .Keep)?
+    assert(part_test_same(kept.view_of(), data.view_of()))
+}
+
+test "resource pass still compresses when matching exceeds a limit" {
+    let data = resource_pass_test_file(1)?
+    let limits = resource_limits()
+    limits.match_objects = 1
+    let packed = optimize_resources_within(resource_pass_test_file(1)?, .Compress, limits)?
+    assert(packed.len() < data.len())
+    let payload: Vec<u8> = Vec.filled(400, 0x41)
+    // The duplicate image is still a stream of its own.
+    assert(compress_test_decodes(packed.view_of(), 6, payload.view_of())?)
+}
+
+test "resource pass returns shared bytes when compression exceeds a limit" {
+    let data = resource_pass_test_file(1)?
+    let shared = optimize_resources(resource_pass_test_file(1)?, .Keep)?
+    let limits = resource_limits()
+    limits.contents_steps = 0
+    let kept = optimize_resources_within(resource_pass_test_file(1)?, .Compress, limits)?
+    assert(shared.len() < data.len())
+    assert(part_test_same(kept.view_of(), shared.view_of()))
+}
+
+test "resource pass rejects files outside the generated layout" {
+    let shared = match (try optimize_resources(inventory_fixture("", "", [], ""), .Keep)) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(shared == "trailer")
+    // Compression checks the layout itself, after its own page scan.
+    let compressed = match (try compress_resources(inventory_fixture("", "", [], ""), resource_limits())) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(compressed == "trailer")
+}

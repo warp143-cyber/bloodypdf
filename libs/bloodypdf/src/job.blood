@@ -1,0 +1,345 @@
+namespace bloodypdf
+
+/// Source names identify errors. Selections use one-based PDF page numbers.
+pub struct Source {
+    name: str
+    bytes: Vec<u8>
+    selection: Option<str> = .None
+    /// An optional HEIC or WebP source converted to a lossless intermediate.
+    /// Only opaque samples can use a lossy retry when the limit is missed.
+    pub converted_photo: bool = false
+    /// Turns and crops every page of this input. The default changes nothing.
+    pub view: PageView = PageView {}
+}
+
+pub struct Job {
+    sources: Vec<Source>
+    limit_bytes: Option<u64> = .None
+    quality_floor: u32 = 55
+    max_edge: Option<u32> = .None
+    photos: PhotoSettings = PhotoSettings {}
+    pub streams: StreamMode = .Keep
+}
+
+pub enum Result {
+    /// `warnings` holds the cautions from `photo_warnings` when the output includes
+    /// a photo source, plus notices about imported PDF content.
+    Ready { bytes: Vec<u8>, page_count: u64, limit_bytes: Option<u64>, warnings: Vec<str> }
+    LimitMissed { actual_bytes: u64, limit_bytes: u64 }
+    InvalidInput { reason: str, path: str }
+}
+
+pub enum SplitResult {
+    Parts { first: Vec<u8>, second: Vec<u8>, page_count: u64 }
+    InvalidInput { reason: str, path: str }
+}
+
+priv fn invalid(path: str, reason: str) -> Result {
+    .InvalidInput { reason: reason.clone(), path: path.clone() }
+}
+
+priv fn is_pdf_name(name: str) -> bool {
+    if name.len() < 4 { return false }
+    let start = name.len() - 4
+    name.byte(start) == 46 && std.text.eq_ignore_ascii_case(name[start..name.len()], ".pdf")
+}
+
+/// One use of an original. `source` is its zero-based index in the shared sources.
+/// Several runs may name the same original, whose bytes are only borrowed.
+pub struct SourceRun {
+    source: u64
+    selection: Option<str>
+    // An existing unpaired sheet stays separate when another sheet moves next to it.
+    single_sheet: bool = false
+    /// Turns and crops the pages of this run only. A photo with a view takes a sheet alone.
+    pub view: PageView = PageView {}
+}
+
+/// Reports whether the run must not share a sheet with another photo.
+priv fn stands_alone(run: SourceRun) -> bool {
+    run.single_sheet || has_view(run.view)
+}
+
+/// A photo has no page list. The reason still tells an unreadable list from a missing page.
+priv fn photo_list_reason(selection: Option<str>) -> Option<str> {
+    let .Some(list) = selection else { return .None }
+    .Some(if is_readable_list(list, 1) { "page_missing" } else { "invalid_page_selection" })
+}
+
+/// Adds one finished photo page. Returns a reason when it cannot be added.
+priv fn append_photo(mut writer: pdf.Writer, page: [u8], view: PageView) -> Option<str> {
+    // The page was made here with a plain box, so only the crop itself can be wrong.
+    let reason = if view.crop.is_some() { "invalid_crop" } else { "decode_failed" }
+    let _ = append_view(mut writer, page, .None, view) ?? return .Some(reason)
+    .None
+}
+
+priv fn assemble(sources: [Source], runs: [SourceRun], quality: Option<u32>, max_edge: Option<u32>, limit_bytes: Option<u64>, settings: PhotoSettings, streams: StreamMode) -> Result {
+    let writer = pdf.Writer.new(4096)
+    let plan = new_merge_plan()
+    let count: u64 = 0
+    let has_photo: bool = false
+    let has_crop: bool = false
+    let i: u64 = 0
+    while i < runs.len() {
+        let at = runs[i].source
+        let data = sources[at].bytes.view_of()
+        let view = runs[i].view
+        if view.crop.is_some() { has_crop = true }
+        if is_photo(data) {
+            has_photo = true
+            if photo_list_reason(runs[i].selection) is .Some(reason) { return invalid(sources[at].name, reason) }
+            if exceeds_photo_cap(data) { return invalid(sources[at].name, "input_too_large") }
+            if uses_photo_sheet(settings) || (sources[at].converted_photo && quality.is_some()) {
+                let second: Option<u64> = .None
+                if settings.per_sheet == 2 && !stands_alone(runs[i]) && i + 1 < runs.len() && !stands_alone(runs[i + 1]) {
+                    let next = runs[i + 1].source
+                    let raw = sources[next].bytes.view_of()
+                    if is_photo(raw) {
+                        if photo_list_reason(runs[i + 1].selection) is .Some(reason) { return invalid(sources[next].name, reason) }
+                        if exceeds_photo_cap(raw) { return invalid(sources[next].name, "input_too_large") }
+                        second = .Some(next)
+                        i += 1
+                    }
+                }
+                let sheet = render_sheet(sources, at, second, settings, quality, max_edge)
+                let .Ready { bytes, .. } = sheet else { return sheet }
+                if append_photo(mut writer, bytes.view_of(), view) is .Some(reason) { return invalid(sources[at].name, reason) }
+            } else {
+                let photo = photo_pdf(data, quality, max_edge) ?? return invalid(sources[at].name, "decode_failed")
+                if append_photo(mut writer, photo.view_of(), view) is .Some(reason) { return invalid(sources[at].name, reason) }
+            }
+            count += 1
+        } else {
+            let doc = has_prefix(data, [37, 80, 68, 70, 45])
+            if !doc && !is_pdf_name(sources[at].name) { return invalid(sources[at].name, "decode_failed") }
+            count += try {
+                append_selected(mut writer, data, runs[i].selection, mut plan, count, .Some(at), view)?
+            } catch {
+                PageFault.CropOutside => return invalid(sources[at].name, "invalid_crop")
+                PageFault.UnreadableSelection => return invalid(sources[at].name, "invalid_page_selection")
+                error => return invalid(sources[at].name, input_reason(error))
+            }
+        }
+        i += 1
+    }
+    pdf.finish_pdf(mut writer) ?? return invalid(sources[runs[0].source].name, "unsupported_pdf")
+    let warnings: Vec<str> = []
+    if has_photo { warnings = photo_warnings(settings) }
+    if has_crop { warnings.push("cropped pages keep their hidden content") }
+    let merged = finish_merged(writer.out.into_vec(), mut plan, sources, mut warnings) ?? return invalid(sources[runs[0].source].name, "unsupported_pdf")
+    let bytes = optimize_resources(move merged, streams) ?? return invalid(sources[runs[0].source].name, "unsupported_pdf")
+    .Ready { bytes: move bytes, page_count: count, limit_bytes: limit_bytes, warnings: warnings }
+}
+
+/// Returns the first original that takes the input past `cap`.
+/// Each original in use counts once, however many runs name it.
+priv fn over_input_cap(sources: [Source], runs: [SourceRun], cap: u64) -> Option<u64> {
+    let seen = Vec.filled<u8>(sources.len(), 0)
+    let total: u64 = 0
+    for i in 0..runs.len() {
+        let at = runs[i].source
+        if seen[at] == 0 {
+            let size = sources[at].bytes.len()
+            if size > cap - total { return .Some(at) }
+            total += size
+            seen[at] = 1
+        }
+    }
+    .None
+}
+
+priv fn has_compressible_run(sources: [Source], runs: [SourceRun]) -> bool {
+    for i in 0..runs.len() {
+        if sources[runs[i].source].converted_photo || is_jpeg(sources[runs[i].source].bytes.view_of()) { return true }
+    }
+    false
+}
+
+/// Assemble entirely in memory. A miss carries only the smallest attempted length.
+pub fn prepare(job: Job) -> Result {
+    let runs: Vec<SourceRun> = Vec.new()
+    for i in 0..job.sources.len() {
+        runs.push(SourceRun { source: i, selection: job.sources[i].selection.clone(), view: job.sources[i].view })
+    }
+    prepare_with_streams(job.sources.view_of(), runs.view_of(), job.limit_bytes, job.quality_floor, job.max_edge, job.photos, job.streams)
+}
+
+/// Like `prepare`, with the output order given by `runs` over shared originals.
+/// The selection and view of each run apply. Those of `Source` are ignored here.
+pub fn prepare_runs(sources: [Source], runs: [SourceRun], limit_bytes: Option<u64>, quality_floor: u32, max_edge: Option<u32>) -> Result {
+    prepare_photos(sources, runs, limit_bytes, quality_floor, max_edge, PhotoSettings {})
+}
+
+/// Apply the same settings to consecutive photo runs. Never render an imported PDF into pixels.
+pub fn prepare_photos(sources: [Source], runs: [SourceRun], limit_bytes: Option<u64>,
+                      quality_floor: u32, max_edge: Option<u32>, settings: PhotoSettings) -> Result {
+    return prepare_with_streams(sources, runs, limit_bytes, quality_floor, max_edge, settings, .Keep)
+}
+
+/// Like prepare_photos, with explicit control over lossless stream compression.
+pub fn prepare_with_streams(
+    sources: [Source],
+    runs: [SourceRun],
+    limit_bytes: Option<u64>,
+    quality_floor: u32,
+    max_edge: Option<u32>,
+    settings: PhotoSettings,
+    streams: StreamMode,
+) -> Result {
+    if runs.len() == 0 { return invalid("", "file_missing") }
+    for i in 0..runs.len() {
+        if runs[i].source >= sources.len() { return invalid("", "file_missing") }
+    }
+    if quality_floor < 1 || quality_floor > 100 || max_edge == .Some(0) {
+        return invalid(sources[runs[0].source].name, "decode_failed")
+    }
+    if over_input_cap(sources, runs, pdf.MAX_FILE_SIZE) is .Some(at) {
+        return invalid(sources[at].name, "input_too_large")
+    }
+    if settings.per_sheet < 1 || settings.per_sheet > 2 || settings.source_dpi == 0 ||
+       settings.turns > 3 || settings.dpi == .Some(0) {
+        return invalid(sources[runs[0].source].name, "invalid_layout")
+    }
+    for i in 0..runs.len() {
+        if runs[i].view.turns > 3 { return invalid(sources[runs[i].source].name, "invalid_layout") }
+    }
+    let lossy = settings.preset is .Lossy
+    let retry = !(settings.preset is .Lossless) && (lossy || has_compressible_run(sources, runs))
+    let limit = limit_bytes ?? std.u64.MAX
+    let sizes: Vec<u64> = Vec.new()
+    let chosen: Option<Result> = .None
+    for i in 0..4 {
+        let quality = quality_at(i)
+        if lossy && i == 0 {
+            quality = .Some(if quality_floor > 85 { quality_floor } else { 85 })
+        }
+        if lossy && i == 1 { continue }
+        if quality is .Some(q) {
+            if !retry || q < quality_floor { break }
+        }
+        let candidate = assemble(sources, runs, quality, max_edge, limit_bytes, settings, streams)
+        if candidate is .Ready { bytes, .. } {
+            sizes.push(bytes.len())
+            if bytes.len() <= limit {
+                if i == 0 { return candidate }
+                if chosen is .None { chosen = .Some(candidate) }
+            }
+        } else {
+            return candidate
+        }
+    }
+    if chosen is .Some(fit) { return fit }
+    // The list contains only attempts that passed the quality floor.
+    let smallest = sizes[0]
+    for i in 1..sizes.len() { if sizes[i] < smallest { smallest = sizes[i] } }
+    .LimitMissed { actual_bytes: smallest, limit_bytes: limit }
+}
+
+// Sizes: first = 4, second = 3, third = 2. None of them is a valid input.
+priv fn run_test_sources() -> Vec<Source> {
+    let sources: Vec<Source> = Vec.new()
+    sources.push(Source { name: "first.txt", bytes: std.bytes.of_str("aaaa") })
+    sources.push(Source { name: "second.txt", bytes: std.bytes.of_str("bbb") })
+    sources.push(Source { name: "third.txt", bytes: std.bytes.of_str("cc") })
+    sources
+}
+
+priv fn run_test_order(order: [u64]) -> Vec<SourceRun> {
+    let runs: Vec<SourceRun> = Vec.new()
+    for i in 0..order.len() { runs.push(SourceRun { source: order[i], selection: .None }) }
+    runs
+}
+
+priv fn run_test_refusal(result: Result) -> str {
+    match result {
+        .Ready { .. } => "ready"
+        .LimitMissed { .. } => "missed"
+        .InvalidInput { reason, path } => "$reason $path"
+    }
+}
+
+test "interleaved runs count each original in use once" {
+    let sources = run_test_sources()
+    let runs = run_test_order([0, 1, 0, 1, 0])
+    assert over_input_cap(sources.view_of(), runs.view_of(), 7) is .None
+    assert over_input_cap(sources.view_of(), runs.view_of(), 6) == .Some(1)
+    assert over_input_cap(sources.view_of(), runs.view_of(), 3) == .Some(0)
+}
+
+test "distinct originals with equal bytes each count" {
+    let sources = run_test_sources()
+    sources.push(Source { name: "copy.txt", bytes: std.bytes.of_str("aaaa") })
+    let runs = run_test_order([0, 3])
+    assert over_input_cap(sources.view_of(), runs.view_of(), 8) is .None
+    assert over_input_cap(sources.view_of(), runs.view_of(), 7) == .Some(3)
+}
+
+test "runs refuse missing originals and invalid settings" {
+    let sources = run_test_sources()
+    let none = run_test_order([])
+    let unknown = run_test_order([0, 3])
+    let valid = run_test_order([1, 0])
+    let empty = prepare_runs(sources.view_of(), none.view_of(), .None, 55, .None)
+    assert run_test_refusal(empty) == "file_missing "
+    let missing = prepare_runs(sources.view_of(), unknown.view_of(), .None, 55, .None)
+    assert run_test_refusal(missing) == "file_missing "
+    let low = prepare_runs(sources.view_of(), valid.view_of(), .None, 0, .None)
+    assert run_test_refusal(low) == "decode_failed second.txt"
+    let edge = prepare_runs(sources.view_of(), valid.view_of(), .None, 55, .Some(0))
+    assert run_test_refusal(edge) == "decode_failed second.txt"
+}
+
+test "ready results carry the selected photo warnings" {
+    let presets: Vec<PhotoPreset> = [.Auto, .Lossless, .Lossy]
+    let counts: Vec<u64> = [0, 0, 1]
+    for i in 0..presets.len() {
+        let sources: Vec<Source> = Vec.new()
+        sources.push(Source { name: "gray.jpg", bytes: settings_test_gray_jpeg() })
+        let job = Job { sources: sources, photos: PhotoSettings { preset: presets[i] } }
+        let .Ready { warnings, .. } = prepare(job) else {
+            assert(false)
+            return
+        }
+        assert warnings.len() == counts[i]
+        if warnings.len() == 1 { assert warnings[0] == "Detail may be lost" }
+    }
+}
+
+/// Warning count for a lossy job, or .None when the job is not ready.
+priv fn run_test_lossy_warnings(sources: [Source], order: [u64]) -> Option<u64> {
+    let runs = run_test_order(order)
+    let result = prepare_photos(sources, runs.view_of(), .None, 55, .None, PhotoSettings { preset: .Lossy })
+    let .Ready { warnings, .. } = result else { return .None }
+    .Some(warnings.len())
+}
+
+test "lossy warning follows the photo through delete, undo and redo" {
+    let photos: Vec<Source> = Vec.new()
+    photos.push(Source { name: "gray.jpg", bytes: settings_test_gray_jpeg() })
+    let .Ready { bytes, .. } = prepare(Job { sources: photos }) else {
+        assert(false)
+        return
+    }
+    let copy = std.bytes.Bytes.with_capacity(bytes.len())
+    copy.push_bytes(bytes.view_of())
+    let sources: Vec<Source> = Vec.new()
+    sources.push(Source { name: "page.pdf", bytes: copy.into_vec() })
+    sources.push(Source { name: "gray.jpg", bytes: settings_test_gray_jpeg() })
+    assert run_test_lossy_warnings(sources.view_of(), [0, 1]) == .Some(1)
+    // Delete the photo. Its original stays in the shared sources.
+    assert run_test_lossy_warnings(sources.view_of(), [0]) == .Some(0)
+    // Undo, then redo.
+    assert run_test_lossy_warnings(sources.view_of(), [0, 1]) == .Some(1)
+    assert run_test_lossy_warnings(sources.view_of(), [0]) == .Some(0)
+    // An empty list is refused, so it carries no warnings.
+    assert run_test_lossy_warnings(sources.view_of(), []) is .None
+}
+
+test "jobs and runs report the same first bad input" {
+    let job = Job { sources: run_test_sources() }
+    let runs = run_test_order([0, 1, 2])
+    let shared = prepare_runs(job.sources.view_of(), runs.view_of(), .None, 55, .None)
+    assert run_test_refusal(prepare(job)) == "decode_failed first.txt"
+    assert run_test_refusal(shared) == "decode_failed first.txt"
+}

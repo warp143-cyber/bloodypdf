@@ -1,0 +1,399 @@
+namespace bloodypdf
+
+/// Largest page edge that common PDF readers accept, in points.
+priv const MAX_SHEET_EDGE: f64 = 14400.0
+
+/// Keeps fixed-point coordinates exact in f64 and inside u64.
+priv const MAX_COORDINATE: f64 = 1000000000.0
+
+/// One unit of the five-decimal numbers written to the PDF.
+priv const MIN_LENGTH: f64 = 0.00001
+
+/// One photo ready to embed. `bytes` holds row-major, non-premultiplied RGBA,
+/// or an unchanged JPEG stream when `jpeg` is true. `width` and `height` are the
+/// stored dimensions, before the EXIF `orientation` (1 to 8) is applied.
+/// `gray` marks a one-channel JPEG. RGBA must be upright and not marked gray.
+pub struct SheetPhoto {
+    bytes: Vec<u8>
+    width: u32
+    height: u32
+    jpeg: bool = false
+    pub orientation: u32 = 1
+    pub gray: bool = false
+}
+
+/// Builds a one-page PDF with one or two placed photos at physical size.
+/// A single photo uses `placement.left`. Returns .None when photos and
+/// placements do not pair up, or when a size, rectangle or payload is invalid.
+pub fn sheet_pdf(left: SheetPhoto, right: Option<SheetPhoto>, placement: PairPlacement) -> Option<Vec<u8>> {
+    let media = placement.left.media
+    if !is_sheet(media) || !can_draw(left, placement.left, media) { return .None }
+    let content = photo_content("Im0", placement.left, left.orientation)
+    let paired = false
+    if right is .Some(photo) {
+        if placement.right is .Some(placed) {
+            if !can_draw(photo, placed, media) { return .None }
+            content.push(photo_content("Im1", placed, photo.orientation))
+            paired = true
+        }
+    }
+    if right.is_some() != paired || placement.right.is_some() != paired { return .None }
+
+    // Objects 1 to 4 describe the page. An RGBA photo also takes a mask object.
+    let images = "/Im0 5 0 R"
+    if paired {
+        images.push(if left.jpeg { " /Im1 6 0 R" } else { " /Im1 7 0 R" })
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let offsets: Vec<u64> = []
+    write_sheet_objects(mut out, mut offsets, media, images, content)
+    write_sheet_photo(mut out, mut offsets, left)
+    if right is .Some(photo) {
+        write_sheet_photo(mut out, mut offsets, photo)
+    }
+    write_trailer(mut out, offsets)
+    .Some(out.into_vec())
+}
+
+priv fn is_sheet(media: LayoutSize) -> bool {
+    if !is_valid_size(media) { return false }
+    if media.width < MIN_LENGTH || media.height < MIN_LENGTH { return false }
+    media.width <= MAX_SHEET_EDGE && media.height <= MAX_SHEET_EDGE
+}
+
+/// Both photos must target the same sheet, and the clip must stay on it.
+priv fn can_draw(photo: SheetPhoto, placed: PhotoPlacement, media: LayoutSize) -> bool {
+    if placed.media.width != media.width || placed.media.height != media.height { return false }
+    if !is_writable_rect(placed.image) || !is_writable_rect(placed.clip) { return false }
+    let sheet = LayoutRect { x: 0.0, y: 0.0, width: media.width, height: media.height }
+    if !holds_rect(sheet, placed.clip) || !holds_rect(placed.image, placed.clip) { return false }
+    has_valid_payload(photo)
+}
+
+priv fn is_writable_rect(rect: LayoutRect) -> bool {
+    if !is_valid_rect(rect) { return false }
+    if rect.width < MIN_LENGTH || rect.height < MIN_LENGTH { return false }
+    if rect.width > MAX_COORDINATE || rect.height > MAX_COORDINATE { return false }
+    if rect.x > MAX_COORDINATE || rect.y > MAX_COORDINATE { return false }
+    rect.x + MAX_COORDINATE >= 0.0 && rect.y + MAX_COORDINATE >= 0.0
+}
+
+/// Allows a tiny overshoot because layout edges come from f64 sums.
+priv fn holds_rect(outer: LayoutRect, inner: LayoutRect) -> bool {
+    let slack = 0.001
+    if inner.x + slack < outer.x || inner.y + slack < outer.y { return false }
+    if inner.x + inner.width > outer.x + outer.width + slack { return false }
+    inner.y + inner.height <= outer.y + outer.height + slack
+}
+
+/// Decodes a JPEG payload, so a damaged stream or wrong dimensions are refused.
+priv fn has_valid_payload(photo: SheetPhoto) -> bool {
+    let plain = photo.orientation == 1 && !photo.gray
+    if !photo.jpeg { return plain && valid_pixels(photo.width, photo.height, photo.bytes.len()) }
+    if photo.orientation < 1 || photo.orientation > 8 { return false }
+    if !is_jpeg(photo.bytes) { return false }
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let header = image.probe(photo.bytes, caps) ?? return false
+    if photo.gray && header.channels != 1 { return false }
+    if !photo.gray && header.channels != 3 { return false }
+    let decoded = image.decode(photo.bytes, caps) ?? return false
+    decoded.w == photo.width && decoded.h == photo.height
+}
+
+/// Clips to the visible part, then maps the unit image square to the full photo.
+priv fn photo_content(name: str, placed: PhotoPlacement, orientation: u32) -> str {
+    let clip = pdf_rect(placed.clip, placed.media.height)
+    let matrix = placed_matrix(placed.image, placed.media.height, orientation)
+    "q\n$clip re\nW n\n$matrix cm\n/$name Do\nQ\n"
+}
+
+/// Turns the stored image upright inside `rect`, which holds the upright bounds.
+/// Layout measures down from the top. PDF measures up from the bottom.
+priv fn placed_matrix(rect: LayoutRect, sheet_height: f64, orientation: u32) -> str {
+    let flip_x = orientation == 2 || orientation == 3 || orientation == 5 || orientation == 8
+    let flip_y = orientation >= 3 && orientation <= 6
+    let bottom = sheet_height - rect.y - rect.height
+    let w = pdf_number(if flip_x { 0.0 - rect.width } else { rect.width })
+    let h = pdf_number(if flip_y { 0.0 - rect.height } else { rect.height })
+    let x = pdf_number(if flip_x { rect.x + rect.width } else { rect.x })
+    let y = pdf_number(if flip_y { bottom + rect.height } else { bottom })
+    // Orientations 5 to 8 draw the stored rows as upright columns.
+    if orientation >= 5 { "0 $h $w 0 $x $y" } else { "$w 0 0 $h $x $y" }
+}
+
+priv fn pdf_rect(rect: LayoutRect, sheet_height: f64) -> str {
+    let x = pdf_number(rect.x)
+    let y = pdf_number(sheet_height - rect.y - rect.height)
+    let w = pdf_number(rect.width)
+    let h = pdf_number(rect.height)
+    "$x $y $w $h"
+}
+
+/// Writes at most five decimals without an exponent, which PDF does not allow.
+/// The caller bounds the value.
+priv fn pdf_number(value: f64) -> str {
+    let negative = value < 0.0
+    let size = if negative { 0.0 - value } else { value }
+    let scaled = (size * 100000.0 + 0.5).to_u64()
+    if scaled == 0 { return "0" }
+    let whole = scaled / 100000
+    let text = if negative { "-$whole" } else { "$whole" }
+    let rest = scaled % 100000
+    if rest == 0 { return text }
+    let places: u64 = 5
+    while rest % 10 == 0 {
+        rest = rest / 10
+        places -= 1
+    }
+    let digits = "$rest"
+    text.push(".")
+    for _ in digits.len()..places {
+        text.push("0")
+    }
+    text.push(digits)
+    text
+}
+
+/// Writes the header and objects 1 to 4. The photos must follow from object 5.
+priv fn write_sheet_objects(
+    mut out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+    media: LayoutSize,
+    images: str,
+    content: str,
+) {
+    let page_w = pdf_number(media.width)
+    let page_h = pdf_number(media.height)
+    out.push_str("%PDF-1.4\n%")
+    // Four high bytes mark the file as binary for transfer tools.
+    out.push_bytes([226, 226, 226, 226])
+    out.push_str("\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $page_w $page_h]")
+    out.push_str(" /Resources << /XObject << $images >> >> /Contents 4 0 R >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Length ${content.len()} >>\nstream\n")
+    out.push_str(content)
+    out.push_str("endstream\nendobj\n")
+}
+
+/// Writes one object for a JPEG, or a color object and its soft mask for RGBA.
+priv fn write_sheet_photo(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, photo: SheetPhoto) {
+    let w = photo.width
+    let h = photo.height
+    if photo.jpeg {
+        let color = if photo.gray { "/DeviceGray" } else { "/DeviceRGB" }
+        write_image(mut out, mut offsets, w, h, color, "/DCTDecode", "", photo.bytes)
+        return
+    }
+    let rgb = rgba_channels(photo.bytes, 0, 3)
+    let alpha = rgba_channels(photo.bytes, 3, 4)
+    let color_data = std.compress.deflate.deflate_zlib(rgb)
+    let alpha_data = std.compress.deflate.deflate_zlib(alpha)
+    // The color object comes next and its mask directly after it.
+    let mask = " /SMask ${offsets.len() + 2} 0 R"
+    write_image(mut out, mut offsets, w, h, "/DeviceRGB", "/FlateDecode", mask, color_data)
+    write_image(mut out, mut offsets, w, h, "/DeviceGray", "/FlateDecode", "", alpha_data)
+}
+
+/// Copies channels `first` up to but not including `end` of each RGBA pixel.
+priv fn rgba_channels(pixels: [u8], first: u64, end: u64) -> Vec<u8> {
+    let count = pixels.len() / 4
+    let out = Vec.with_capacity<u8>(count * (end - first))
+    for i in 0..count {
+        for channel in first..end {
+            out.push(pixels[i * 4 + channel])
+        }
+    }
+    out
+}
+
+priv fn sheet_test_rgba(w: u32, h: u32) -> SheetPhoto {
+    let count = w.to_u64() * h.to_u64() * 4
+    SheetPhoto { bytes: Vec.filled<u8>(count, 200), width: w, height: h }
+}
+
+priv fn sheet_test_jpeg() -> SheetPhoto {
+    SheetPhoto { bytes: sample_jpeg(16, 8), width: 16, height: 8, jpeg: true }
+}
+
+/// A flat 16 by 8 baseline JPEG with one component and one-code Huffman tables.
+priv fn sheet_test_gray_jpeg() -> SheetPhoto {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0])
+    for _ in 0..64 { out.push_byte(1) }
+    out.push_bytes([0xFF, 0xC0, 0, 11, 8, 0, 8, 0, 16, 1, 1, 0x11, 0])
+    let zeros = Vec.filled<u8>(16, 0)
+    out.push_bytes([0xFF, 0xC4, 0, 20, 0x00, 1])
+    out.push_bytes(zeros)
+    out.push_bytes([0xFF, 0xC4, 0, 20, 0x10, 1])
+    out.push_bytes(zeros)
+    out.push_bytes([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x0F, 0xFF, 0xD9])
+    SheetPhoto { bytes: out.into_vec(), width: 16, height: 8, jpeg: true, gray: true }
+}
+
+/// Places the 200 by 100 mm photo of example I alone on its sheet.
+priv fn sheet_test_single(photo: SheetPhoto, fit: PhotoFit, align: PhotoAlign) -> Option<Vec<u8>> {
+    let options = example_i_options(fit, align)
+    let placement = place_pair(size_from_mm(200.0, 100.0), .None, options) ?? return .None
+    // Two-up halves the area, so take the full-width placement instead.
+    let whole = place_photo(size_from_mm(200.0, 100.0), options) ?? return .None
+    placement.left = whole
+    sheet_pdf(photo, .None, placement)
+}
+
+/// Places a wide photo left and a tall photo right on the example I sheet.
+priv fn sheet_test_pair(left: SheetPhoto, right: Option<SheetPhoto>) -> Option<Vec<u8>> {
+    let options = example_i_options(.Fit, .Center)
+    let wide = size_from_mm(200.0, 100.0)
+    let tall = size_from_mm(100.0, 200.0)
+    let placement = place_pair(wide, .Some(tall), options) ?? return .None
+    sheet_pdf(left, right, placement)
+}
+
+priv fn sheet_contains(data: [u8], text: str) -> bool {
+    has_bytes(data, std.bytes.of_str(text))
+}
+
+test "PDF numbers are short fixed-point decimals" {
+    assert(pdf_number(0.0) == "0")
+    assert(pdf_number(612.0) == "612")
+    assert(pdf_number(0.5) == "0.5")
+    assert(pdf_number(1.00001) == "1.00001")
+    assert(pdf_number(10.25) == "10.25")
+    assert(pdf_number(-113.3858267) == "-113.38583")
+    assert(pdf_number(-0.000001) == "0")
+    assert(pdf_number(0.999999) == "1")
+    assert(pdf_number(1000000000.0) == "1000000000")
+}
+
+test "fit is placed from the top left in PDF coordinates" {
+    let .Some(data) = sheet_test_single(sheet_test_rgba(4, 2), .Fit, .TopLeft) else {
+        assert(false)
+        return
+    }
+    assert(sheet_contains(data, "/MediaBox [0 0 340.15748 340.15748]"))
+    assert(sheet_contains(data, "28.34646 170.07874 283.46457 141.73228 re\nW n\n"))
+    assert(sheet_contains(data, "283.46457 0 0 141.73228 28.34646 170.07874 cm\n/Im0 Do"))
+    assert(!sheet_contains(data, "/Im1"))
+}
+
+test "A50 fill keeps the full photo and clips it to the margins" {
+    let .Some(data) = sheet_test_single(sheet_test_rgba(4, 2), .Fill, .Center) else {
+        assert(false)
+        return
+    }
+    assert(sheet_contains(data, "28.34646 28.34646 283.46457 283.46457 re\nW n\n"))
+    assert(sheet_contains(data, "566.92913 0 0 283.46457 -113.38583 28.34646 cm\n/Im0 Do"))
+}
+
+test "A51 two photos share one page from left to right" {
+    let .Some(data) = sheet_test_pair(sheet_test_rgba(4, 2), .Some(sheet_test_rgba(2, 4))) else {
+        assert(false)
+        return
+    }
+    assert(sheet_contains(data, "141.73228 0 0 70.86614 28.34646 134.64567 cm\n/Im0 Do"))
+    assert(sheet_contains(data, "141.73228 0 0 283.46457 170.07874 28.34646 cm\n/Im1 Do"))
+    assert(sheet_contains(data, "/XObject << /Im0 5 0 R /Im1 7 0 R >>"))
+    assert(sheet_contains(data, "/SMask 6 0 R"))
+    assert(sheet_contains(data, "/SMask 8 0 R"))
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    assert(pages.len() == 1)
+}
+
+test "JPEG payload stays unchanged beside an RGBA photo" {
+    let photo = sheet_test_jpeg()
+    let .Some(data) = sheet_test_pair(photo, .Some(sheet_test_rgba(2, 4))) else {
+        assert(false)
+        return
+    }
+    assert(has_bytes(data, photo.bytes))
+    assert(sheet_contains(data, "/Width 16 /Height 8 /ColorSpace /DeviceRGB"))
+    assert(sheet_contains(data, "/XObject << /Im0 5 0 R /Im1 6 0 R >>"))
+    assert(sheet_contains(data, "/SMask 7 0 R"))
+}
+
+test "all EXIF orientations keep the placed bounds" {
+    let rect = LayoutRect { x: 10.0, y: 20.0, width: 30.0, height: 40.0 }
+    assert(placed_matrix(rect, 100.0, 1) == "30 0 0 40 10 40")
+    assert(placed_matrix(rect, 100.0, 2) == "-30 0 0 40 40 40")
+    assert(placed_matrix(rect, 100.0, 3) == "-30 0 0 -40 40 80")
+    assert(placed_matrix(rect, 100.0, 4) == "30 0 0 -40 10 80")
+    assert(placed_matrix(rect, 100.0, 5) == "0 -40 -30 0 40 80")
+    assert(placed_matrix(rect, 100.0, 6) == "0 -40 30 0 10 80")
+    assert(placed_matrix(rect, 100.0, 7) == "0 40 30 0 10 40")
+    assert(placed_matrix(rect, 100.0, 8) == "0 40 -30 0 40 40")
+}
+
+test "turned gray JPEG keeps its bytes, stored size and clip" {
+    let photo = sheet_test_gray_jpeg()
+    photo.orientation = 8
+    let .Some(data) = sheet_test_single(photo, .Fill, .Center) else {
+        assert(false)
+        return
+    }
+    assert(has_bytes(data, photo.bytes))
+    assert(sheet_contains(data, "/Width 16 /Height 8 /ColorSpace /DeviceGray"))
+    assert(sheet_contains(data, "28.34646 28.34646 283.46457 283.46457 re\nW n\n"))
+    assert(sheet_contains(data, "0 283.46457 -566.92913 0 453.54331 28.34646 cm\n/Im0 Do"))
+}
+
+test "impossible orientation and channel settings are refused" {
+    let low = SheetPhoto { bytes: sample_jpeg(16, 8), width: 16, height: 8, jpeg: true, orientation: 0 }
+    let high = SheetPhoto { bytes: sample_jpeg(16, 8), width: 16, height: 8, jpeg: true, orientation: 9 }
+    let color = SheetPhoto { bytes: sample_jpeg(16, 8), width: 16, height: 8, jpeg: true, gray: true }
+    let gray = sheet_test_gray_jpeg()
+    gray.gray = false
+    let turned = SheetPhoto { bytes: Vec.filled<u8>(32, 200), width: 4, height: 2, orientation: 6 }
+    let flat = SheetPhoto { bytes: Vec.filled<u8>(32, 200), width: 4, height: 2, gray: true }
+    assert(has_valid_payload(sheet_test_jpeg()))
+    assert(!has_valid_payload(low) && !has_valid_payload(high))
+    assert(!has_valid_payload(color) && !has_valid_payload(gray))
+    assert(!has_valid_payload(turned) && !has_valid_payload(flat))
+}
+
+test "RGBA channels split without mixing alpha" {
+    let pixels: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let rgb: Vec<u8> = [1, 2, 3, 5, 6, 7]
+    let alpha: Vec<u8> = [4, 8]
+    assert(rgba_channels(pixels, 0, 3) == rgb)
+    assert(rgba_channels(pixels, 3, 4) == alpha)
+}
+
+test "photos and placements must pair up" {
+    assert(sheet_test_pair(sheet_test_rgba(4, 2), .None) is .None)
+    let options = example_i_options(.Fit, .Center)
+    let .Some(single) = place_pair(size_from_mm(200.0, 100.0), .None, options) else {
+        assert(false)
+        return
+    }
+    assert(sheet_pdf(sheet_test_rgba(4, 2), .Some(sheet_test_rgba(2, 4)), single) is .None)
+}
+
+test "wrong payload dimensions are refused" {
+    let short = SheetPhoto { bytes: Vec.filled<u8>(31, 0), width: 4, height: 2 }
+    let empty = SheetPhoto { bytes: [], width: 0, height: 2 }
+    let swapped = SheetPhoto { bytes: sample_jpeg(16, 8), width: 8, height: 16, jpeg: true }
+    let broken = SheetPhoto { bytes: [0xFF, 0xD8, 0xFF], width: 16, height: 8, jpeg: true }
+    assert(sheet_test_single(short, .Fit, .Center) is .None)
+    assert(sheet_test_single(empty, .Fit, .Center) is .None)
+    assert(sheet_test_single(swapped, .Fit, .Center) is .None)
+    assert(sheet_test_single(broken, .Fit, .Center) is .None)
+}
+
+test "sheet and rectangle limits are enforced" {
+    assert(is_sheet(LayoutSize { width: 14400.0, height: 14400.0 }))
+    assert(!is_sheet(LayoutSize { width: 14401.0, height: 100.0 }))
+    assert(!is_sheet(LayoutSize { width: 0.0, height: 100.0 }))
+    let sheet = LayoutRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 }
+    assert(holds_rect(sheet, sheet))
+    assert(!holds_rect(sheet, LayoutRect { x: 60.0, y: 0.0, width: 50.0, height: 50.0 }))
+    assert(!holds_rect(sheet, LayoutRect { x: 0.0, y: -1.0, width: 50.0, height: 50.0 }))
+    assert(!is_writable_rect(LayoutRect { x: 0.0, y: 0.0, width: 2000000000.0, height: 1.0 }))
+    assert(!is_writable_rect(LayoutRect { x: 0.0, y: 0.0, width: 0.000001, height: 1.0 }))
+}

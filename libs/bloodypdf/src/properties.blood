@@ -1,0 +1,452 @@
+namespace bloodypdf
+
+/// Longest encoded text object converted by `object_text`.
+/// Conversion grows the text at most three times.
+priv const MAX_TEXT_BYTES: u64 = 65536
+
+priv const REPLACEMENT: u64 = 0xFFFD
+
+/// Page count and the standard text entries of the Info dictionary.
+/// An entry is `None` when it is absent, null or not a text object.
+/// Dates keep their PDF spelling, for example `D:20240131120000Z`.
+pub struct DocumentProperties {
+    pub page_count: u64,
+    pub title: Option<str>,
+    pub author: Option<str>,
+    pub subject: Option<str>,
+    pub keywords: Option<str>,
+    pub creator: Option<str>,
+    pub producer: Option<str>,
+    pub created: Option<str>,
+    pub modified: Option<str>,
+}
+
+/// Reads the document properties. Every page must be valid.
+/// Fails with `LimitExceeded` when an entry is too long to return.
+pub fn properties(data: [u8]) -> DocumentProperties fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let page_count = pages.len()
+    let info = info_dict(data, mut doc)?
+    return DocumentProperties {
+        page_count,
+        title: info_text(data, mut doc, info, "Title")?,
+        author: info_text(data, mut doc, info, "Author")?,
+        subject: info_text(data, mut doc, info, "Subject")?,
+        keywords: info_text(data, mut doc, info, "Keywords")?,
+        creator: info_text(data, mut doc, info, "Creator")?,
+        producer: info_text(data, mut doc, info, "Producer")?,
+        created: info_text(data, mut doc, info, "CreationDate")?,
+        modified: info_text(data, mut doc, info, "ModDate")?,
+    }
+}
+
+/// Converts the bytes of a PDF text string to Unicode.
+/// A byte order mark selects UTF-16 or UTF-8, otherwise PDFDocEncoding applies.
+/// Malformed input becomes U+FFFD. Work and output are linear in the input.
+pub fn pdf_string(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        push_utf16(mut out, bytes, true)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        push_utf16(mut out, bytes, false)
+    } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        push_utf8(mut out, bytes)
+    } else {
+        for i in 0..bytes.len() {
+            push_scalar(mut out, pdf_doc_scalar(bytes[i].to_u64()))
+        }
+    }
+    return match (try out.to_str()) {
+        .Ok(text) => text,
+        // Not reachable, because the decoders above only write valid UTF-8.
+        .Err(_) => "�",
+    }
+}
+
+/// Returns the text of an already resolved string or name.
+/// Returns `None` for other objects and for text above 65536 encoded bytes.
+pub fn object_text(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Option<str> {
+    if text_len(doc, id) > MAX_TEXT_BYTES {
+        return .None
+    }
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Str(span) => .Some(string_text(data, doc, span)),
+        .Name(span) => .Some(pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span)),
+        _ => .None,
+    }
+}
+
+/// Resolves the value of `key`, written without its slash, on a dictionary or stream.
+/// Returns `None` when the value is absent or null, or when `dict` has no entries to search.
+pub fn property_id(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let owner = pdf.resolve_obj(data, mut doc, dict)?
+    let .Some(entries) = dict_of(doc, owner) else { return .None }
+    let name = std.bytes.of_str(key)
+    let found = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), entries, name.view_of())
+    let .Some(value) = found else { return .None }
+    let resolved = pdf.resolve_obj(data, mut doc, value)?
+    if is_null(doc, resolved) {
+        return .None
+    }
+    return .Some(resolved)
+}
+
+priv fn info_dict(data: [u8], mut doc: pdf.Doc) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some((num, _)) = doc.info_ref else { return .None }
+    let id = pdf.get_obj(data, mut doc, num)?
+    let info = pdf.resolve_obj(data, mut doc, id)?
+    if is_null(doc, info) {
+        return .None
+    }
+    let .Some(dict) = dict_of(doc, info) else { fail .InvalidTrailer }
+    return .Some(dict)
+}
+
+priv fn info_text(data: [u8], mut doc: pdf.Doc, info: Option<pdf.ObjId>, key: str) -> Option<str> fails { pdf.Error } {
+    let .Some(dict) = info else { return .None }
+    let .Some(id) = property_id(data, mut doc, dict, key)? else { return .None }
+    if text_len(doc, id) > MAX_TEXT_BYTES {
+        fail .LimitExceeded { what: "document property $key" }
+    }
+    return object_text(data, doc, id)
+}
+
+priv fn dict_of(doc: pdf.Doc, id: pdf.ObjId) -> Option<pdf.ObjId> {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Dict { .. } => .Some(id),
+        .Stream { dict, .. } => .Some(dict),
+        _ => .None,
+    }
+}
+
+priv fn is_null(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Null => true,
+        _ => false,
+    }
+}
+
+/// Encoded length of a string or name, and zero for any other object.
+priv fn text_len(doc: pdf.Doc, id: pdf.ObjId) -> u64 {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Str(span) => span.len,
+        .Name(span) => span.len,
+        _ => 0,
+    }
+}
+
+priv fn string_text(data: [u8], doc: pdf.Doc, span: pdf.ByteSpan) -> str {
+    let raw = std.bytes.Bytes.with_capacity(span.len)
+    pdf.push_span(mut raw, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    return pdf_string(raw.view_of())
+}
+
+/// Decodes the code units after the two byte mark.
+priv fn push_utf16(mut out: std.bytes.Bytes, bytes: [u8], big_endian: bool) {
+    let i: u64 = 2
+    while i + 1 < bytes.len() {
+        let unit = utf16_unit(bytes, i, big_endian)
+        i += 2
+        if unit < 0xD800 || unit > 0xDFFF {
+            push_scalar(mut out, unit)
+        } else {
+            let has_low = unit < 0xDC00 && i + 1 < bytes.len()
+            let low: u64 = if has_low { utf16_unit(bytes, i, big_endian) } else { 0 }
+            if low >= 0xDC00 && low <= 0xDFFF {
+                push_scalar(mut out, 0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00))
+                i += 2
+            } else {
+                push_scalar(mut out, REPLACEMENT)
+            }
+        }
+    }
+    if i < bytes.len() {
+        push_scalar(mut out, REPLACEMENT)
+    }
+}
+
+priv fn utf16_unit(bytes: [u8], at: u64, big_endian: bool) -> u64 {
+    let first = bytes[at].to_u64()
+    let second = bytes[at + 1].to_u64()
+    if big_endian {
+        return first * 256 + second
+    }
+    return second * 256 + first
+}
+
+/// Copies valid sequences after the three byte mark and replaces each other byte.
+priv fn push_utf8(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let i: u64 = 3
+    while i < bytes.len() {
+        let size = utf8_sequence_len(bytes, i)
+        if size == 0 {
+            push_scalar(mut out, REPLACEMENT)
+            i += 1
+        } else {
+            for n in 0..size {
+                out.push_byte(bytes[i + n])
+            }
+            i += size
+        }
+    }
+}
+
+/// Length of the valid UTF-8 sequence at `at`, or zero when there is none.
+priv fn utf8_sequence_len(bytes: [u8], at: u64) -> u64 {
+    let lead = bytes[at]
+    if lead < 0x80 {
+        return 1
+    }
+    if lead < 0xC2 || lead > 0xF4 {
+        return 0
+    }
+    let size: u64 = if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+    if size > bytes.len() - at {
+        return 0
+    }
+    for n in 1..size {
+        if bytes[at + n] < 0x80 || bytes[at + n] > 0xBF {
+            return 0
+        }
+    }
+    // These leads restrict the second byte to exclude overlong forms,
+    // surrogates and values above U+10FFFF.
+    let second = bytes[at + 1]
+    let invalid = (lead == 0xE0 && second < 0xA0)
+        || (lead == 0xED && second > 0x9F)
+        || (lead == 0xF0 && second < 0x90)
+        || (lead == 0xF4 && second > 0x8F)
+    if invalid {
+        return 0
+    }
+    return size
+}
+
+/// Writes a Unicode scalar value as UTF-8.
+priv fn push_scalar(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x80 {
+        out.push_byte(value.to_u8())
+    } else if value < 0x800 {
+        out.push_byte((0xC0 + value / 64).to_u8())
+        out.push_byte((0x80 + value % 64).to_u8())
+    } else if value < 0x10000 {
+        out.push_byte((0xE0 + value / 4096).to_u8())
+        out.push_byte((0x80 + value / 64 % 64).to_u8())
+        out.push_byte((0x80 + value % 64).to_u8())
+    } else {
+        out.push_byte((0xF0 + value / 262144).to_u8())
+        out.push_byte((0x80 + value / 4096 % 64).to_u8())
+        out.push_byte((0x80 + value / 64 % 64).to_u8())
+        out.push_byte((0x80 + value % 64).to_u8())
+    }
+}
+
+/// Maps a PDFDocEncoding byte. Bytes not listed here match Latin-1.
+priv fn pdf_doc_scalar(byte: u64) -> u64 {
+    return match (byte) {
+        0x18 => 0x02D8,
+        0x19 => 0x02C7,
+        0x1A => 0x02C6,
+        0x1B => 0x02D9,
+        0x1C => 0x02DD,
+        0x1D => 0x02DB,
+        0x1E => 0x02DA,
+        0x1F => 0x02DC,
+        0x7F => REPLACEMENT,
+        0x80 => 0x2022,
+        0x81 => 0x2020,
+        0x82 => 0x2021,
+        0x83 => 0x2026,
+        0x84 => 0x2014,
+        0x85 => 0x2013,
+        0x86 => 0x0192,
+        0x87 => 0x2044,
+        0x88 => 0x2039,
+        0x89 => 0x203A,
+        0x8A => 0x2212,
+        0x8B => 0x2030,
+        0x8C => 0x201E,
+        0x8D => 0x201C,
+        0x8E => 0x201D,
+        0x8F => 0x2018,
+        0x90 => 0x2019,
+        0x91 => 0x201A,
+        0x92 => 0x2122,
+        0x93 => 0xFB01,
+        0x94 => 0xFB02,
+        0x95 => 0x0141,
+        0x96 => 0x0152,
+        0x97 => 0x0160,
+        0x98 => 0x0178,
+        0x99 => 0x017D,
+        0x9A => 0x0131,
+        0x9B => 0x0142,
+        0x9C => 0x0153,
+        0x9D => 0x0161,
+        0x9E => 0x017E,
+        0x9F => REPLACEMENT,
+        0xA0 => 0x20AC,
+        0xAD => REPLACEMENT,
+        _ => byte,
+    }
+}
+
+priv fn decoded(bytes: Vec<u8>) -> str {
+    return pdf_string(bytes.view_of())
+}
+
+priv fn is_text(value: Option<str>, expected: str) -> bool {
+    return match (value) {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+/// Builds a one page document. Object 4 is `info` and object 5 is a shared string.
+priv fn sample_pdf(info: str, trailer_entry: str) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << >> >>",
+        info.clone(),
+        "(Shared)",
+    ]
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    out.push_str("%PDF-1.7\n")
+    for n in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_str("${n + 1} 0 obj\n")
+        out.push_str(objects[n])
+        out.push_str("\nendobj\n")
+    }
+    let xref_at = out.len()
+    out.push_str("xref\n0 6\n0000000000 65535 f \n")
+    for n in 0..offsets.len() {
+        let digits = "${offsets[n]}"
+        for _ in digits.len()..10 {
+            out.push_str("0")
+        }
+        out.push_str(digits)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size 6 /Root 1 0 R ")
+    out.push_str(trailer_entry)
+    out.push_str(" >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn properties_outcome(bytes: Vec<u8>) -> str {
+    return match (try properties(bytes.view_of())) {
+        .Ok(_) => "read",
+        .Err(error) => match (error) {
+            .InvalidTrailer => "invalid_trailer",
+            .LimitExceeded { .. } => "limit",
+            _ => "other_error",
+        },
+    }
+}
+
+test "pdf string decodes PDFDocEncoding" {
+    assert(decoded([]) == "")
+    assert(decoded([0x41, 0x80, 0xA0, 0xE9]) == "A•€é")
+    assert(decoded([0x18, 0x93, 0x9E]) == "˘ﬁž")
+    assert(decoded([0x7F, 0x9F, 0xAD]) == "���")
+}
+
+test "pdf string decodes UTF-16 in both byte orders" {
+    assert(decoded([0xFE, 0xFF, 0x00, 0x41, 0x20, 0xAC]) == "A€")
+    assert(decoded([0xFF, 0xFE, 0x41, 0x00, 0xAC, 0x20]) == "A€")
+    assert(decoded([0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00]) == "😀")
+    assert(decoded([0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE]) == "😀")
+    assert(decoded([0xFE, 0xFF]) == "")
+}
+
+test "pdf string replaces malformed UTF-16" {
+    // A high surrogate must not consume the ordinary unit that follows it.
+    assert(decoded([0xFE, 0xFF, 0xD8, 0x3D, 0x00, 0x41]) == "�A")
+    assert(decoded([0xFE, 0xFF, 0xDE, 0x00, 0x00, 0x41]) == "�A")
+    assert(decoded([0xFE, 0xFF, 0xD8, 0x3D]) == "�")
+    assert(decoded([0xFE, 0xFF, 0x00, 0x41, 0x00]) == "A�")
+}
+
+test "pdf string decodes marked UTF-8" {
+    assert(decoded([0xEF, 0xBB, 0xBF, 0x41, 0xC3, 0xA9]) == "Aé")
+    assert(decoded([0xEF, 0xBB, 0xBF, 0xF0, 0x9F, 0x98, 0x80]) == "😀")
+}
+
+test "pdf string replaces malformed UTF-8" {
+    assert(decoded([0xEF, 0xBB, 0xBF, 0xC0, 0x80, 0x41]) == "��A")
+    assert(decoded([0xEF, 0xBB, 0xBF, 0xED, 0xA0, 0x80]) == "���")
+    assert(decoded([0xEF, 0xBB, 0xBF, 0xF4, 0x90, 0x80, 0x80]) == "����")
+    assert(decoded([0xEF, 0xBB, 0xBF, 0x41, 0xE2, 0x82]) == "A��")
+}
+
+test "properties reads standard info entries" {
+    let info = "<< /Title (Report) /Author <FEFF00C9> /Subject 5 0 R /Creator (Editor) /Producer (Library) /CreationDate (D:20240131120000Z) /ModDate (D:20240201) >>"
+    let bytes = sample_pdf(info, "/Info 4 0 R")
+    let found = properties(bytes.view_of())?
+    assert(found.page_count == 1)
+    assert(is_text(found.title, "Report"))
+    assert(is_text(found.author, "É"))
+    assert(is_text(found.subject, "Shared"))
+    assert(found.keywords.is_none())
+    assert(is_text(found.creator, "Editor"))
+    assert(is_text(found.producer, "Library"))
+    assert(is_text(found.created, "D:20240131120000Z"))
+    assert(is_text(found.modified, "D:20240201"))
+}
+
+test "properties leaves absent and unusable entries empty" {
+    let without_info = sample_pdf("null", "")
+    let empty = properties(without_info.view_of())?
+    assert(empty.page_count == 1)
+    assert(empty.title.is_none())
+    let odd_types = sample_pdf("<< /Title 7 /Author null /Keywords () >>", "/Info 4 0 R")
+    let found = properties(odd_types.view_of())?
+    assert(found.title.is_none())
+    assert(found.author.is_none())
+    assert(is_text(found.keywords, ""))
+}
+
+test "properties reports invalid input" {
+    assert(properties_outcome(std.bytes.of_str("not a pdf")) == "other_error")
+    assert(properties_outcome(sample_pdf("(text)", "/Info 4 0 R")) == "invalid_trailer")
+}
+
+test "properties bounds each entry" {
+    let text = ""
+    for _ in 0..MAX_TEXT_BYTES {
+        text.push("a")
+    }
+    assert(properties_outcome(sample_pdf("<< /Title ($text) >>", "/Info 4 0 R")) == "read")
+    text.push("a")
+    assert(properties_outcome(sample_pdf("<< /Title ($text) >>", "/Info 4 0 R")) == "limit")
+}
+
+test "property id and object text handle names and other objects" {
+    let bytes = sample_pdf("null", "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let page = pdf.get_obj(bytes.view_of(), mut doc, 3)?
+    let .Some(kind) = property_id(bytes.view_of(), mut doc, page, "Type")? else {
+        assert(false)
+        return
+    }
+    assert(is_text(object_text(bytes.view_of(), doc, kind), "Page"))
+    assert(object_text(bytes.view_of(), doc, page).is_none())
+    let missing = property_id(bytes.view_of(), mut doc, page, "Missing")?
+    assert(missing.is_none())
+    let on_name = property_id(bytes.view_of(), mut doc, kind, "Type")?
+    assert(on_name.is_none())
+}
+
+test "missing info object keeps page count" {
+    let props = properties(sample_pdf("null", "/Info 99 0 R").view_of())?
+    assert(props.page_count == 1 && props.title.is_none())
+}
+
+test "missing info key keeps other entries" {
+    let props = properties(sample_pdf("<< /Title 99 0 R /Author (A) >>", "/Info 4 0 R").view_of())?
+    assert(props.title.is_none() && props.author is .Some("A"))
+}

@@ -1,0 +1,188 @@
+namespace layers
+
+/// Bytes at the start of a file in which viewers look for the header.
+priv const HEADER_SEARCH_BYTES: u64 = 1024
+
+/// Length of a header such as `%PDF-1.7`.
+priv const HEADER_BYTES: u64 = 8
+
+/// Deepest nesting of a rewritten object.
+priv const MAX_REWRITE_DEPTH: u64 = 64
+
+/// What the reader should open instead of the original file.
+pub struct Outcome {
+    /// The file with its hidden layers marked, or nothing when no change is needed.
+    pub marked: Option<Vec<u8>>
+    /// The name that every hidden layer has in `marked`. Empty when nothing is marked.
+    pub name: str = ""
+    /// False when some layers could not be checked, so hidden content may remain.
+    pub checked: bool
+}
+
+/// Marks the content that a viewer hides when it opens the file.
+/// The result starts with the original bytes, without anything before the PDF
+/// header, and adds an incremental update. In it each hidden group or
+/// membership dictionary gets the name in the outcome, and each image or form
+/// that belongs to a hidden layer is an empty form. The name depends on every
+/// byte of the file, so a file cannot contain it and pass off a shown layer.
+/// The result is only meant for reading. It must never be saved for the user.
+pub fn mark_hidden(data: [u8]) -> Outcome {
+    let start = header_start(data)
+    let body = data[start..data.len()]
+    match (try pdf.parse_doc(body)) {
+        .Ok(doc) => { return mark_document(body, Source { doc, work: 0 }) }
+        .Err(_) => {}
+    }
+    if start >= HEADER_BYTES {
+        // The table counts from the first byte, so the header moves there instead.
+        let moved = data.to_vec()
+        for i in 0..HEADER_BYTES { moved[i] = data[start + i] }
+        match (try pdf.parse_doc(moved.view_of())) {
+            .Ok(doc) => { return mark_document(moved.view_of(), Source { doc, work: 0 }) }
+            .Err(_) => {}
+        }
+    }
+    return Outcome { marked: .None, checked: !mentions_layers(data) }
+}
+
+/// Returns zero when there is no header, which parsing then refuses.
+priv fn header_start(data: [u8]) -> u64 {
+    let end = std.num.min<u64>(data.len(), HEADER_SEARCH_BYTES)
+    let at = std.bytes.find(data, 0, end, "%PDF-")
+    return if at < end { at } else { 0 }
+}
+
+priv fn mark_document(data: [u8], move source: Source) -> Outcome {
+    let catalog = match (try read_catalog(data, mut source)) {
+        .Ok(found) => found,
+        .Err(_) => { return Outcome { marked: .None, checked: !mentions_layers(data) } }
+    }
+    let .Some(properties) = catalog.layers else { return Outcome { marked: .None, checked: true } }
+    let layers = match (try read_layers(data, mut source, properties)) {
+        .Ok(found) => move found,
+        .Err(_) => { return Outcome { marked: .None, checked: false } }
+    }
+    let marks = new_marks()
+    for group in layers.hidden { mark_name(mut marks, group) }
+    walk_pages(data, mut source, mut layers, mut marks, catalog.pages)
+    if marks.owners.len() == 0 && marks.emptied.len() == 0 {
+        return Outcome { marked: .None, checked: marks.complete }
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(data))
+    let name = "bloodypdf:hidden:${digest[0..32]}"
+    return match (try write_marks(data, source, mut marks, name)) {
+        .Ok(updated) => Outcome { marked: .Some(move updated), name, checked: marks.complete },
+        .Err(_) => Outcome { marked: .None, checked: false },
+    }
+}
+
+@derive(Copy)
+priv struct Catalog {
+    priv pages: Place,
+    priv layers: Option<Place>,
+}
+
+priv fn read_catalog(data: [u8], mut source: Source) -> Catalog fails { pdf.Error } {
+    let .Some((number, _)) = source.doc.root_ref else { fail .InvalidTrailer }
+    let root = pdf.get_obj(data, mut source.doc, number)?
+    let catalog = Place { id: root, owner: Owner { number, root } }
+    let found = lookup(data, mut source, catalog, "Pages")?
+    let .Some(pages) = found else { fail .InvalidPageTree { msg: "missing pages" } }
+    return Catalog { pages, layers: lookup(data, mut source, catalog, "OCProperties")? }
+}
+
+/// Appends the update. An object that cannot be written again stays as it is.
+priv fn write_marks(data: [u8], source: Source, mut marks: Marks, name: str) -> Vec<u8> fails { pdf.Error } {
+    let edits = revisions.start_edits(source.doc)?
+    let blank = "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream"
+    for number in marks.emptied.items_view() {
+        let stored = try revisions.replace_object(mut edits, number, std.bytes.of_str(blank))
+        if stored is .Err(_) { marks.complete = false }
+    }
+    for number in marks.owners.keys_view() {
+        if marks.emptied.contains(number) { continue }
+        let .Some(root) = marks.owners.lookup(number) else { continue }
+        let stored = try rewrite(data, source.doc, marks.named, name, mut edits, number, root)
+        if stored is .Err(_) { marks.complete = false }
+    }
+    return revisions.finish_edits(data, source.doc, edits)?
+}
+
+/// Writes one object again with the reserved name on every marked dictionary.
+priv fn rewrite(
+    data: [u8],
+    doc: pdf.Doc,
+    named: Set<pdf.ObjId>,
+    name: str,
+    mut edits: revisions.Edits,
+    number: u32,
+    root: pdf.ObjId,
+) fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    if pdf.arena_get(doc.arena, root) is .Stream { dict, data_start, data_len, .. } {
+        write_dict(mut out, data, doc, named, name, dict, "Length", "/Length $data_len", 0)?
+        out.push_str("\nstream\n")
+        out.push_bytes(data[data_start..data_start + data_len])
+        out.push_str("\nendstream")
+    } else {
+        write_value(mut out, data, doc, named, name, root, 0)?
+    }
+    revisions.replace_object(mut edits, number, out.into_vec())?
+}
+
+priv fn write_value(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    doc: pdf.Doc,
+    named: Set<pdf.ObjId>,
+    name: str,
+    id: pdf.ObjId,
+    depth: u64,
+) fails { pdf.Error } {
+    if depth > MAX_REWRITE_DEPTH { fail .DepthLimitExceeded }
+    match (pdf.arena_get(doc.arena, id)) {
+        .Dict { .. } => {
+            let is_named = named.contains(id)
+            let omitted = if is_named { "Name" } else { "" }
+            let added = if is_named { "/Name ($name)" } else { "" }
+            write_dict(mut out, data, doc, named, name, id, omitted, added, depth)?
+        }
+        .Array { start, len } => {
+            out.push_str("[")
+            for i in 0..len.to_u64() {
+                out.push_str(" ")
+                write_value(mut out, data, doc, named, name, doc.arena.items()[start.to_u64() + i], depth + 1)?
+            }
+            out.push_str(" ]")
+        }
+        _ => { bloodypdf.copy_value(mut out, data, doc, id)? }
+    }
+}
+
+/// Copies the entries except `omitted` and ends with `added`.
+priv fn write_dict(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    doc: pdf.Doc,
+    named: Set<pdf.ObjId>,
+    name: str,
+    id: pdf.ObjId,
+    omitted: str,
+    added: str,
+    depth: u64,
+) fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "layer dictionary" }
+    }
+    let skipped = std.bytes.of_str(omitted)
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let entry = doc.arena.entries()[start.to_u64() + i]
+        if !omitted.is_empty() && span_is(data, doc, entry.key, skipped.view_of()) { continue }
+        out.push_str(" ")
+        bloodypdf.copy_key(mut out, data, doc, entry.key)?
+        out.push_str(" ")
+        write_value(mut out, data, doc, named, name, entry.val, depth + 1)?
+    }
+    out.push_str(" $added >>")
+}

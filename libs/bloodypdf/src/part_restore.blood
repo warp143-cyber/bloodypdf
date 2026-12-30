@@ -1,0 +1,234 @@
+namespace bloodypdf
+
+/// Rebuilds the catalog of one generated chapter from the features that can be restored.
+/// `data`, `doc` and `pages` describe the source. `generated` is the unedited writer output.
+/// Labels and bookmarks come from the source. Links and fields come from the generated part.
+/// Fails when either the generated part or the restored part has an unexpected layout.
+priv fn restore_part(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    chapter: Chapter,
+    generated: [u8],
+    mut losses: PartLosses,
+    layers: LayerPlan,
+) -> Vec<u8> fails { pdf.Error } {
+    let page_count = restore_page_count(chapter, pages.len())?
+    let part_doc = pdf.parse_doc(generated)?
+    let part_pages = restore_check_layout(generated, mut part_doc, page_count)?
+    let edits = PartEdits { total: part_doc.declared_size, replacements: Map.new(), extra: [] }
+
+    let removed = clean_links(generated, mut part_doc, part_pages.view_of(), mut edits)?
+    losses.removed_links += removed
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<< /Type /Catalog /Pages 2 0 R")
+    if !append_labels(mut catalog, data, mut doc, chapter)? {
+        losses.missing_labels = true
+    }
+    let _ = append_outline(mut catalog, mut edits, data, mut doc, pages, chapter)?
+    if layers.states.len() > 0 {
+        let _ = append_layers(mut catalog, generated, mut part_doc, layers.states)?
+    }
+    let fields = scan_form(generated, mut part_doc, part_pages.view_of(), FIELD_STEPS)?
+    let dropped = prune_kids(generated, mut part_doc, part_pages.view_of(), mut edits)?
+    if fields.supported && !fields.roots.is_empty() {
+        let style = field_defaults(data, mut doc, mut edits, fields.helv)?
+        let entry = field_form_entry(fields, style, FIELD_OUTPUT)?
+        catalog.push_bytes(entry.view_of())
+    }
+    catalog.push_str(" >>")
+    let body = catalog.into_vec()
+    put_body(mut edits, 1, move body)?
+
+    let restored = assemble_part(generated, edits)?
+    let restored_doc = pdf.parse_doc(restored.view_of())?
+    if restored_doc.declared_size != edits.total + edits.extra.len() {
+        fail .InvalidTrailer
+    }
+    let _ = restore_check_layout(restored.view_of(), mut restored_doc, page_count)?
+    if removed > 0 || dropped > 0 {
+        // A removed annotation can own other objects. Keep anything still in use.
+        let cleanup = PartEdits { total: restored_doc.declared_size, replacements: Map.new(), extra: [] }
+        if remove_unused(restored.view_of(), mut restored_doc, mut cleanup)? > 0 {
+            return assemble_part(restored.view_of(), cleanup)?
+        }
+    }
+    return restored
+}
+
+/// Returns the number of pages in a one-based inclusive range within the source.
+priv fn restore_page_count(chapter: Chapter, source_pages: u64) -> u64 fails { pdf.Error } {
+    if chapter.first == 0 || chapter.last < chapter.first || chapter.last > source_pages {
+        fail .InvalidPageRange { msg: "chapter is outside the source pages" }
+    }
+    return chapter.last - chapter.first + 1
+}
+
+/// Checks the layout that part edits rely on and returns the pages.
+/// The catalog is object 1 and page `i` is object `3 + i`, all with generation zero.
+priv fn restore_check_layout(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page_count: u64,
+) -> Vec<pdf.PageInfo> fails { pdf.Error } {
+    let .Some((root_num, root_gen)) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    if root_num != 1 || root_gen != 0 || doc.has_xref_stream {
+        fail .InvalidTrailer
+    }
+    // Every object takes more than one byte, so a larger size cannot be genuine.
+    if doc.declared_size < page_count + 3 || doc.declared_size > data.len() {
+        fail .InvalidTrailer
+    }
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    if pages.len() != page_count {
+        fail .InvalidPageTree { msg: "part has an unexpected page count" }
+    }
+    for i in 0..pages.len() {
+        if pages[i].obj_num.to_u64() != i + 3 || pages[i].gen != 0 {
+            fail .InvalidPageTree { msg: "part pages are not numbered in order" }
+        }
+    }
+    return pages
+}
+
+/// Writes pages without restoration, whatever `write_chapter` is connected to.
+priv fn restore_test_generate(data: [u8], first: u64, last: u64) -> Vec<u8> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let selected: Vec<u64> = []
+    for page in first..=last {
+        selected.push(page - 1)
+    }
+    let w = pdf.Writer.new(4096)
+    pdf.append_doc_pages(mut w, data, mut doc, pages.view_of(), selected.view_of())?
+    pdf.finish_pdf(mut w)?
+    return w.out.into_vec()
+}
+
+priv fn restore_test_run(data: [u8], chapter: Chapter, generated: [u8]) -> Vec<u8> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let losses = PartLosses { removed_links: 0, missing_labels: false }
+    let layers = empty_layers()
+    include_layers(data, mut doc, mut layers)?
+    return restore_part(data, mut doc, pages.view_of(), chapter, generated, mut losses, layers)?
+}
+
+priv fn restore_test_outcome(data: [u8], first: u64, last: u64, generated: [u8]) -> str {
+    let chapter = Chapter { title: "Test", first, last }
+    return match (try restore_test_run(data, chapter, generated)) {
+        .Ok(_) => "restored",
+        .Err(error) => match (error) {
+            .InvalidPageRange { msg } => "range $msg",
+            .InvalidPageTree { msg } => "tree $msg",
+            .InvalidTrailer => "trailer",
+            _ => chapter_error(error),
+        },
+    }
+}
+
+/// The second page starts the chapter "One", so page 1 is front matter.
+priv fn restore_test_book() -> Vec<u8> {
+    return marked_book("/Outlines 6 0 R /PageLabels << /Nums [0 << /S /D >>] >>", [
+        "<< /First 7 0 R /Last 7 0 R /Count 1 >>",
+        "<< /Title (One) /Parent 6 0 R /Dest [4 0 R /Fit] >>",
+    ])
+}
+
+test "restore part rebuilds labels and bookmarks" {
+    let data = restore_test_book()
+    let generated = restore_test_generate(data.view_of(), 2, 3)?
+    let before = inventory(generated.view_of())?
+    assert(!before.labels)
+    assert(!before.outlines)
+
+    let chapter = Chapter { title: "One", first: 2, last: 3 }
+    let restored = restore_test_run(data.view_of(), chapter, generated.view_of())?
+    let after = inventory(restored.view_of())?
+    assert(after.labels)
+    assert(after.outlines)
+    assert(!after.forms)
+    assert(page_widths(restored.view_of())? == "20,30")
+    assert(chapter_list(chapters(restored.view_of())?) == "One 1-2")
+}
+
+test "restore part adds nothing to a plain document" {
+    let data = marked_book("", [])
+    let generated = restore_test_generate(data.view_of(), 1, 1)?
+    let chapter = Chapter { title: "Front matter", first: 1, last: 1 }
+    let restored = restore_test_run(data.view_of(), chapter, generated.view_of())?
+    let found = inventory(restored.view_of())?
+    assert(!found.labels)
+    assert(!found.outlines)
+    assert(!found.forms)
+    assert(page_widths(restored.view_of())? == "10")
+}
+
+test "restore part rejects ranges outside the source" {
+    let data = marked_book("", [])
+    let generated = restore_test_generate(data.view_of(), 1, 3)?
+    let expected = "range chapter is outside the source pages"
+    assert(restore_test_outcome(data.view_of(), 0, 2, generated.view_of()) == expected)
+    assert(restore_test_outcome(data.view_of(), 3, 2, generated.view_of()) == expected)
+    assert(restore_test_outcome(data.view_of(), 2, 4, generated.view_of()) == expected)
+    assert(restore_test_outcome(data.view_of(), 1, 3, generated.view_of()) == "restored")
+}
+
+test "restore part rejects an unexpected generated layout" {
+    let data = marked_book("", [])
+    let generated = restore_test_generate(data.view_of(), 1, 3)?
+    let extra_page = restore_test_outcome(data.view_of(), 1, 2, generated.view_of())
+    assert(extra_page == "tree part has an unexpected page count")
+
+    // The replacement has the original length, so xref offsets stay valid.
+    let text = std.text.from_utf8(marked_book("", [])) ?? ""
+    let swapped = std.bytes.of_str(text.replace("[3 0 R 4 0 R", "[4 0 R 3 0 R"))
+    let reordered = restore_test_outcome(data.view_of(), 1, 3, swapped.view_of())
+    assert(reordered == "tree part pages are not numbered in order")
+
+    let broken = std.bytes.of_str("not a pdf")
+    assert(restore_test_outcome(data.view_of(), 1, 3, broken.view_of()) != "restored")
+}
+
+test "restore layout rejects sizes and roots that do not fit" {
+    let data = marked_book("", [])
+    let doc = pdf.parse_doc(data.view_of())?
+    let size = doc.declared_size
+    assert(restore_check_layout(data.view_of(), mut doc, 3)?.len() == 3)
+
+    doc.declared_size = 5
+    assert(restore_test_layout(data.view_of(), mut doc) == "trailer")
+    doc.declared_size = data.len() + 1
+    assert(restore_test_layout(data.view_of(), mut doc) == "trailer")
+    doc.declared_size = size
+    doc.root_ref = .Some((2, 0))
+    assert(restore_test_layout(data.view_of(), mut doc) == "trailer")
+    doc.root_ref = .None
+    assert(restore_test_layout(data.view_of(), mut doc) == "trailer")
+}
+
+priv fn restore_test_layout(data: [u8], mut doc: pdf.Doc) -> str {
+    return match (try restore_check_layout(data, mut doc, 3)) {
+        .Ok(_) => "accepted",
+        .Err(error) => match (error) {
+            .InvalidTrailer => "trailer",
+            _ => chapter_error(error),
+        },
+    }
+}
+
+/// Requires `split_bookmarks` to pass each generated part through `restore_part`.
+test "split bookmarks restores every part" {
+    let data = restore_test_book()
+    let parts = split_bookmarks(data.view_of())?
+    assert(parts.files.len() == 2)
+    assert(page_widths(parts.files[0].view_of())? == "10")
+    assert(page_widths(parts.files[1].view_of())? == "20,30")
+    let front = inventory(parts.files[0].view_of())?
+    let one = inventory(parts.files[1].view_of())?
+    assert(front.labels)
+    assert(one.labels)
+    assert(one.outlines)
+}

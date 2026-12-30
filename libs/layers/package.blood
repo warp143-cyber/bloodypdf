@@ -1,0 +1,9 @@
+Package {
+    name: "layers"
+    caps: []
+    deps: [
+        Dep { name: "pdf", source: .Blood, caps: [] }
+        Dep { name: "bloodypdf", source: .Path { path: "../bloodypdf" }, caps: [] }
+        Dep { name: "revisions", source: .Path { path: "../revisions" }, caps: [] }
+    ]
+}

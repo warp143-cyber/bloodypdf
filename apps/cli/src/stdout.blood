@@ -1,0 +1,180 @@
+namespace cli
+
+/// Standard streams may block even for a one-line status. Disarm before returning.
+/// If the job was already cancelled, still attempt its final cancellation notice.
+priv fn send_line(text: str, stderr: bool, status: u8) -> u8 needs { std.sys.Stdio, output.Publication } {
+    let delivered = false
+    send_line_tracked(text, stderr, status, mut delivered)
+}
+
+/// Same as send_line, and also tells whether the whole line was written.
+/// A signal can arrive after the write, so delivered may be true even when this returns 130.
+priv fn send_line_tracked(text: str, stderr: bool, status: u8, mut delivered: bool) -> u8
+    needs { std.sys.Stdio, output.Publication } {
+    delivered = false
+    let bytes = std.bytes.of_str("$text\n")
+    let fd: i32 = if stderr { 2 } else { 1 }
+    let stopped = output.Publication.stream_fd(fd) != 0
+    if stopped && (status != 130 || output.Publication.begin_notice(fd, bytes.len()) == 0) {
+        return 130
+    }
+    delivered = try {
+        if stderr { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+        else { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if output.Publication.stream_fd(-1) != 0 && !stopped { return 130 }
+    if !delivered { return undelivered(status) }
+    status
+}
+
+/// A lost diagnostic turns success into an output error. An earlier failure keeps its own status.
+priv fn undelivered(status: u8) -> u8 {
+    if status == 0 { 4 } else { status }
+}
+
+/// Sends the JSON reply or the human error to stderr. Human success is silent.
+priv fn binary_reply(json: bool, value: str, message: str, status: u8) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if json { return send_line(value, true, status) }
+    if status != 0 { return send_line(message, true, status) }
+    status
+}
+
+priv fn refuse_terminal(opts: Options) -> u8 needs { std.sys.Stdio, output.Publication } {
+    binary_reply(opts.json, error_json("output_error", "terminal_output", opts.output),
+        "Refusing to write PDF bytes to a terminal", 4)
+}
+
+/// Writes a finished PDF to stdout. The caller checks cancellation immediately before this call.
+/// Success and warnings are reported only after every byte has been written.
+priv fn publish_standard_output(opts: Options, bytes: [u8], count: u64, warnings: [str])
+    -> u8 needs { std.sys.Stdio, output.Publication } {
+    let dest = opts.output
+    if std.sys.Stdio.is_tty(1) { return refuse_terminal(opts) }
+    let written = false
+    if output.Publication.stream_fd(1) == 0 {
+        written = try {
+            std.sys.Stdio.write_out_no_sigpipe(bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    if output.Publication.stream_fd(-1) != 0 { return interrupted(opts) }
+    if !written {
+        return binary_reply(opts.json, error_json("output_error", "write_failed", dest), "Could not write stdout", 4)
+    }
+    if !opts.json {
+        for i in 0..warnings.len() {
+            let status = send_line(warnings[i], true, 0)
+            if status != 0 { return status }
+        }
+    }
+    binary_reply(opts.json, saved_json(dest, count, bytes.len(), opts.limit, warnings), "", 0)
+}
+
+priv fn stdout_test_options(json: bool) -> Options {
+    Options {
+        inputs: [],
+        output: "-",
+        limit: .Some(100),
+        floor: 55,
+        edge: .None,
+        before: .None,
+        json: json,
+    }
+}
+
+priv fn captured_stdout_is(expected: [u8]) -> bool needs { std.sys.Stdio.CaptureControl } {
+    let actual = std.sys.Stdio.Capture.stdout_bytes()
+    if actual.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if actual[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn captured_stderr_is(expected: str) -> bool needs { std.sys.Stdio.CaptureControl } {
+    let actual = std.sys.Stdio.Capture.stderr_text() ?? return false
+    actual == expected
+}
+
+test "binary output is exact and human success is silent" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        assert(publish_standard_output(stdout_test_options(false), [37, 80, 0, 255, 10], 1, []) == 0)
+        assert(captured_stdout_is([37, 80, 0, 255, 10]))
+        assert(captured_stderr_is(""))
+    }
+}
+
+test "binary output sends human warnings to stderr in order" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        assert(publish_standard_output(stdout_test_options(false), [0, 255], 1, ["first", "second"]) == 0)
+        assert(captured_stdout_is([0, 255]))
+        assert(captured_stderr_is("first\nsecond\n"))
+    }
+}
+
+test "binary output sends one json reply to stderr" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        assert(publish_standard_output(stdout_test_options(true), [0, 255], 3, ["Detail may be lost"]) == 0)
+        assert(captured_stdout_is([0, 255]))
+        assert(captured_stderr_is("{\"outcome\":\"saved\",\"path\":\"-\",\"page_count\":3,\"actual_bytes\":2,\"limit_bytes\":100,\"warnings\":[\"Detail may be lost\"]}\n"))
+    }
+}
+
+test "terminal refusal writes no pdf bytes or warnings" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert(publish_standard_output(stdout_test_options(false), [0, 255], 1, ["unused"]) == 4)
+        assert(captured_stdout_is([]))
+        assert(captured_stderr_is("Refusing to write PDF bytes to a terminal\n"))
+    }
+}
+
+test "terminal refusal has a json reply" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert(publish_standard_output(stdout_test_options(true), [0, 255], 1, ["unused"]) == 4)
+        assert(captured_stdout_is([]))
+        assert(captured_stderr_is("{\"outcome\":\"output_error\",\"reason\":\"terminal_output\",\"path\":\"-\"}\n"))
+    }
+}
+
+test "rejected binary jobs reply only on stderr" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        assert(binary_reply(true, miss_json(200, 100), "unused", 2) == 2)
+        assert(binary_reply(false, "unused", "Usage error", 3) == 3)
+        assert(captured_stdout_is([]))
+        assert(captured_stderr_is("{\"outcome\":\"limit_missed\",\"actual_bytes\":200,\"limit_bytes\":100}\nUsage error\n"))
+    }
+}
+
+test "human success ignores the message" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        assert(binary_reply(false, "unused", "unused", 0) == 0)
+        assert(captured_stdout_is([]))
+        assert(captured_stderr_is(""))
+    }
+}
+
+test "tracked lines report delivery apart from status" {
+    provide { std.sys.Stdio.Capture, output.Publication } {
+        let delivered = false
+        assert(send_line_tracked("row", false, 0, mut delivered) == 0)
+        assert(delivered)
+        delivered = false
+        assert(send_line_tracked("problem", true, 2, mut delivered) == 2)
+        assert(delivered)
+        assert(captured_stdout_is(std.bytes.of_str("row\n")))
+        assert(captured_stderr_is("problem\n"))
+    }
+}
+
+test "lost diagnostics never report success" {
+    assert(undelivered(0) == 4)
+    assert(undelivered(2) == 2)
+    assert(undelivered(130) == 130)
+}

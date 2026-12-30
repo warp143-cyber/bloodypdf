@@ -1,0 +1,884 @@
+namespace bloodypdf
+
+/// Output pages copied from one original with a form. Pages are zero-based and
+/// `end` is exclusive. `source` is the index of the original.
+@derive(Copy)
+priv struct MergeFormRun {
+    priv source: u64,
+    priv start: u64,
+    priv end: u64,
+}
+
+/// An indirect widget or parent field with the original it came from.
+@derive(Copy)
+priv struct StyleNode {
+    priv num: u32,
+    priv source: u64,
+}
+
+/// A supported font under its escaped name, which includes the slash.
+priv struct StyleFont {
+    priv name: str,
+    priv body: str,
+}
+
+/// Valid form defaults read from one original.
+priv struct SourceStyle {
+    priv alignment: Option<i64>,
+    priv appearance: Option<str>,
+    priv fonts: Vec<StyleFont>,
+    /// Escaped names of the fonts that cannot be copied.
+    priv unsupported: Vec<str>,
+}
+
+/// Defaults of one original, expressed with the font names of the merged form.
+priv struct StyleRules {
+    priv alignment: Option<i64>,
+    priv appearance: Option<str>,
+    /// Merged name of every font of the original. The name of an unsupported font
+    /// has no resource in the merged form.
+    priv outputs: Map<str, str>,
+    /// True when at least one font has a new name.
+    priv renamed: bool,
+}
+
+/// Font resources of the merged form with the work still allowed.
+priv struct StyleMerge {
+    priv programs: EmbeddedFontBudget,
+    priv steps: u64,
+    /// Bytes of all font bodies read, including repeated ones.
+    priv read_bytes: u64,
+    priv body_bytes: u64,
+    priv need_appearances: bool,
+    /// Font names of all originals. A new name must not equal any of them.
+    priv reserved: Set<str>,
+    /// Font names already present in `entries`.
+    priv taken: Set<str>,
+    /// Last number tried for each repeated font name.
+    priv serials: Map<str, u64>,
+    /// Merged name for each pair of original name and body.
+    priv placed: Map<str, str>,
+    priv entries: std.bytes.Bytes,
+}
+
+/// Combines the form defaults of several originals.
+/// Each root field without its own Q or DA receives the default of its original.
+/// Equal fonts are shared. A different font under a used name gets a new name,
+/// and the appearances of its original are changed to select that name.
+/// An unsupported font is not copied. Its name also changes when another font
+/// uses it, so that its fields never select the font of a different original.
+/// `data` must be writer output with separate field objects for each original.
+/// Runs must be sorted and must not overlap.
+/// The result is empty when a widget cannot be listed in a form.
+/// Fails when an appearance that may use a renamed font cannot be read safely.
+/// `edits` may be incomplete after a failure and must then be discarded.
+/// Apply any field renames in a separate pass before calling this function.
+priv fn style_merged_fields(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    sources: [Source],
+    runs: [MergeFormRun],
+    mut edits: PartEdits,
+    helv: Option<u32>,
+) -> FieldStyle fails { pdf.Error } {
+    style_check_runs(runs, sources.len(), pages.len())?
+    let .Some(nodes) = style_collect_nodes(data, mut doc, pages, runs, helv)? else {
+        return FieldStyle { entries: std.bytes.Bytes.new(), has_fonts: false }
+    }
+
+    // Every original name must be known before a new font name can be chosen.
+    let state = style_new_merge()
+    let positions: Map<u64, u64> = Map.new()
+    let styles: Vec<SourceStyle> = []
+    for i in 0..nodes.len() {
+        let source = nodes[i].source
+        if !positions.contains(source) {
+            positions.insert(source, styles.len())
+            styles.push(style_read_source(sources[source].bytes.view_of(), mut state, mut edits, helv.is_some())?)
+        }
+    }
+    // Every merged font must be placed before unsupported names can be checked.
+    for i in 0..styles.len() {
+        for j in 0..styles[i].fonts.len() {
+            let _ = style_place_font(mut state, mut edits, styles[i].fonts[j].name, styles[i].fonts[j].body)?
+        }
+    }
+    style_place_widget_font(mut state, helv)?
+    let rules: Vec<StyleRules> = []
+    for i in 0..styles.len() {
+        rules.push(style_source_rules(mut state, mut edits, styles[i])?)
+    }
+
+    let scan = style_scan(doc, FIELD_STEPS, .None)
+    let output_left: u64 = MERGED_NAMES_OUTPUT
+    for i in 0..nodes.len() {
+        let .Some(at) = positions.lookup(nodes[i].source) else {
+            fail .Unsupported { what: "form field without a source" }
+        }
+        let changed = style_node_change(data, mut doc, mut scan, nodes[i].num, rules[at])?
+        if changed is .Some(body) {
+            let num = nodes[i].num.to_u64()
+            // The body is copied from `data`, which would undo an earlier edit.
+            if edits.replacements.contains(num) {
+                fail .Unsupported { what: "form field with a pending edit" }
+            }
+            if body.len() > output_left {
+                fail .LimitExceeded { what: "styled form field output" }
+            }
+            output_left -= body.len()
+            put_body(mut edits, num, std.bytes.of_str(body))?
+        }
+    }
+    return style_form_entries(state, helv.is_some())?
+}
+
+priv fn style_check_runs(runs: [MergeFormRun], sources: u64, pages: u64) fails { pdf.Error } {
+    let next: u64 = 0
+    for i in 0..runs.len() {
+        if runs[i].source >= sources || runs[i].start < next || runs[i].end < runs[i].start || runs[i].end > pages {
+            fail .InvalidPageRange { msg: "invalid pages for a merged form" }
+        }
+        next = runs[i].end
+    }
+}
+
+priv fn style_new_merge() -> StyleMerge {
+    return StyleMerge {
+        programs: EmbeddedFontBudget { left: FONT_PROGRAM_BYTES },
+        steps: FIELD_STEPS,
+        read_bytes: 0,
+        body_bytes: 0,
+        need_appearances: false,
+        reserved: Set.new(),
+        taken: Set.new(),
+        serials: Map.new(),
+        placed: Map.new(),
+        entries: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn style_scan(doc: pdf.Doc, steps: u64, helv: Option<u32>) -> FieldScan {
+    return FieldScan {
+        steps: steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: helv,
+        supported: true,
+    }
+}
+
+/// Lists the widgets and parent fields of all runs, each one once.
+/// Returns `None` when a widget or a parent field is not an indirect object.
+priv fn style_collect_nodes(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    runs: [MergeFormRun],
+    helv: Option<u32>,
+) -> Option<Vec<StyleNode>> fails { pdf.Error } {
+    // One scan bounds the total work. A known font also avoids searching for one.
+    let scan = style_scan(doc, FIELD_STEPS, helv)
+    let owners: Map<u32, u64> = Map.new()
+    let nodes: Vec<StyleNode> = []
+    for i in 0..runs.len() {
+        let source = runs[i].source
+        // A new set holds only the fields that this run reaches.
+        scan.visited = Set.new()
+        for page in runs[i].start..runs[i].end {
+            field_scan_page(data, mut doc, mut scan, page + 1, pages[page].obj_num)?
+        }
+        if !scan.supported {
+            return .None
+        }
+        let found = scan.visited.items_view()
+        for j in 0..found.len() {
+            let num = found[j]
+            if owners.lookup(num) is .Some(owner) {
+                if owner != source {
+                    fail .Unsupported { what: "form field shared by several sources" }
+                }
+            } else {
+                owners.insert(num, source)
+                nodes.push(StyleNode { num: num, source: source })
+            }
+        }
+    }
+    return .Some(nodes)
+}
+
+/// Reads one original and charges its lookups to the shared step limit.
+priv fn style_read_source(data: [u8], mut state: StyleMerge, mut edits: PartEdits, has_widget_helv: bool) -> SourceStyle fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let scan = style_scan(doc, state.steps, .None)
+    let style = style_read_form(data, mut doc, mut scan, mut state, mut edits, has_widget_helv)?
+    state.steps = scan.steps
+    return style
+}
+
+priv fn style_read_form(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut state: StyleMerge,
+    mut edits: PartEdits,
+    has_widget_helv: bool,
+) -> SourceStyle fails { pdf.Error } {
+    let style = SourceStyle { alignment: .None, appearance: .None, fonts: [], unsupported: [] }
+    let .Some((root_num, _)) = doc.root_ref else { fail .InvalidTrailer }
+    field_spend(doc, mut scan, 1)?
+    let root = pdf.get_obj(data, mut doc, root_num)?
+    let .Some(form) = field_child(data, mut doc, mut scan, root, "AcroForm")? else { return style }
+
+    let appearances = field_child(data, mut doc, mut scan, form.id, "NeedAppearances")?
+    if appearances is .Some(value) {
+        if pdf.arena_get(doc.arena, value.id) is .Bool(true) {
+            state.need_appearances = true
+        }
+    }
+    let alignment = field_child(data, mut doc, mut scan, form.id, "Q")?
+    if alignment is .Some(value) {
+        if pdf.arena_get(doc.arena, value.id) is .Int(number) {
+            if number >= 0 && number <= 2 {
+                style.alignment = .Some(number)
+            }
+        }
+    }
+    let resources = field_child(data, mut doc, mut scan, form.id, "DR")?
+    if resources is .Some(resource) {
+        let fonts = field_child(data, mut doc, mut scan, resource.id, "Font")?
+        if fonts is .Some(font_dict) {
+            style_read_fonts(data, mut doc, mut scan, mut state, mut edits, mut style, font_dict.id)?
+        }
+    }
+
+    let names: Set<str> = Set.new()
+    for i in 0..style.fonts.len() {
+        let _ = names.insert(style.fonts[i].name.clone())
+    }
+    // Preserve the size and color even if the font program cannot be copied.
+    // Name collisions are resolved later, after every font has been placed.
+    for i in 0..style.unsupported.len() {
+        let _ = names.insert(style.unsupported[i].clone())
+    }
+    // The widget font cannot stand in for an unsupported Helv of this original.
+    if has_widget_helv && !style.unsupported.contains("/Helv") {
+        let _ = names.insert("/Helv")
+    }
+    let appearance = field_child(data, mut doc, mut scan, form.id, "DA")?
+    if appearance is .Some(value) {
+        if pdf.arena_get(doc.arena, value.id) is .Str(span) {
+            if span.len <= DEFAULTS_MAX_APPEARANCE {
+                let raw = part_value_span(0, data, doc, span)?
+                if defaults_fonts_match(raw.view_of(), names) {
+                    style.appearance = .Some(defaults_ascii(raw)?)
+                }
+            }
+        }
+    }
+    return style
+}
+
+/// Adds the supported fonts and the unsupported names to `style`.
+/// Reserves the names of all fonts.
+priv fn style_read_fonts(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut state: StyleMerge,
+    mut edits: PartEdits,
+    mut style: SourceStyle,
+    fonts: pdf.ObjId,
+) fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, fonts) else { return }
+    if len.to_u64() > DEFAULTS_MAX_FONTS {
+        fail .LimitExceeded { what: "form font count" }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let at = start.to_u64() + i
+        let name = defaults_font_name(data, doc, at)?
+        // The first of several equal names wins, even when its font is unsupported.
+        if seen.insert(name.clone()) {
+            let _ = state.reserved.insert(name.clone())
+            let value = doc.arena.entries()[at].val
+            let font = defaults_font_body(data, mut doc, mut scan, value, true)?
+            if font.is_none() {
+                font = embedded_form_font(data, mut doc, mut scan, value, mut edits, mut state.programs)?
+            }
+            if font is .Some(body) {
+                state.read_bytes += name.len() + body.len()
+                if state.read_bytes > PART_VALUE_MAX_BYTES {
+                    fail .LimitExceeded { what: "form font input" }
+                }
+                style.fonts.push(StyleFont { name: name.clone(), body: body.clone() })
+            } else {
+                style.unsupported.push(name.clone())
+            }
+        }
+    }
+}
+
+/// Maps the font names of one original and translates its default appearance.
+/// The fonts of all originals and the widget font must already be placed.
+priv fn style_source_rules(
+    mut state: StyleMerge,
+    mut edits: PartEdits,
+    style: SourceStyle,
+) -> StyleRules fails { pdf.Error } {
+    let outputs: Map<str, str> = Map.new()
+    let renamed = false
+    for i in 0..style.fonts.len() {
+        let name = style.fonts[i].name.clone()
+        let output = style_place_font(mut state, mut edits, name, style.fonts[i].body)?
+        if output != name {
+            renamed = true
+        }
+        outputs.insert(name.clone(), output.clone())
+    }
+    for i in 0..style.unsupported.len() {
+        let name = style.unsupported[i].clone()
+        let output = name.clone()
+        if state.taken.contains(name) {
+            output = style_new_name(mut state, name)
+            let _ = state.reserved.insert(output.clone())
+            renamed = true
+        }
+        outputs.insert(name.clone(), output.clone())
+    }
+    let appearance: Option<str> = .None
+    if style.appearance is .Some(text) {
+        appearance = .Some(text.clone())
+        if renamed {
+            let changed = style_rename_fonts(std.bytes.of_str(text).view_of(), outputs)?
+            if changed is .Some(value) {
+                appearance = .Some(value.clone())
+            }
+        }
+    }
+    return StyleRules {
+        alignment: style.alignment,
+        appearance: move appearance,
+        outputs: move outputs,
+        renamed: renamed,
+    }
+}
+
+/// Returns the merged name of a font and adds the font on its first use.
+priv fn style_place_font(
+    mut state: StyleMerge,
+    mut edits: PartEdits,
+    name: str,
+    body: str,
+) -> str fails { pdf.Error } {
+    // Escaped names contain no spaces, so a pair has only one spelling.
+    let pair = "$name $body"
+    if state.placed.lookup(pair) is .Some(known) {
+        return known
+    }
+    let output = name.clone()
+    if state.taken.contains(name) {
+        output = style_new_name(mut state, name)
+    }
+    let num = add_body(mut edits, std.bytes.of_str(body))?
+    part_value_text(mut state.entries, " $output $num 0 R")?
+    state.body_bytes += body.len()
+    if state.body_bytes + state.entries.len() > DEFAULTS_MAX_BYTES {
+        fail .LimitExceeded { what: "form font output" }
+    }
+    let _ = state.taken.insert(output.clone())
+    state.placed.insert(pair.clone(), output.clone())
+    return output
+}
+
+/// Adds the font found in a widget only when no original supplies Helv.
+priv fn style_place_widget_font(mut state: StyleMerge, helv: Option<u32>) fails { pdf.Error } {
+    if helv is .Some(num) {
+        if state.taken.insert("/Helv") {
+            part_value_text(mut state.entries, " /Helv $num 0 R")?
+        }
+    }
+}
+
+/// Numbers only grow, so each unavailable name is skipped at most once.
+priv fn style_new_name(mut state: StyleMerge, name: str) -> str {
+    let serial = (state.serials.lookup(name) ?? 1) + 1
+    let candidate = "${name}_${serial}"
+    while state.reserved.contains(candidate) || state.taken.contains(candidate) {
+        serial += 1
+        candidate = "${name}_${serial}"
+    }
+    state.serials.insert(name.clone(), serial)
+    return candidate
+}
+
+/// Returns an appearance that selects the merged font names, or `None` when no
+/// selected font has a new name. Fails when the selection cannot be read safely.
+priv fn style_rename_fonts(appearance: [u8], outputs: Map<str, str>) -> Option<str> fails { pdf.Error } {
+    if appearance.len() > DEFAULTS_MAX_APPEARANCE {
+        fail .LimitExceeded { what: "form field appearance" }
+    }
+    let .Some(tokens) = style_tokens(appearance)? else {
+        fail .Unsupported { what: "form field appearance with conflicting fonts" }
+    }
+    let parts: Vec<str> = []
+    let changed = false
+    for i in 0..tokens.len() {
+        let part = tokens[i].clone()
+        if i + 2 < tokens.len() && tokens[i + 2] == "Tf" {
+            if outputs.lookup(tokens[i]) is .Some(output) {
+                if output != part {
+                    part = output.clone()
+                    changed = true
+                }
+            } else if part.contains("#") {
+                // Another spelling of a known name could select the wrong font.
+                fail .Unsupported { what: "escaped font name with conflicting fonts" }
+            }
+        }
+        parts.push(part.clone())
+    }
+    if !changed {
+        return .None
+    }
+    return .Some(std.text.join(parts, " "))
+}
+
+/// Splits an appearance into names, numbers and operators.
+/// Returns `None` for strings, arrays, comments and unusual bytes.
+priv fn style_tokens(appearance: [u8]) -> Option<Vec<str>> fails { pdf.Error } {
+    let spaced = std.bytes.Bytes.new()
+    for i in 0..appearance.len() {
+        let byte = appearance[i]
+        if defaults_is_space(byte) {
+            spaced.push_byte(0x20)
+        } else if byte == '/' {
+            spaced.push_str(" /")
+        } else if byte == '#' || part_value_is_regular(byte) {
+            spaced.push_byte(byte)
+        } else {
+            return .None
+        }
+    }
+    let text = defaults_ascii(spaced)?
+    let words = text.split(" ")
+    let tokens: Vec<str> = []
+    for i in 0..words.len() {
+        if !words[i].is_empty() {
+            tokens.push(words[i].clone())
+        }
+    }
+    return .Some(tokens)
+}
+
+/// Returns a new body for a field, or `None` when the field stays as it is.
+/// Only a root receives defaults, because the fields below it inherit them.
+priv fn style_node_change(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    num: u32,
+    rules: StyleRules,
+) -> Option<str> fails { pdf.Error } {
+    field_spend(doc, mut scan, 1)?
+    let node = pdf.get_obj(data, mut doc, num)?
+    let parent = field_child(data, mut doc, mut scan, node, "Parent")?
+    let alignment: Option<i64> = .None
+    if parent.is_none() {
+        let own = field_child(data, mut doc, mut scan, node, "Q")?
+        if own.is_none() {
+            alignment = rules.alignment
+        }
+    }
+    let appearance: Option<str> = .None
+    let own = field_child(data, mut doc, mut scan, node, "DA")?
+    if own is .Some(value) {
+        if rules.renamed {
+            if pdf.arena_get(doc.arena, value.id) is .Str(span) {
+                let raw = part_value_span(0, data, doc, span)?
+                appearance = style_rename_fonts(raw.view_of(), rules.outputs)?
+            }
+        }
+    } else if parent.is_none() {
+        if rules.appearance is .Some(text) {
+            appearance = .Some(text.clone())
+        }
+    }
+    if alignment.is_none() && appearance.is_none() {
+        return .None
+    }
+    return .Some(style_node_body(data, doc, node, alignment, appearance)?)
+}
+
+/// Copies a field dictionary and sets the given entries.
+/// An entry that is replaced, such as a null default, is not copied.
+priv fn style_node_body(
+    data: [u8],
+    doc: pdf.Doc,
+    node: pdf.ObjId,
+    alignment: Option<i64>,
+    appearance: Option<str>,
+) -> str fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, node) else {
+        fail .Unsupported { what: "form field that is not a dictionary" }
+    }
+    let alignment_key = std.bytes.of_str("Q")
+    let appearance_key = std.bytes.of_str("DA")
+    let entries = doc.arena.entries()
+    let out = std.bytes.Bytes.new()
+    part_value_text(mut out, "<<")?
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        if alignment.is_some() && kids_entry_is(data, doc, at, alignment_key.view_of()) { continue }
+        if appearance.is_some() && kids_entry_is(data, doc, at, appearance_key.view_of()) { continue }
+        part_value_text(mut out, " ")?
+        copy_key(mut out, data, doc, entries[at].key)?
+        part_value_text(mut out, " ")?
+        copy_value(mut out, data, doc, entries[at].val)?
+    }
+    if alignment is .Some(number) {
+        part_value_text(mut out, " /Q $number")?
+    }
+    if appearance is .Some(text) {
+        part_value_text(mut out, " /DA <")?
+        for i in 0..text.len() {
+            part_value_hex_byte(mut out, text.byte(i).to_u64())?
+        }
+        part_value_text(mut out, ">")?
+    }
+    part_value_text(mut out, " >>")?
+    return defaults_ascii(out)?
+}
+
+/// Writes the shared form entries. Q stays on the root fields, because a shared
+/// value would also reach fields whose original has no default.
+priv fn style_form_entries(state: StyleMerge, has_widget_helv: bool) -> FieldStyle fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    if state.need_appearances {
+        part_value_text(mut out, " /NeedAppearances true")?
+    }
+    if state.entries.is_empty() {
+        return FieldStyle { entries: move out, has_fonts: false }
+    }
+    part_value_text(mut out, " /DR << /Font <<")?
+    part_value_room(out.len(), state.entries.len())?
+    out.push_bytes(state.entries.view_of())
+    part_value_text(mut out, " >> >>")?
+    if has_widget_helv {
+        // This reaches only fields whose original has no usable default.
+        part_value_text(mut out, " /DA (/Helv 0 Tf 0 g)")?
+    }
+    return FieldStyle { entries: move out, has_fonts: true }
+}
+
+/// Builds one original per form, whose fonts must be direct objects.
+priv fn style_test_sources(forms: Vec<str>) -> Vec<Source> {
+    let sources: Vec<Source> = []
+    for i in 0..forms.len() {
+        sources.push(Source { name: "form${i}.pdf", bytes: inventory_fixture("/AcroForm ${forms[i]}", "", [], "") })
+    }
+    return sources
+}
+
+/// Merges a file with the given pages. The first extra object follows the pages.
+/// Returns the form entries, then each extra object after the merge, then each
+/// added font. New objects start at 100.
+priv fn style_test_merge(
+    forms: Vec<str>,
+    pages: Vec<str>,
+    extras: Vec<str>,
+    runs: Vec<MergeFormRun>,
+    helv: Option<u32>,
+) -> str fails { pdf.Error } {
+    let sources = style_test_sources(forms)
+    let bytes = annotation_sample_pdf(pages, extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let found = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let edits = part_test_edits(100)
+    let style = style_merged_fields(bytes.view_of(), mut doc, found.view_of(), sources.view_of(), runs.view_of(), mut edits, helv)?
+    let out = move style.entries
+    for i in 0..extras.len() {
+        out.push_str("|")
+        out.push_str(merged_names_test_body(edits, 3 + pages.len() + i))
+    }
+    for i in 0..edits.extra.len() {
+        out.push_str("|")
+        out.push_bytes(edits.extra[i].view_of())
+    }
+    return defaults_ascii(out)?
+}
+
+priv fn style_test_outcome(
+    forms: Vec<str>,
+    pages: Vec<str>,
+    extras: Vec<str>,
+    runs: Vec<MergeFormRun>,
+    helv: Option<u32>,
+) -> str {
+    return match (try style_test_merge(forms, pages, extras, runs, helv)) {
+        .Ok(text) => text,
+        .Err(error) => part_test_error(error),
+    }
+}
+
+/// Gives each form its own page with one field of the same index.
+priv fn style_test_fields(forms: Vec<str>, fields: Vec<str>, helv: Option<u32>) -> str {
+    let pages: Vec<str> = []
+    let runs: Vec<MergeFormRun> = []
+    for i in 0..fields.len() {
+        pages.push("/Annots [${3 + fields.len() + i} 0 R]")
+        runs.push(MergeFormRun { source: i, start: i, end: i + 1 })
+    }
+    return style_test_outcome(forms, pages, fields, runs, helv)
+}
+
+priv fn style_test_font(base: str) -> str {
+    return "<< /Type /Font /Subtype /Type1 /BaseFont /$base >>"
+}
+
+/// A form whose Helv font is `base`, with other entries in `rest`.
+priv fn style_test_form(base: str, rest: str) -> str {
+    return "<< /DR << /Font << /Helv ${style_test_font(base)} >> >> $rest >>"
+}
+
+/// A font that cannot be copied into the merged form.
+priv fn style_test_unsupported(base: str) -> str {
+    return "<< /Type /Font /Subtype /TrueType /BaseFont /$base >>"
+}
+
+/// A form with the given font entries.
+priv fn style_test_fonts(fonts: str) -> str {
+    return "<< /DR << /Font << $fonts >> >> >>"
+}
+
+test "merged styles isolate an unsupported font from a later source" {
+    let forms: Vec<str> = [
+        style_test_form("Helvetica", ""),
+        style_test_fonts("/Helv ${style_test_unsupported("CourierNew")}"),
+    ]
+    let fields: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget /DA (/Helv 12 Tf 0 g) >>"]
+    let entries = " /DR << /Font << /Helv 100 0 R >> >>"
+    let changed = "<< /Subtype /Widget /DA <2F48656C765F3220313220546620302067> >>"
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(forms, fields, .None) == "$entries|unchanged|$changed|$font")
+}
+
+test "merged styles isolate an unsupported font from an earlier source" {
+    let forms: Vec<str> = [
+        style_test_fonts("/Helv ${style_test_unsupported("CourierNew")}"),
+        style_test_form("Helvetica", ""),
+    ]
+    let fields: Vec<str> = [
+        "<< /Subtype /Widget /DA (/Helv 12 Tf 0 g) >>",
+        "<< /Subtype /Widget /DA (/Helv 12 Tf 0 g) >>",
+    ]
+    let entries = " /DR << /Font << /Helv 100 0 R >> >>"
+    let changed = "<< /Subtype /Widget /DA <2F48656C765F3220313220546620302067> >>"
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(forms, fields, .None) == "$entries|$changed|unchanged|$font")
+}
+
+test "merged styles give unsupported fonts names that no source uses" {
+    let other = style_test_unsupported("CourierNew")
+    let forms: Vec<str> = [
+        style_test_form("Helvetica", ""),
+        style_test_fonts("/Helv $other /Helv_2 $other"),
+        style_test_fonts("/Helv $other"),
+    ]
+    let fields: Vec<str> = [
+        "<< /Subtype /Widget >>",
+        "<< /Subtype /Widget /DA (/Helv 12 Tf 0 g) >>",
+        "<< /Subtype /Widget /DA (/Helv 12 Tf 0 g) >>",
+    ]
+    let entries = " /DR << /Font << /Helv 100 0 R >> >>"
+    let second = "<< /Subtype /Widget /DA <2F48656C765F3320313220546620302067> >>"
+    let third = "<< /Subtype /Widget /DA <2F48656C765F3420313220546620302067> >>"
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(forms, fields, .None) == "$entries|unchanged|$second|$third|$font")
+}
+
+test "merged styles keep an escaped unsupported name without a conflict" {
+    let courier = style_test_font("Courier")
+    let forms: Vec<str> = [
+        style_test_form("Helvetica", ""),
+        style_test_fonts("/Helv $courier /A#20B ${style_test_unsupported("CourierNew")}"),
+    ]
+    let fields: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget /DA (/A#20B 9 Tf) >>"]
+    let entries = " /DR << /Font << /Helv 100 0 R /Helv_2 101 0 R >> >>"
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(forms, fields, .None) == "$entries|unchanged|unchanged|$font|$courier")
+}
+
+test "merged styles rename an escaped unsupported name" {
+    let font = style_test_font("Helvetica")
+    let forms: Vec<str> = [
+        style_test_fonts("/A#20B $font"),
+        style_test_fonts("/A#20B ${style_test_unsupported("CourierNew")}"),
+    ]
+    let fields: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget /DA (/A#20B 9 Tf) >>"]
+    let entries = " /DR << /Font << /A#20B 100 0 R >> >>"
+    let changed = "<< /Subtype /Widget /DA <2F41233230425F322039205466> >>"
+    assert(style_test_fields(forms, fields, .None) == "$entries|unchanged|$changed|$font")
+    // Another spelling of the same name could still select the wrong font.
+    let respelled: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget /DA (/#41#20B 9 Tf) >>"]
+    assert(style_test_fields(forms, respelled, .None) == "unsupported")
+}
+
+test "merged styles isolate an unsupported Helv from a widget font" {
+    let forms: Vec<str> = [
+        "<< /DR << /Font << /Helv ${style_test_unsupported("CourierNew")} >> >> /DA (/Helv 9 Tf 0 g) >>",
+    ]
+    let own: Vec<str> = ["<< /Subtype /Widget /DA (/Helv 12 Tf 0 g) >>"]
+    let entries = " /DR << /Font << /Helv 50 0 R >> >> /DA (/Helv 0 Tf 0 g)"
+    let changed = "<< /Subtype /Widget /DA <2F48656C765F3220313220546620302067> >>"
+    assert(style_test_fields(forms, own, .Some(50)) == "$entries|$changed")
+    // Inherited defaults need the same protection as field-level settings.
+    let inherited: Vec<str> = ["<< /Subtype /Widget >>"]
+    let defaulted = "<< /Subtype /Widget /DA <2F48656C765F32203920546620302067> >>"
+    assert(style_test_fields(forms, inherited, .Some(50)) == "$entries|$defaulted")
+    // Without a font under this name there is nothing to avoid.
+    assert(style_test_fields(forms, own, .None) == "|unchanged")
+}
+
+test "merged styles keep each default with its source" {
+    let forms: Vec<str> = [
+        style_test_form("Helvetica", "/Q 1 /DA (/Helv 0 Tf 0 g)"),
+        style_test_form("Helvetica", "/Q 2 /DA (/Helv 9 Tf 0 g) /NeedAppearances true"),
+        "<< /Fields [] >>",
+    ]
+    let fields: Vec<str> = [
+        "<< /Subtype /Widget /T (a) >>",
+        "<< /Subtype /Widget /T (b) /DA null >>",
+        "<< /Subtype /Widget /T (c) >>",
+    ]
+    let entries = " /NeedAppearances true /DR << /Font << /Helv 100 0 R >> >>"
+    let first = "<< /Subtype /Widget /T <61> /Q 1 /DA <2F48656C76203020546620302067> >>"
+    let second = "<< /Subtype /Widget /T <62> /Q 2 /DA <2F48656C76203920546620302067> >>"
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(forms, fields, .None) == "$entries|$first|$second|unchanged|$font")
+}
+
+test "merged styles leave fields with their own entries" {
+    let forms: Vec<str> = [style_test_form("Helvetica", "/Q 1 /DA (/Helv 0 Tf 0 g)")]
+    let fields: Vec<str> = ["<< /Subtype /Widget /Q 0 /DA (/Helv 8 Tf) >>"]
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(forms, fields, .None) == " /DR << /Font << /Helv 100 0 R >> >>|unchanged|$font")
+}
+
+test "merged styles rename a conflicting font and its uses" {
+    let forms: Vec<str> = [
+        style_test_form("Helvetica", ""),
+        style_test_form("Courier", "/DA (/Helv 0 Tf 0 g)"),
+        style_test_form("Courier", ""),
+    ]
+    let fields: Vec<str> = [
+        "<< /Subtype /Widget /DA (/Helv 0 Tf 0 g) >>",
+        "<< /Subtype /Widget >>",
+        "<< /Subtype /Widget /DA (0 g/Helv 0 Tf) >>",
+    ]
+    let entries = " /DR << /Font << /Helv 100 0 R /Helv_2 101 0 R >> >>"
+    let inherited = "<< /Subtype /Widget /DA <2F48656C765F32203020546620302067> >>"
+    let own = "<< /Subtype /Widget /DA <302067202F48656C765F322030205466> >>"
+    let fonts = "${style_test_font("Helvetica")}|${style_test_font("Courier")}"
+    assert(style_test_fields(forms, fields, .None) == "$entries|unchanged|$inherited|$own|$fonts")
+}
+
+test "merged styles refuse unreadable uses of conflicting fonts" {
+    let same: Vec<str> = [style_test_form("Helvetica", ""), style_test_form("Helvetica", "")]
+    let different: Vec<str> = [style_test_form("Helvetica", ""), style_test_form("Courier", "")]
+    let comment: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget /DA (% /Helv 0 Tf) >>"]
+    assert(style_test_fields(different, comment, .None) == "unsupported")
+    let escaped: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget /DA (/H#65lv 0 Tf) >>"]
+    assert(style_test_fields(different, escaped, .None) == "unsupported")
+    // Without a conflict the same appearances are copied as they are.
+    assert(style_test_fields(same, comment, .None) != "unsupported")
+    assert(style_test_fields(same, escaped, .None) != "unsupported")
+}
+
+test "merged styles choose font names that no source uses" {
+    let state = style_new_merge()
+    let _ = state.reserved.insert("/F")
+    let _ = state.reserved.insert("/F_2")
+    let edits = part_test_edits(20)
+    assert(style_place_font(mut state, mut edits, "/F", "(a)")? == "/F")
+    assert(style_place_font(mut state, mut edits, "/F", "(b)")? == "/F_3")
+    assert(style_place_font(mut state, mut edits, "/F", "(c)")? == "/F_4")
+    assert(style_place_font(mut state, mut edits, "/F", "(b)")? == "/F_3")
+    assert(edits.extra.len() == 3)
+}
+
+test "merged styles set defaults on the root and rename below it" {
+    let forms: Vec<str> = [style_test_form("Helvetica", ""), style_test_form("Courier", "/Q 2")]
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget >>",
+        "<< /Subtype /Widget /Parent 7 0 R /DA (/Helv 0 Tf 0 g) >>",
+        "<< /T (b) /Kids [6 0 R] >>",
+    ]
+    let runs: Vec<MergeFormRun> = [
+        MergeFormRun { source: 0, start: 0, end: 1 },
+        MergeFormRun { source: 1, start: 1, end: 2 },
+    ]
+    let entries = " /DR << /Font << /Helv 100 0 R /Helv_2 101 0 R >> >>"
+    let widget = "<< /Subtype /Widget /Parent 7 0 R /DA <2F48656C765F32203020546620302067> >>"
+    let root = "<< /T <62> /Kids [6 0 R] /Q 2 >>"
+    let fonts = "${style_test_font("Helvetica")}|${style_test_font("Courier")}"
+    let result = style_test_outcome(forms, ["/Annots [5 0 R]", "/Annots [6 0 R]"], extras, runs, .None)
+    assert(result == "$entries|unchanged|$widget|$root|$fonts")
+}
+
+test "merged styles use a widget font only when Helv is missing" {
+    let fields: Vec<str> = ["<< /Subtype /Widget >>"]
+    let changed = "<< /Subtype /Widget /DA <2F48656C76203920546620302067> >>"
+    let missing: Vec<str> = ["<< /DA (/Helv 9 Tf 0 g) >>"]
+    let fallback = "/DA (/Helv 0 Tf 0 g)"
+    assert(style_test_fields(missing, fields, .Some(50)) == " /DR << /Font << /Helv 50 0 R >> >> $fallback|$changed")
+    assert(style_test_fields(missing, fields, .None) == "|unchanged")
+    let present: Vec<str> = [style_test_form("Helvetica", "/DA (/Helv 9 Tf 0 g)")]
+    let font = style_test_font("Helvetica")
+    assert(style_test_fields(present, fields, .Some(50)) == " /DR << /Font << /Helv 100 0 R >> >> $fallback|$changed|$font")
+}
+
+test "merged styles read a repeated source once" {
+    let forms: Vec<str> = [style_test_form("Helvetica", "/Q 1")]
+    let runs: Vec<MergeFormRun> = [
+        MergeFormRun { source: 0, start: 0, end: 1 },
+        MergeFormRun { source: 0, start: 1, end: 2 },
+    ]
+    let extras: Vec<str> = ["<< /Subtype /Widget >>", "<< /Subtype /Widget >>"]
+    let changed = "<< /Subtype /Widget /Q 1 >>"
+    let font = style_test_font("Helvetica")
+    let result = style_test_outcome(forms, ["/Annots [5 0 R]", "/Annots [6 0 R]"], extras, runs, .None)
+    assert(result == " /DR << /Font << /Helv 100 0 R >> >>|$changed|$changed|$font")
+}
+
+test "merged styles refuse shared fields and invalid runs" {
+    let forms: Vec<str> = ["<< /Q 1 >>", "<< /Q 2 >>"]
+    let pages: Vec<str> = ["/Annots [5 0 R]", "/Annots [5 0 R]"]
+    let extras: Vec<str> = ["<< /Subtype /Widget >>"]
+    let shared: Vec<MergeFormRun> = [
+        MergeFormRun { source: 0, start: 0, end: 1 },
+        MergeFormRun { source: 1, start: 1, end: 2 },
+    ]
+    assert(style_test_outcome(forms, pages, extras, shared, .None) == "unsupported")
+
+    let unknown: Vec<MergeFormRun> = [MergeFormRun { source: 2, start: 0, end: 1 }]
+    assert(style_test_outcome(forms, pages, extras, unknown, .None) == "other")
+    let long: Vec<MergeFormRun> = [MergeFormRun { source: 0, start: 0, end: 3 }]
+    assert(style_test_outcome(forms, pages, extras, long, .None) == "other")
+    let reversed: Vec<MergeFormRun> = [MergeFormRun { source: 0, start: 1, end: 0 }]
+    assert(style_test_outcome(forms, pages, extras, reversed, .None) == "other")
+    let overlapping: Vec<MergeFormRun> = [
+        MergeFormRun { source: 0, start: 0, end: 2 },
+        MergeFormRun { source: 1, start: 1, end: 2 },
+    ]
+    assert(style_test_outcome(forms, pages, extras, overlapping, .None) == "other")
+}
+
+test "merged styles are empty for a direct widget" {
+    let forms: Vec<str> = [style_test_form("Helvetica", "/Q 1")]
+    let runs: Vec<MergeFormRun> = [MergeFormRun { source: 0, start: 0, end: 1 }]
+    assert(style_test_outcome(forms, ["/Annots [<< /Subtype /Widget >>]"], [], runs, .None) == "")
+}

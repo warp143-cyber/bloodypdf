@@ -1,0 +1,707 @@
+namespace bloodypdf
+
+/// Bytes of rebuilt field dictionaries allowed for one generated part.
+priv const MAX_KIDS_BYTES: u64 = 8388608
+
+/// The retained field tree, found by climbing from the widgets on the pages.
+priv struct KidPaths {
+    /// Catalog, page tree root and pages. These are never treated as fields.
+    priv structure: Set<u32>,
+    /// Parent of each retained widget or field.
+    priv parents: Map<u32, u32>,
+    /// Object numbers already present in `ancestors`.
+    priv listed: Set<u32>,
+    priv ancestors: Vec<KidAncestor>,
+    priv bytes_left: u64,
+}
+
+/// An indirect dictionary reached through a Parent entry.
+@derive(Copy)
+priv struct KidAncestor {
+    priv num: u32,
+    priv id: pdf.ObjId,
+}
+
+/// A Kids entry that stays, with its index in the source array.
+@derive(Copy)
+priv struct KeptKid {
+    priv num: u32,
+    /// The reference itself, not the object it leads to.
+    priv id: pdf.ObjId,
+    priv position: u64,
+}
+
+/// Removes Kids entries that do not lead to a widget on one of the pages and
+/// returns the number of removed entries. Only ancestors of retained widgets
+/// are changed, and a complete Kids array is left untouched.
+/// Button options run parallel to Kids, so they are pruned with it.
+/// `data` must be writer output, where every object has generation zero.
+/// Fails on cyclic parents, malformed annotations and exceeded limits.
+priv fn prune_kids(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    return prune_kids_within(data, mut doc, pages, mut edits, FIELD_STEPS, MAX_KIDS_BYTES)?
+}
+
+priv fn prune_kids_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) -> u64 fails { pdf.Error } {
+    // The form scan supplies bounded lookups. Its roots and font stay unused.
+    let scan = FieldScan {
+        steps: steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    let paths = KidPaths {
+        structure: kids_structure(pages),
+        parents: Map.new(),
+        listed: Set.new(),
+        ancestors: [],
+        bytes_left: bytes_left,
+    }
+    // Every path must be known before any array can be pruned.
+    for i in 0..pages.len() {
+        kids_scan_page(data, mut doc, mut scan, mut paths, i + 1, pages[i].obj_num)?
+    }
+    let dropped: u64 = 0
+    for i in 0..paths.ancestors.len() {
+        let num = paths.ancestors[i].num
+        let id = paths.ancestors[i].id
+        dropped += kids_prune_field(data, mut doc, mut scan, mut paths, num, id, mut edits)?
+    }
+    return dropped
+}
+
+/// The writer always numbers the catalog 1 and the page tree root 2.
+priv fn kids_structure(pages: [pdf.PageInfo]) -> Set<u32> {
+    let structure: Set<u32> = Set.new()
+    let _ = structure.insert(1)
+    let _ = structure.insert(2)
+    for i in 0..pages.len() {
+        let _ = structure.insert(pages[i].obj_num)
+    }
+    return structure
+}
+
+priv fn kids_scan_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut paths: KidPaths,
+    number: u64,
+    obj_num: u32,
+) fails { pdf.Error } {
+    field_spend(doc, mut scan, 1)?
+    let page = pdf.get_obj(data, mut doc, obj_num)?
+    let .Some(annots) = field_child(data, mut doc, mut scan, page, "Annots")? else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, annots.id) else {
+        fail .InvalidPageTree { msg: "Annots on page $number is not an array" }
+    }
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let loaded = field_load(data, mut doc, mut scan, item)?
+        if loaded is .Some(annotation) {
+            if !is_dict(doc, annotation.id) {
+                fail .InvalidPageTree { msg: "an annotation on page $number is not a dictionary" }
+            }
+            let subtype = field_child(data, mut doc, mut scan, annotation.id, "Subtype")?
+            if subtype is .Some(kind) {
+                if is_name(data, doc, kind.id, "Widget") {
+                    kids_climb(data, mut doc, mut scan, mut paths, annotation)?
+                }
+            }
+        }
+    }
+}
+
+/// Records the path from a widget to its root field. The climb ends at a parent
+/// that is absent, direct, not a dictionary or part of the page structure.
+priv fn kids_climb(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut paths: KidPaths,
+    widget: FieldNode,
+) fails { pdf.Error } {
+    // Object 0 is always free, so zero marks a direct widget. No Kids array can
+    // refer to it, but its indirect ancestors are still pruned.
+    let num: u32 = match (widget.num) {
+        .Some(widget_num) => widget_num,
+        .None => 0,
+    }
+    let node = widget.id
+    let path: Vec<u32> = []
+    for _ in 0..MAX_FIELD_DEPTH {
+        if num != 0 {
+            if !scan.visited.insert(num) {
+                if path.contains(num) {
+                    fail .CycleDetected { obj_num: num.to_u64() }
+                }
+                // An earlier widget already recorded the rest of this path.
+                return
+            }
+            path.push(num)
+        }
+        let .Some(parent) = field_child(data, mut doc, mut scan, node, "Parent")? else { return }
+        let .Some(parent_num) = parent.num else { return }
+        if paths.structure.contains(parent_num) || !is_dict(doc, parent.id) {
+            return
+        }
+        if num != 0 {
+            paths.parents.insert(num, parent_num)
+        }
+        // A visited widget can still be new as an ancestor.
+        if paths.listed.insert(parent_num) {
+            paths.ancestors.push(KidAncestor { num: parent_num, id: parent.id })
+        }
+        num = parent_num
+        node = parent.id
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Rewrites one ancestor when its Kids array has entries to drop.
+priv fn kids_prune_field(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut paths: KidPaths,
+    num: u32,
+    field: pdf.ObjId,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    let .Some(kids) = field_child(data, mut doc, mut scan, field, "Kids")? else { return 0 }
+    // Only arrays are pruned. Any other value stays as the source wrote it.
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else { return 0 }
+
+    let kept: Vec<KeptKid> = []
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let kid = kids_reference(doc, item)
+        if kid != 0 {
+            if paths.parents.lookup(kid) is .Some(parent) {
+                if parent == num {
+                    kept.push(KeptKid { num: kid, id: item, position: i })
+                }
+            }
+        }
+    }
+    let dropped = len.to_u64() - kept.len()
+    if dropped > 0 {
+        // The body is copied from `data`, which would undo an earlier edit.
+        if edits.replacements.contains(num.to_u64()) {
+            fail .Unsupported { what: "form field with a pending edit" }
+        }
+        let options = kids_button_options(data, mut doc, mut scan, paths, field, kept)?
+        let body = kids_field_body(data, doc, mut paths, field, kept, options)?
+        put_body(mut edits, num.to_u64(), move body)?
+    }
+    return dropped
+}
+
+/// Writes the options of a button field for the kept positions only.
+/// Returns `None` when the Opt entry, if any, must stay as the source wrote it.
+/// Inherited options are written to the field itself, because the ancestor that
+/// declares them may serve other fields. An array shorter than Kids stays aligned,
+/// since only trailing widgets lack an option.
+/// Fails when a value or an appearance may still use the old option positions.
+priv fn kids_button_options(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    paths: KidPaths,
+    field: pdf.ObjId,
+    kept: Vec<KeptKid>,
+) -> Option<Vec<u8>> fails { pdf.Error } {
+    let .Some(kind) = kids_inherited(data, mut doc, mut scan, paths, field, "FT")? else { return .None }
+    if !is_name(data, doc, kind.id, "Btn") {
+        return .None
+    }
+    let .Some(options) = kids_inherited(data, mut doc, mut scan, paths, field, "Opt")? else { return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, options.id) else { return .None }
+    if kids_has_subfield(data, mut doc, mut scan, paths, kept)? {
+        return .None
+    }
+    kids_check_states(data, mut doc, mut scan, paths, field, kept)?
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..kept.len() {
+        field_spend(doc, mut scan, 1)?
+        let position = kept[i].position
+        if position < len.to_u64() {
+            if i > 0 {
+                out.push_str(" ")
+            }
+            let option = doc.arena.items()[start.to_u64() + position]
+            copy_value(mut out, data, doc, option)?
+            kids_check_size(paths, out.len())?
+        }
+    }
+    out.push_str("]")
+    return .Some(out.into_vec())
+}
+
+/// Options describe the widgets of one field. When a kept kid is a field of its
+/// own, the options are only inherited by it and do not run parallel to Kids.
+priv fn kids_has_subfield(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    paths: KidPaths,
+    kept: Vec<KeptKid>,
+) -> bool fails { pdf.Error } {
+    for i in 0..kept.len() {
+        if paths.listed.contains(kept[i].num) {
+            return true
+        }
+        let loaded = field_load(data, mut doc, mut scan, kept[i].id)?
+        if loaded is .Some(kid) {
+            let name = field_child(data, mut doc, mut scan, kid.id, "T")?
+            if name.is_some() {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Button states can be named after option positions, which change when kids are
+/// removed. Values and appearances are not renumbered, so any that may hold such
+/// a name are refused. Absent states and `Off` do not depend on a position.
+priv fn kids_check_states(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    paths: KidPaths,
+    field: pdf.ObjId,
+    kept: Vec<KeptKid>,
+) fails { pdf.Error } {
+    let value = kids_inherited(data, mut doc, mut scan, paths, field, "V")?
+    let default_value = kids_inherited(data, mut doc, mut scan, paths, field, "DV")?
+    let positional = kids_is_active(data, doc, value) || kids_is_active(data, doc, default_value)
+    for i in 0..kept.len() {
+        let loaded = field_load(data, mut doc, mut scan, kept[i].id)?
+        if loaded is .Some(widget) {
+            let appearance = field_child(data, mut doc, mut scan, widget.id, "AP")?
+            let state = field_child(data, mut doc, mut scan, widget.id, "AS")?
+            if appearance.is_some() || kids_is_active(data, doc, state) {
+                positional = true
+            }
+        }
+    }
+    if positional {
+        fail .Unsupported { what: "button appearance after removing widgets" }
+    }
+}
+
+/// Reports whether a button state is present and is not the name `Off`.
+priv fn kids_is_active(data: [u8], doc: pdf.Doc, state: Option<FieldNode>) -> bool {
+    if state is .Some(node) {
+        return !is_name(data, doc, node.id, "Off")
+    }
+    return false
+}
+
+/// Finds the nearest value of `key` on a field or its ancestors. The climb ends
+/// where `kids_climb` ends, which already rejected cycles on the same path.
+priv fn kids_inherited(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    paths: KidPaths,
+    field: pdf.ObjId,
+    key: str,
+) -> Option<FieldNode> fails { pdf.Error } {
+    let node = field
+    for _ in 0..MAX_FIELD_DEPTH {
+        let found = field_child(data, mut doc, mut scan, node, key)?
+        if found.is_some() {
+            return found
+        }
+        let .Some(parent) = field_child(data, mut doc, mut scan, node, "Parent")? else { return .None }
+        let .Some(parent_num) = parent.num else { return .None }
+        if paths.structure.contains(parent_num) || !is_dict(doc, parent.id) {
+            return .None
+        }
+        node = parent.id
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Returns the referenced object number, or zero for anything that cannot be kept.
+priv fn kids_reference(doc: pdf.Doc, item: pdf.ObjId) -> u32 {
+    return match (pdf.arena_get(doc.arena, item)) {
+        .Ref { num, gen } => if gen == 0 { num } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Reports whether the dictionary entry in arena slot `at` is named `name`.
+priv fn kids_entry_is(data: [u8], doc: pdf.Doc, at: u64, name: [u8]) -> bool {
+    return pdf.span_eq(
+        data,
+        doc.arena.pool(),
+        doc.objstm_pool.view_of(),
+        doc.arena.entries()[at].key,
+        name,
+    )
+}
+
+/// Copies a field dictionary with an inline Kids array of the kept references.
+/// `options` replaces the Opt entry when it is present.
+priv fn kids_field_body(
+    data: [u8],
+    doc: pdf.Doc,
+    mut paths: KidPaths,
+    field: pdf.ObjId,
+    kept: Vec<KeptKid>,
+    options: Option<Vec<u8>>,
+) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, field) else {
+        fail .Unsupported { what: "form field that is not a dictionary" }
+    }
+    let kids_key = std.bytes.of_str("Kids")
+    let options_key = std.bytes.of_str("Opt")
+    let replaces_options = options.is_some()
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        let is_kids = kids_entry_is(data, doc, at, kids_key.view_of())
+        let is_options = replaces_options && kids_entry_is(data, doc, at, options_key.view_of())
+        if !is_kids && !is_options {
+            out.push_str(" ")
+            copy_key(mut out, data, doc, doc.arena.entries()[at].key)?
+            out.push_str(" ")
+            copy_value(mut out, data, doc, doc.arena.entries()[at].val)?
+            kids_check_size(paths, out.len())?
+        }
+    }
+    if options is .Some(array) {
+        out.push_str(" /Opt ")
+        out.push_bytes(array.view_of())
+        kids_check_size(paths, out.len())?
+    }
+    out.push_str(" /Kids [")
+    for i in 0..kept.len() {
+        if i > 0 {
+            out.push_str(" ")
+        }
+        out.push_u64(kept[i].num.to_u64())
+        out.push_str(" 0 R")
+        kids_check_size(paths, out.len())?
+    }
+    out.push_str("] >>")
+    kids_check_size(paths, out.len())?
+    paths.bytes_left -= out.len()
+    return out.into_vec()
+}
+
+priv fn kids_check_size(paths: KidPaths, size: u64) fails { pdf.Error } {
+    if size > paths.bytes_left {
+        fail .LimitExceeded { what: "form field kids output" }
+    }
+}
+
+priv fn kids_test_prune(
+    data: [u8],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) -> u64 fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    return prune_kids_within(data, mut doc, pages.view_of(), mut edits, steps, bytes_left)?
+}
+
+/// Returns the number of dropped entries or the kind of failure.
+priv fn kids_test_outcome(data: [u8], mut edits: PartEdits, steps: u64, bytes_left: u64) -> str {
+    return match (try kids_test_prune(data, mut edits, steps, bytes_left)) {
+        .Ok(dropped) => "$dropped",
+        .Err(error) => match (error) {
+            .CycleDetected { .. } => "cycle",
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageTree { .. } => "malformed",
+            .Unsupported { .. } => "unsupported",
+            _ => "other",
+        },
+    }
+}
+
+/// Prunes a one-page sample whose extra objects start at 4.
+priv fn kids_test_page(page: str, extras: Vec<str>, mut edits: PartEdits) -> str {
+    let bytes = annotation_sample_pdf([page.clone()], extras)
+    return kids_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, MAX_KIDS_BYTES)
+}
+
+test "prune kids drops everything outside retained paths" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 6 0 R >>",
+        "<< /Subtype /Widget /Parent 6 0 R >>",
+        "<< /T (group) /FT /Btn /Kids [5 0 R 4 0 R] /Parent 7 0 R >>",
+        "<< /T (outer) /Kids [6 0 R 8 0 R null 99 0 R << /T (direct) >>] >>",
+        "<< /T (other) /Parent 7 0 R >>",
+    ]
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R]"], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let pages = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let edits = link_test_edits(doc.declared_size)
+    assert(prune_kids(bytes.view_of(), mut doc, pages.view_of(), mut edits)? == 5)
+    assert(edits.replacements.len() == 2)
+    assert(edits.extra.is_empty())
+    assert(link_test_body(edits, 6) == "<< /T <67726F7570> /FT /Btn /Parent 7 0 R /Kids [4 0 R] >>")
+    assert(link_test_body(edits, 7) == "<< /T <6F75746572> /Kids [6 0 R] >>")
+}
+
+test "prune kids leaves a field with widgets on several pages untouched" {
+    let pages: Vec<str> = ["/Annots [5 0 R]", "/Annots [6 0 R]"]
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /T (a) /Kids [5 0 R 6 0 R] >>",
+    ]
+    let bytes = annotation_sample_pdf(pages, extras)
+    let edits = link_test_edits(100)
+    // An unchanged field needs no output budget.
+    assert(kids_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, 0) == "0")
+    assert(edits.replacements.len() == 0)
+}
+
+test "prune kids keeps the order of an indirect array" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Kids 8 0 R >>",
+        "[5 0 R 6 0 R 4 0 R]",
+    ]
+    let edits = link_test_edits(100)
+    assert(kids_test_page("/Annots [4 0 R 5 0 R]", extras, mut edits) == "1")
+    assert(edits.replacements.len() == 1)
+    assert(link_test_body(edits, 7) == "<< /Kids [5 0 R 4 0 R] >>")
+}
+
+test "prune kids drops a retained widget that names another parent" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 6 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Kids [4 0 R 5 0 R] >>",
+        "<< /Kids [5 0 R] >>",
+    ]
+    let edits = link_test_edits(100)
+    assert(kids_test_page("/Annots [4 0 R 5 0 R]", extras, mut edits) == "1")
+    assert(edits.replacements.len() == 1)
+    assert(link_test_body(edits, 6) == "<< /Kids [4 0 R] >>")
+}
+
+test "prune kids handles a widget that is also a parent" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+        "<< /Subtype /Widget /Kids [4 0 R 6 0 R] >>",
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+    ]
+    let edits = link_test_edits(100)
+    assert(kids_test_page("/Annots [5 0 R 4 0 R]", extras, mut edits) == "1")
+    assert(link_test_body(edits, 5) == "<< /Subtype /Widget /Kids [4 0 R] >>")
+}
+
+/// Prunes field 7, whose Kids are `[null 6 0 R 5 0 R 4 0 R]`, down to 6 and 4.
+/// Object 8 holds `[(x) (a) (b) (c)]` and object 9 is a button field.
+priv fn kids_test_options(entries: str) -> str {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< ${entries} /Kids [null 6 0 R 5 0 R 4 0 R] >>",
+        "[(x) (a) (b) (c)]",
+        "<< /FT /Btn >>",
+    ]
+    let edits = link_test_edits(100)
+    let result = kids_test_page("/Annots [4 0 R 6 0 R]", extras, mut edits)
+    if result != "2" || edits.replacements.len() != 1 {
+        return "unexpected result $result"
+    }
+    return link_test_body(edits, 7)
+}
+
+test "prune kids keeps button options at the kept positions" {
+    let expected = "<< /FT /Btn /Opt [<61> <63>] /Kids [6 0 R 4 0 R] >>"
+    assert(kids_test_options("/FT /Btn /Opt [(x) (a) (b) (c)]") == expected)
+    assert(kids_test_options("/FT /Btn /Opt 8 0 R") == expected)
+    assert(kids_test_options("/Opt 8 0 R /Parent 9 0 R") == "<< /Parent 9 0 R /Opt [<61> <63>] /Kids [6 0 R 4 0 R] >>")
+}
+
+test "prune kids aligns button options of another length" {
+    assert(kids_test_options("/FT /Btn /Opt [(x) (a)]") == "<< /FT /Btn /Opt [<61>] /Kids [6 0 R 4 0 R] >>")
+    assert(kids_test_options("/FT /Btn /Opt []") == "<< /FT /Btn /Opt [] /Kids [6 0 R 4 0 R] >>")
+    let long = "/FT /Btn /Opt [(x) (a) (b) (c) (d)]"
+    assert(kids_test_options(long) == "<< /FT /Btn /Opt [<61> <63>] /Kids [6 0 R 4 0 R] >>")
+}
+
+test "prune kids leaves options of other fields untouched" {
+    let kids = "/Kids [6 0 R 4 0 R] >>"
+    assert(kids_test_options("/FT /Ch /Opt [(x) (a) (b) (c)]") == "<< /FT /Ch /Opt [<78> <61> <62> <63>] $kids")
+    assert(kids_test_options("/FT /Ch /Opt 8 0 R") == "<< /FT /Ch /Opt 8 0 R $kids")
+    // The field's own type hides the inherited button type.
+    assert(kids_test_options("/FT /Ch /Opt 8 0 R /Parent 9 0 R") == "<< /FT /Ch /Opt 8 0 R /Parent 9 0 R $kids")
+    assert(kids_test_options("/Opt 8 0 R") == "<< /Opt 8 0 R $kids")
+    assert(kids_test_options("/FT /Btn /Opt 7") == "<< /FT /Btn /Opt 7 $kids")
+    assert(kids_test_options("/FT /Btn") == "<< /FT /Btn $kids")
+}
+
+test "prune kids writes inherited options to the pruned button" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 6 0 R >>",
+        "<< /Subtype /Widget /Parent 6 0 R >>",
+        "<< /T (g) /Parent 7 0 R /Kids [4 0 R 5 0 R] >>",
+        "<< /FT /Btn /Opt [(a) (b)] /Kids [8 0 R 6 0 R] >>",
+        "<< /T (other) /Parent 7 0 R >>",
+    ]
+    let edits = link_test_edits(100)
+    assert(kids_test_page("/Annots [5 0 R]", extras, mut edits) == "2")
+    assert(link_test_body(edits, 6) == "<< /T <67> /Parent 7 0 R /Opt [<62>] /Kids [5 0 R] >>")
+    // The kids of the outer field are fields, so its options are not parallel.
+    assert(link_test_body(edits, 7) == "<< /FT /Btn /Opt [<61> <62>] /Kids [6 0 R] >>")
+}
+
+priv struct ButtonTest {
+    priv field: str,
+    priv widget: str,
+}
+
+/// Prunes field 6, whose widgets are 5 and 4, to the widgets in `annots`.
+/// Field 7 supplies the type, options and inherited entries.
+/// Widget 4 uses the supplied entries. Widget 5 always has an active state.
+priv fn kids_test_states(annots: str, sample: ButtonTest) -> str {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 6 0 R ${sample.widget} >>",
+        "<< /Subtype /Widget /Parent 6 0 R /AS /0 /AP << /N << /0 null >> >> >>",
+        "<< /T (g) /Parent 7 0 R /Kids [5 0 R 4 0 R] >>",
+        "<< ${sample.field} /Opt [(a) (b)] /Kids [6 0 R] >>",
+    ]
+    let edits = link_test_edits(100)
+    let result = kids_test_page("/Annots [${annots}]", extras, mut edits)
+    let changes = edits.replacements.len()
+    return "$result dropped $changes changed"
+}
+
+test "prune kids rejects button states that name old positions" {
+    let rejected = "unsupported dropped 0 changed"
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn /V /1", widget: "" }) == rejected)
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn /DV /1", widget: "" }) == rejected)
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn /V /Off /DV (1)", widget: "" }) == rejected)
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn", widget: "/AS /1" }) == rejected)
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn", widget: "/AS /Off /AP << /N << /1 null >> >>" }) == rejected)
+    assert(kids_test_options("/FT /Btn /Opt 8 0 R /V /3") == "unexpected result unsupported")
+}
+
+test "prune kids accepts states that do not name old positions" {
+    let pruned = "1 dropped 1 changed"
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn", widget: "" }) == pruned)
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn /V /Off /DV /Off", widget: "/AS /Off" }) == pruned)
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Btn /V null", widget: "/AS null /AP null" }) == pruned)
+    // Choice values do not refer to widgets.
+    assert(kids_test_states("4 0 R", ButtonTest { field: "/FT /Ch /V (a) /DV (b)", widget: "/AP << >>" }) == pruned)
+    // Without removed widgets every position stays valid.
+    assert(kids_test_states("4 0 R 5 0 R", ButtonTest { field: "/FT /Btn /V /1 /DV /1", widget: "/AS /1 /AP << >>" }) == "0 dropped 0 changed")
+}
+
+test "prune kids keeps options inherited by merged fields" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /T (one) /Parent 6 0 R >>",
+        "<< /Subtype /Widget /T (two) /Parent 6 0 R >>",
+        "<< /FT /Btn /Opt [(a) (b)] /Kids [4 0 R 5 0 R] >>",
+    ]
+    let edits = link_test_edits(100)
+    assert(kids_test_page("/Annots [5 0 R]", extras, mut edits) == "1")
+    assert(link_test_body(edits, 6) == "<< /FT /Btn /Opt [<61> <62>] /Kids [5 0 R] >>")
+}
+
+/// Builds a field of type `kind` with one retained and one missing kid.
+priv fn kids_test_pair(kind: str) -> Vec<u8> {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+        "<< /FT /${kind} /Opt [(a) (b)] /Kids [4 0 R 99 0 R] >>",
+    ]
+    return annotation_sample_pdf(["/Annots [4 0 R]"], extras)
+}
+
+test "prune kids bounds the work and output of button options" {
+    let choice = kids_test_pair("Ch")
+    let button = kids_test_pair("Btn")
+    let choice_edits = link_test_edits(100)
+    let steps: u64 = 1
+    while steps < 100 && kids_test_outcome(choice.view_of(), mut choice_edits, steps, MAX_KIDS_BYTES) == "limit" {
+        steps += 1
+    }
+    assert(choice_edits.replacements.len() == 1)
+
+    // Options cost extra steps, so the smallest budget of a choice is too small.
+    let edits = link_test_edits(100)
+    assert(kids_test_outcome(button.view_of(), mut edits, steps, MAX_KIDS_BYTES) == "limit")
+    let expected = "<< /FT /Btn /Opt [<61>] /Kids [4 0 R] >>"
+    assert(kids_test_outcome(button.view_of(), mut edits, FIELD_STEPS, 2) == "limit")
+    assert(kids_test_outcome(button.view_of(), mut edits, FIELD_STEPS, expected.len() - 1) == "limit")
+    assert(edits.replacements.len() == 0)
+    assert(kids_test_outcome(button.view_of(), mut edits, FIELD_STEPS, expected.len()) == "1")
+    assert(link_test_body(edits, 5) == expected)
+}
+
+test "prune kids starts from direct widgets" {
+    let extras: Vec<str> = ["<< /Kids [5 0 R] >>", "<< /Subtype /Widget /Parent 4 0 R >>"]
+    let edits = link_test_edits(100)
+    assert(kids_test_page("/Annots [<< /Subtype /Widget /Parent 4 0 R >>]", extras, mut edits) == "1")
+    assert(link_test_body(edits, 4) == "<< /Kids [] >>")
+}
+
+test "prune kids ignores other annotations and the page structure" {
+    let edits = link_test_edits(100)
+    assert(kids_test_page("", [], mut edits) == "0")
+    let note: Vec<str> = ["<< /Subtype /Text /Parent 5 0 R >>", "<< /Kids [99 0 R] >>"]
+    assert(kids_test_page("/Annots [null 99 0 R 4 0 R]", note, mut edits) == "0")
+    // Pruning the page tree root would remove every page.
+    let tree: Vec<str> = ["<< /Subtype /Widget /Parent 2 0 R >>", "<< /Subtype /Widget /Parent 3 0 R >>"]
+    assert(kids_test_page("/Annots [4 0 R 5 0 R]", tree, mut edits) == "0")
+    assert(edits.replacements.len() == 0)
+}
+
+test "prune kids rejects cycles deep chains and malformed annotations" {
+    let edits = link_test_edits(100)
+    let pair: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "<< /Parent 4 0 R >>"]
+    assert(kids_test_page("/Annots [4 0 R]", pair, mut edits) == "cycle")
+    assert(kids_test_page("/Annots [4 0 R]", field_chain(64), mut edits) == "0")
+    assert(kids_test_page("/Annots [4 0 R]", field_chain(65), mut edits) == "depth")
+    assert(kids_test_page("/Annots 7", [], mut edits) == "malformed")
+    assert(kids_test_page("/Annots [7]", [], mut edits) == "malformed")
+    assert(edits.replacements.len() == 0)
+}
+
+test "prune kids bounds work and output and keeps pending edits" {
+    let extras: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "<< /Kids [4 0 R 99 0 R] >>"]
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R]"], extras)
+    let expected = "<< /Kids [4 0 R] >>"
+    let edits = link_test_edits(100)
+    assert(kids_test_outcome(bytes.view_of(), mut edits, 2, MAX_KIDS_BYTES) == "limit")
+    assert(kids_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, expected.len() - 1) == "limit")
+    assert(edits.replacements.len() == 0)
+    assert(kids_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, expected.len()) == "1")
+    assert(link_test_body(edits, 5) == expected)
+    // The field now has a replacement, which a second pass must not overwrite.
+    assert(kids_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, MAX_KIDS_BYTES) == "unsupported")
+}

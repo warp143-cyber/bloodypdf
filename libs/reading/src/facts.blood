@@ -1,0 +1,1100 @@
+namespace reading
+
+/// Thousandths of a point from the top left of the visible page, after CropBox and Rotate.
+/// Right and down are positive.
+@derive(Copy, Eq)
+pub struct Rect {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+/// One character in PDFium stream order. Generated characters may have zero bounds.
+/// A size of 0 means the font size is unknown.
+@derive(Copy)
+pub struct Glyph {
+    pub scalar: u32
+    pub bounds: Rect
+    pub size: u64 = 0
+    /// Quarter turns clockwise from upright on the displayed page.
+    pub turn: u64 = 0
+    /// The ink with the blank space beside it that the pen moves over. Empty when unknown.
+    pub advance: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+@derive(Copy)
+pub struct Placement {
+    pub bounds: Rect
+    pub ordinal: u64
+}
+
+pub struct PageFacts {
+    pub width: u64
+    pub height: u64
+    pub glyphs: Vec<Glyph>
+    pub images: Vec<Placement>
+    /// Straight horizontal and vertical lines drawn on the page, as thin boxes.
+    pub rules: Vec<Rect> = []
+    pub painted: bool = false
+    pub annotations: u64 = 0
+    /// Some scanned text is left out because checking it would take too long.
+    pub unread_scan: bool = false
+}
+
+/// Lines count from 1 over the whole page and skip blank lines.
+pub struct Word {
+    pub text: str
+    pub bounds: Rect
+    pub line: u64
+    /// Quarter turns clockwise from upright on the displayed page.
+    pub turn: u64 = 0
+}
+
+/// Tracks the open word and the last positioned word on its line.
+/// Its boxes are in the writing frame of the line.
+priv struct Assembly {
+    priv found: Vec<Word>
+    /// How each word of the current line was read. They are the last words in `found`.
+    priv pieces: Vec<Piece>
+    /// UTF-8 of the open word. Empty when no word is open.
+    priv bytes: std.bytes.Bytes
+    /// Index of the first glyph of the open word.
+    priv first: u64
+    /// Bounds of the latest positioned word, which may still be open.
+    priv anchor: Rect
+    /// Whether `anchor` belongs to the current line.
+    priv anchored: bool
+    /// Whether the open word has contributed to `anchor`.
+    priv placed: bool
+    priv last: Rect
+    priv last_em: i64
+    /// Pen advance from the start of the open word to its latest glyph.
+    priv advance: Rect
+    /// Letters of the open word that read to the right and to the left.
+    priv forward: u64
+    priv backward: u64
+    priv digits: bool
+    /// Whether white space came before the open word.
+    priv spaced: bool
+    priv turn: u64
+    priv line: u64
+    /// Whether the next word starts a new line.
+    priv broken: bool
+    /// Whether the line has right to left letters or steps back.
+    priv tangled: bool
+    /// Whether the page has text turned clockwise.
+    priv sideways: bool
+}
+
+/// The reading direction of a letter, or of most letters in a word.
+@derive(Copy, Eq)
+priv enum Script {
+    Neutral
+    Number
+    LeftToRight
+    RightToLeft
+}
+
+/// Where a word of the current line came from. Boxes are in the writing frame.
+priv struct Piece {
+    priv first: u64
+    priv end: u64
+    priv area: Rect
+    priv advance: Rect
+    priv em: i64
+    priv script: Script
+    priv spaced: bool
+}
+
+/// Glyphs of a word, or words of a line, that keep their order when the text around them turns.
+/// Marks before `base` belong to it and are read after it, the nearest first.
+@derive(Copy)
+priv struct Unit {
+    priv first: u64
+    priv base: u64
+    priv end: u64
+    priv area: Rect
+    priv script: Script
+}
+
+/// True only when the shared area is positive. Touching edges do not intersect.
+pub fn intersects(a: Rect, b: Rect) -> bool {
+    let wide = std.num.max(a.left, b.left) < std.num.min(a.right, b.right)
+    let tall = std.num.max(a.top, b.top) < std.num.min(a.bottom, b.bottom)
+    wide && tall
+}
+
+/// Assembles words in stream order, except where a line has to be put in reading order.
+/// A region keeps every whole word that intersects it, and the kept words retain their
+/// page line numbers.
+pub fn words(page: PageFacts, window: Option<Rect>) -> Vec<Word> {
+    let state = Assembly {
+        found: Vec.new(),
+        pieces: Vec.new(),
+        bytes: std.bytes.Bytes.new(),
+        first: 0,
+        anchor: empty_rect(),
+        anchored: false,
+        placed: false,
+        last: empty_rect(),
+        last_em: 0,
+        advance: empty_rect(),
+        forward: 0,
+        backward: 0,
+        digits: false,
+        spaced: true,
+        turn: 0,
+        line: 0,
+        broken: true,
+        tangled: false,
+        sideways: false,
+    }
+    let glyphs = page.glyphs.view_of()
+    for i in 0..glyphs.len() { add_glyph(mut state, glyphs, i) }
+    finish_line(mut state, glyphs, glyphs.len())
+    let found = std.mem.take(mut state.found)
+    if state.sideways { found = settle_turned_lines(found.view_of()) }
+    let .Some(area) = window else { return found }
+    let kept: Vec<Word> = Vec.new()
+    for i in 0..found.len() {
+        if intersects(found[i].bounds, area) { kept.push(found[i].clone()) }
+    }
+    kept
+}
+
+/// Joins words with one space inside a line and one newline between lines.
+pub fn plain_text(items: [Word]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(if items[i].line == items[i - 1].line { " " } else { "\n" })
+        }
+        out.push(items[i].text)
+    }
+    out
+}
+
+priv fn add_glyph(mut state: Assembly, glyphs: [Glyph], at: u64) {
+    let glyph = glyphs[at]
+    if is_line_break(glyph.scalar) {
+        finish_line(mut state, glyphs, at)
+        return
+    }
+    if is_space(glyph.scalar) {
+        finish_word(mut state, at)
+        state.spaced = true
+        return
+    }
+    let scalar = printable_scalar(glyph.scalar) ?? return
+    if !has_position(glyph.bounds) {
+        if state.bytes.is_empty() { start_word(mut state, at) }
+        push_letter(mut state, scalar)
+        return
+    }
+
+    let area = writing_frame(glyph.bounds, glyph.turn)
+    let advance = writing_frame(glyph.advance, glyph.turn)
+    let em = em_size(glyph)
+    if state.anchored && !state.broken {
+        if glyph.turn != state.turn || !shares_line(state, area, em) {
+            finish_line(mut state, glyphs, at)
+        } else if state.placed && has_gap(open_extent(state), state.advance, area, advance, std.num.max(em, state.last_em)) {
+            finish_word(mut state, at)
+        }
+    }
+    if state.bytes.is_empty() { start_word(mut state, at) }
+    if state.anchored && lies_behind(area, state.last) { state.tangled = true }
+    state.advance = if state.placed { extend_advance(state.advance, advance) } else { advance }
+    state.anchor = if state.placed { union(state.anchor, area) } else { area }
+    state.anchored = true
+    state.placed = true
+    state.last = area
+    state.last_em = em
+    state.turn = glyph.turn
+    if glyph.turn == 1 { state.sideways = true }
+    push_letter(mut state, scalar)
+}
+
+priv fn start_word(mut state: Assembly, at: u64) {
+    state.first = at
+    if state.broken {
+        state.line += 1
+        state.broken = false
+        state.anchored = false
+    }
+}
+
+priv fn push_letter(mut state: Assembly, scalar: u32) {
+    push_scalar(mut state.bytes, scalar)
+    let script = script_of(scalar)
+    if script == .LeftToRight { state.forward += 1 }
+    if script == .Number { state.digits = true }
+    if script == .RightToLeft {
+        state.backward += 1
+        state.tangled = true
+    }
+}
+
+/// Closes the open word, if any. Its text is copied once, so assembly stays linear.
+priv fn finish_word(mut state: Assembly, end: u64) {
+    if state.bytes.is_empty() { return }
+    let area = if state.placed { state.anchor } else { empty_rect() }
+    state.found.push(Word {
+        text: encoded_text(state.bytes),
+        bounds: writing_frame(area, (4 - state.turn) % 4),
+        line: state.line,
+        turn: state.turn,
+    })
+    state.pieces.push(Piece {
+        first: state.first,
+        end: end,
+        area: area,
+        advance: state.advance,
+        em: state.last_em,
+        script: word_script(state),
+        spaced: state.spaced,
+    })
+    state.bytes.clear()
+    state.placed = false
+    state.forward = 0
+    state.backward = 0
+    state.digits = false
+    state.spaced = false
+}
+
+priv fn word_script(state: Assembly) -> Script {
+    if state.backward > 0 && state.backward >= state.forward { return .RightToLeft }
+    if state.forward > 0 { return .LeftToRight }
+    if state.digits { return .Number }
+    .Neutral
+}
+
+/// Closes the line. The glyphs of its last word end before `end`.
+priv fn finish_line(mut state: Assembly, glyphs: [Glyph], end: u64) {
+    finish_word(mut state, end)
+    if state.tangled { settle_line(mut state, glyphs) }
+    state.tangled = false
+    state.pieces.clear()
+    state.spaced = true
+    state.broken = true
+}
+
+/// Turns page bounds so that writing runs to the right and lines follow downwards.
+/// Turning by `(4 - turn) % 4` leads back.
+priv fn writing_frame(area: Rect, turn: u64) -> Rect {
+    if turn == 1 { return rect(area.top, 0 - area.right, area.bottom, 0 - area.left) }
+    if turn == 2 { return rect(0 - area.right, 0 - area.bottom, 0 - area.left, 0 - area.top) }
+    if turn == 3 { return rect(0 - area.bottom, area.left, 0 - area.top, area.right) }
+    area
+}
+
+/// Accepts a third of the shorter height as overlap with the latest word.
+/// A glyph that follows closely may also sit up to two fifths of an em above or below it,
+/// which keeps raised marks and quotes on their line.
+priv fn shares_line(state: Assembly, bounds: Rect, em: i64) -> bool {
+    let anchor = state.anchor
+    let overlap = std.num.min(anchor.bottom, bounds.bottom) - std.num.max(anchor.top, bounds.top)
+    let shorter = std.num.min(anchor.bottom - anchor.top, bounds.bottom - bounds.top)
+    if overlap >= 0 && overlap * 3 >= shorter { return true }
+
+    let reach = std.num.max(em, state.last_em)
+    let past_middle = bounds.left * 2 >= state.last.left + state.last.right
+    let close = bounds.left - state.last.right <= reach
+    past_middle && close && (0 - overlap) * 5 <= reach * 2
+}
+
+/// The next glyph follows the latest one or, stepping back, the start of the word.
+priv fn open_extent(state: Assembly) -> Rect {
+    rect(state.anchor.left, state.last.top, state.last.right, state.last.bottom)
+}
+
+/// An unknown advance makes that of the whole word unknown.
+priv fn extend_advance(word: Rect, next: Rect) -> Rect {
+    if !has_advance(word) || !has_advance(next) { return empty_rect() }
+    rect(std.num.min(word.left, next.left), next.top, next.right, next.bottom)
+}
+
+/// A third of an em exceeds the ink gap between narrow digits such as 11. A full stop in a
+/// monospaced font leaves more, so the pen must also skip a sixth of an em, which is less than
+/// the usual space of a narrow font. Without a known advance the ink decides alone.
+/// Measuring both directions also keeps right to left words together.
+priv fn has_gap(a: Rect, a_advance: Rect, b: Rect, b_advance: Rect, em: i64) -> bool {
+    if distance(a, b) * 3 <= em { return false }
+    if !has_advance(a_advance) || !has_advance(b_advance) { return true }
+    distance(a_advance, b_advance) * 6 > em
+}
+
+/// The room between two boxes along the line, which is negative when they overlap.
+priv fn distance(a: Rect, b: Rect) -> i64 {
+    std.num.max(b.left - a.right, a.left - b.right)
+}
+
+priv fn has_advance(advance: Rect) -> bool {
+    advance.left < advance.right
+}
+
+/// Whether the middle of a box lies before the start of the box that was read last.
+priv fn lies_behind(area: Rect, last: Rect) -> bool {
+    area.left + area.right < last.left * 2
+}
+
+/// Puts the words of the current line in reading order.
+///
+/// PDFium reads objects from left to right and then reverses whatever looks right to left. This
+/// spoils letters that the file already stores in reading order, and lines on turned pages.
+/// Positions show which of them are wrong. Left to right text must step right. A right to left
+/// run must step left, while numbers and Latin inside it step right.
+priv fn settle_line(mut state: Assembly, glyphs: [Glyph]) {
+    let backward: u64 = 0
+    let forward: u64 = 0
+    let count = state.pieces.len()
+    for i in 0..count {
+        if state.pieces[i].script == .RightToLeft { backward += 1 }
+        if state.pieces[i].script == .LeftToRight { forward += 1 }
+    }
+    let order: Vec<u64> = Vec.with_capacity(count)
+    if backward == 0 {
+        settle_forward(mut state, glyphs, mut order, 0, count)
+    } else if backward > forward {
+        settle_backward(mut state, glyphs, mut order, 0, count)
+    } else {
+        settle_mixed(mut state, glyphs, mut order)
+    }
+    apply_order(mut state, order.view_of())
+}
+
+/// Settles a line that has at least as many left to right words. PDFium keeps their order, so
+/// only the right to left words between two of them can be wrong.
+priv fn settle_mixed(mut state: Assembly, glyphs: [Glyph], mut order: Vec<u64>) {
+    let count = state.pieces.len()
+    let at: u64 = 0
+    while at < count {
+        let end = at + 1
+        if state.pieces[at].script == .RightToLeft {
+            let next = end
+            while next < count && state.pieces[next].script != .LeftToRight {
+                next += 1
+                if state.pieces[next - 1].script == .RightToLeft { end = next }
+            }
+            settle_backward(mut state, glyphs, mut order, at, end)
+        } else {
+            order.push(at)
+        }
+        at = end
+    }
+}
+
+/// Settles words that read to the right, and appends their order.
+priv fn settle_forward(mut state: Assembly, glyphs: [Glyph], mut order: Vec<u64>, first: u64, end: u64) {
+    let units: Vec<Unit> = Vec.with_capacity(end - first)
+    for i in first..end {
+        let piece = state.pieces[i].clone()
+        units.push(Unit { first: i, base: i, end: i + 1, area: piece.area, script: piece.script })
+        let letters = letter_units(glyphs, piece, state.turn)
+        let sorted = forward_order(letters.view_of())
+        if !sorted.is_empty() && !draws_vowels_first(glyphs, piece) { rewrite(mut state, glyphs, i, letters.view_of(), sorted.view_of(), false) }
+    }
+    let sorted = forward_order(units.view_of())
+    for i in first..end { order.push(if sorted.is_empty() { i } else { first + sorted[i - first] }) }
+}
+
+/// Settles a right to left run of words, and appends their order.
+priv fn settle_backward(mut state: Assembly, glyphs: [Glyph], mut order: Vec<u64>, first: u64, end: u64) {
+    let units = word_units(state.pieces.view_of(), first, end)
+    let turned = steps_right(units.view_of())
+    let sorted = backward_order(units.view_of())
+    for n in 0..units.len() {
+        let stored = if turned { units.len() - 1 - n } else { n }
+        let unit = units[if sorted.is_empty() { stored } else { sorted[n] }]
+        if unit.script == .LeftToRight {
+            settle_forward(mut state, glyphs, mut order, unit.first, unit.end)
+        } else {
+            order.push(unit.first)
+            settle_letters(mut state, glyphs, unit.first, turned && unit.script == .Neutral)
+        }
+    }
+}
+
+/// Settles a word of a right to left run. PDFium mirrors the brackets that it reverses, so they
+/// are mirrored back. Punctuation that stands alone turns with its line.
+priv fn settle_letters(mut state: Assembly, glyphs: [Glyph], index: u64, turned: bool) {
+    let letters = letter_units(glyphs, state.pieces[index], state.turn)
+    let reversed = steps_right(letters.view_of())
+    if letters.is_empty() || !(reversed || turned) { return }
+    let sorted: Vec<u64> = Vec.with_capacity(letters.len())
+    for k in 0..letters.len() { sorted.push(if reversed { letters.len() - 1 - k } else { k }) }
+    rewrite(mut state, glyphs, index, letters.view_of(), sorted.view_of(), true)
+}
+
+/// Groups each Latin phrase of a run with the numbers inside or after it. Other words stand alone.
+priv fn word_units(pieces: [Piece], first: u64, end: u64) -> Vec<Unit> {
+    let units: Vec<Unit> = []
+    let at = first
+    while at < end {
+        let stop = at + 1
+        let area = pieces[at].area
+        if pieces[at].script == .LeftToRight {
+            let next = stop
+            while next < end && pieces[next].script != .RightToLeft {
+                next += 1
+                if pieces[next - 1].script != .Neutral { stop = next }
+            }
+            for i in at + 1..stop { area = joined(area, pieces[i].area) }
+        }
+        units.push(Unit { first: at, base: at, end: stop, area: area, script: pieces[at].script })
+        at = stop
+    }
+    units
+}
+
+/// Splits a word into letters, and into numbers or Latin that already step right.
+priv fn letter_units(glyphs: [Glyph], piece: Piece, turn: u64) -> Vec<Unit> {
+    let units: Vec<Unit> = []
+    let last = empty_rect()
+    // Marks from here on belong to the next letter.
+    let pending = piece.first
+    let at = piece.first
+    while at < piece.end {
+        let area = writing_frame(glyphs[at].bounds, turn)
+        let script = script_of(glyphs[at].scalar)
+        let count = units.len()
+        if is_mark(glyphs[at].scalar) {
+            let next = after_marks(glyphs, at, piece.end)
+            if count > 0 && (next == piece.end || is_nearer(area, last, writing_frame(glyphs[next].bounds, turn))) {
+                units[count - 1].end = next
+                pending = next
+            }
+            at = next
+            continue
+        }
+        // PDFium splits a ligature into letters that share its box and keep their order.
+        let shares_box = has_position(area) && area == last
+        let follows = !lies_behind(area, last) && continues(units.view_of(), script, glyphs, at, piece.end)
+        if count > 0 && pending == at && (shares_box || follows) {
+            units[count - 1].end = at + 1
+            units[count - 1].area = joined(units[count - 1].area, area)
+            if script == .LeftToRight { units[count - 1].script = script }
+        } else {
+            units.push(Unit { first: pending, base: at, end: at + 1, area: area, script: script })
+        }
+        last = area
+        at += 1
+        pending = at
+    }
+    units
+}
+
+/// Whether a glyph belongs to the number or Latin before it. A neutral one must also lead to more.
+priv fn continues(units: [Unit], script: Script, glyphs: [Glyph], at: u64, end: u64) -> bool {
+    if units.is_empty() || !steps_forward(units[units.len() - 1].script) { return false }
+    if script != .Neutral { return steps_forward(script) }
+    at + 1 < end && steps_forward(script_of(glyphs[at + 1].scalar))
+}
+
+priv fn steps_forward(script: Script) -> bool {
+    script == .Number || script == .LeftToRight
+}
+
+priv fn after_marks(glyphs: [Glyph], at: u64, end: u64) -> u64 {
+    let next = at
+    while next < end && is_mark(glyphs[next].scalar) { next += 1 }
+    next
+}
+
+/// Whether a mark sits closer to the letter before it than to the one after it.
+priv fn is_nearer(mark: Rect, before: Rect, after: Rect) -> bool {
+    if !has_position(mark) { return false }
+    let middle = mark.left + mark.right
+    let left = middle - before.left - before.right
+    let right = middle - after.left - after.right
+    std.num.max(left, 0 - left) < std.num.max(right, 0 - right)
+}
+
+/// Whether most steps between units lead to the right.
+priv fn steps_right(units: [Unit]) -> bool {
+    let right: u64 = 0
+    let left: u64 = 0
+    let last = empty_rect()
+    for i in 0..units.len() {
+        let area = units[i].area
+        if !has_position(area) { continue }
+        if has_position(last) {
+            let step = area.left + area.right - last.left - last.right
+            if step > 0 { right += 1 }
+            if step < 0 { left += 1 }
+        }
+        last = area
+    }
+    right > left
+}
+
+/// Finds the order of runs that step right but were read back to front. Returns nothing when the
+/// units are in order, or when their runs overlap and so prove nothing.
+priv fn forward_order(units: [Unit]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let run = empty_rect()
+    let earlier = empty_rect()
+    let last = empty_rect()
+    for i in 0..units.len() {
+        let area = units[i].area
+        if !has_position(area) { continue }
+        if has_position(last) && lies_behind(area, last) {
+            starts.push(i)
+            earlier = run
+            run = area
+        } else {
+            run = joined(run, area)
+        }
+        if has_position(earlier) && !lies_behind(area, earlier) { return [] }
+        last = area
+    }
+    let order: Vec<u64> = []
+    if starts.len() == 1 { return order }
+    let end = units.len()
+    for n in 0..starts.len() {
+        let start = starts[starts.len() - 1 - n]
+        for i in start..end { order.push(i) }
+        end = start
+    }
+    order
+}
+
+/// Orders the units of a right to left run from right to left. Returns nothing when a unit has
+/// no place, or when two overlap and so prove nothing.
+priv fn backward_order(units: [Unit]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(units.len())
+    for i in 0..units.len() {
+        if !has_position(units[i].area) { return [] }
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let first = units[a].area
+        let second = units[b].area
+        if first.left + first.right == second.left + second.right { return a.cmp(b) }
+        return (second.left + second.right).cmp(first.left + first.right)
+    }
+    for i in 1..order.len() {
+        if !lies_behind(units[order[i]].area, units[order[i - 1]].area) { return [] }
+    }
+    order
+}
+
+/// Writes a word again with its units in the given order.
+priv fn rewrite(mut state: Assembly, glyphs: [Glyph], index: u64, units: [Unit], order: [u64], mirrored: bool) {
+    let bytes = std.bytes.Bytes.new()
+    for n in 0..order.len() {
+        let unit = units[order[n]]
+        let base = glyphs[unit.base].scalar
+        push_printable(mut bytes, if mirrored && unit.script == .Neutral { mirror(base) } else { base })
+        for k in 0..unit.base - unit.first { push_printable(mut bytes, glyphs[unit.base - 1 - k].scalar) }
+        for k in unit.base + 1..unit.end { push_printable(mut bytes, glyphs[k].scalar) }
+    }
+    let start = state.found.len() - state.pieces.len()
+    state.found[start + index].text = encoded_text(bytes)
+}
+
+priv fn push_printable(mut out: std.bytes.Bytes, scalar: u32) {
+    push_scalar(mut out, printable_scalar(scalar) ?? return)
+}
+
+/// Moves the words of the current line into the given order. Words that were split only because
+/// they were read back to front are joined again.
+priv fn apply_order(mut state: Assembly, order: [u64]) {
+    let start = state.found.len() - state.pieces.len()
+    let settled: Vec<Word> = Vec.with_capacity(order.len())
+    for n in 0..order.len() {
+        let word = state.found[start + order[n]].clone()
+        if n > 0 && order[n] + 1 == order[n - 1] && was_split(state.pieces[order[n]], state.pieces[order[n - 1]]) {
+            let last = settled.len() - 1
+            settled[last].text.push(word.text)
+            settled[last].bounds = joined(settled[last].bounds, word.bounds)
+        } else {
+            settled.push(word)
+        }
+    }
+    state.found.truncate(start)
+    for n in 0..settled.len() { state.found.push(settled[n].clone()) }
+}
+
+/// Lines turned clockwise follow each other to the left, but PDFium reads them from the left.
+/// Reverses each run of such lines that climbs, and numbers them again.
+priv fn settle_turned_lines(found: [Word]) -> Vec<Word> {
+    let settled: Vec<Word> = Vec.with_capacity(found.len())
+    let at: u64 = 0
+    while at < found.len() {
+        // The first word of each line of the run, and then the end of the run.
+        let starts: Vec<u64> = [at]
+        let end = line_end(found, at)
+        let last = line_area(found, at, end)
+        while end < found.len() && found[at].turn == 1 && found[end].turn == 1 {
+            let area = line_area(found, end, line_end(found, end))
+            if !has_position(area) || area.top + area.bottom >= last.top * 2 { break }
+            starts.push(end)
+            end = line_end(found, end)
+            last = area
+        }
+        starts.push(end)
+        let count = starts.len() - 1
+        for n in 0..count {
+            for i in starts[count - 1 - n]..starts[count - n] {
+                let word = found[i].clone()
+                word.line = found[at].line + n
+                settled.push(word)
+            }
+        }
+        at = end
+    }
+    settled
+}
+
+priv fn line_end(found: [Word], first: u64) -> u64 {
+    let end = first
+    while end < found.len() && found[end].line == found[first].line { end += 1 }
+    end
+}
+
+/// The bounds of some words of one line, in its writing frame.
+priv fn line_area(found: [Word], first: u64, end: u64) -> Rect {
+    let area = empty_rect()
+    for i in first..end { area = joined(area, writing_frame(found[i].bounds, found[i].turn)) }
+    area
+}
+
+/// Whether two neighbours touch and no space was read between them. `later` was read second.
+priv fn was_split(earlier: Piece, later: Piece) -> bool {
+    if later.spaced || !has_position(earlier.area) || !has_position(later.area) { return false }
+    !has_gap(earlier.area, earlier.advance, later.area, later.advance, std.num.max(earlier.em, later.em))
+}
+
+/// Uses the glyph extent when the size is unknown.
+/// The cap of 100000 points keeps the conversion and later products in range.
+priv fn em_size(glyph: Glyph) -> i64 {
+    if glyph.size > 0 { return std.num.min(glyph.size, 100000000).to_i64() }
+    let area = glyph.bounds
+    std.num.max(area.right - area.left, area.bottom - area.top)
+}
+
+/// Thin strokes may have zero width or height and still have a position.
+priv fn has_position(bounds: Rect) -> bool {
+    bounds.right > bounds.left || bounds.bottom > bounds.top
+}
+
+priv fn union(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: std.num.min(a.left, b.left),
+        top: std.num.min(a.top, b.top),
+        right: std.num.max(a.right, b.right),
+        bottom: std.num.max(a.bottom, b.bottom),
+    }
+}
+
+/// A union in which a box without a position adds nothing.
+priv fn joined(a: Rect, b: Rect) -> Rect {
+    if !has_position(a) { return b }
+    if !has_position(b) { return a }
+    union(a, b)
+}
+
+priv fn empty_rect() -> Rect {
+    rect(0, 0, 0, 0)
+}
+
+priv fn rect(left: i64, top: i64, right: i64, bottom: i64) -> Rect {
+    Rect { left: left, top: top, right: right, bottom: bottom }
+}
+
+priv fn is_between(scalar: u32, first: u32, last: u32) -> bool {
+    scalar >= first && scalar <= last
+}
+
+/// Letters decide a direction. Numbers and the signs that belong to them always step right.
+/// Everything else, including marks above letters, follows the text around it.
+priv fn script_of(scalar: u32) -> Script {
+    if scalar < 128 {
+        if is_between(scalar, 65, 90) || is_between(scalar, 97, 122) { return .LeftToRight }
+        // # $ % and + , - . / and the digits with the colon after them.
+        if is_between(scalar, 35, 37) || is_between(scalar, 43, 58) { return .Number }
+        return .Neutral
+    }
+    if is_mark(scalar) { return .Neutral }
+    // Arabic digits with their percent sign and separators.
+    if is_between(scalar, 0x660, 0x66C) || is_between(scalar, 0x6F0, 0x6F9) { return .Number }
+    // Pound to yen, the degree sign, per mille and currency signs.
+    if is_between(scalar, 0xA2, 0xA5) || scalar == 0xB0 || scalar == 0x2030 || is_between(scalar, 0x20A0, 0x20CF) { return .Number }
+    if is_between(scalar, 0x590, 0x8FF) || is_between(scalar, 0xFB1D, 0xFDFF) || is_between(scalar, 0xFE70, 0xFEFC) { return .RightToLeft }
+    if is_between(scalar, 0x10800, 0x10FFF) || is_between(scalar, 0x1E800, 0x1EFFF) { return .RightToLeft }
+    // Latin-1 signs, general punctuation, symbols, CJK punctuation and private or invalid values.
+    if scalar < 0xC0 || scalar == 0xD7 || scalar == 0xF7 { return .Neutral }
+    if is_between(scalar, 0x2000, 0x2BFF) || is_between(scalar, 0x3000, 0x3020) { return .Neutral }
+    if is_between(scalar, 0xD800, 0xF8FF) || is_between(scalar, 0xFE00, 0xFE6F) || is_between(scalar, 0xFEFD, 0xFF20) || scalar >= 0xFFF0 && scalar <= 0xFFFF { return .Neutral }
+    .LeftToRight
+}
+
+/// Whether a word has letters of South or Southeast Asia. They draw some vowels before the
+/// letter that they follow, so their places say nothing about the order.
+priv fn draws_vowels_first(glyphs: [Glyph], piece: Piece) -> bool {
+    for i in piece.first..piece.end {
+        let scalar = glyphs[i].scalar
+        if is_between(scalar, 0x900, 0xDFF) || is_between(scalar, 0x1000, 0x109F) || is_between(scalar, 0x1780, 0x17FF) { return true }
+    }
+    false
+}
+
+/// Marks written above, below or inside the letter that they follow.
+priv fn is_mark(scalar: u32) -> bool {
+    if is_between(scalar, 0x300, 0x36F) || is_between(scalar, 0x591, 0x5BD) || scalar == 0x5BF { return true }
+    if is_between(scalar, 0x5C1, 0x5C2) || is_between(scalar, 0x5C4, 0x5C5) || scalar == 0x5C7 { return true }
+    if is_between(scalar, 0x610, 0x61A) || is_between(scalar, 0x64B, 0x65F) || scalar == 0x670 { return true }
+    if is_between(scalar, 0x6D6, 0x6DC) || is_between(scalar, 0x6DF, 0x6E4) || is_between(scalar, 0x6E7, 0x6E8) { return true }
+    is_between(scalar, 0x6EA, 0x6ED) || is_between(scalar, 0x8D3, 0x8E1) || is_between(scalar, 0x8E3, 0x8FF) || scalar == 0xFB1E
+}
+
+priv fn mirror(scalar: u32) -> u32 {
+    if scalar == 40 || scalar == 0x2039 { return scalar + 1 }
+    if scalar == 41 || scalar == 0x203A { return scalar - 1 }
+    if scalar == 60 || scalar == 91 || scalar == 123 { return scalar + 2 }
+    if scalar == 62 || scalar == 93 || scalar == 125 { return scalar - 2 }
+    if scalar == 0xAB { return 0xBB }
+    if scalar == 0xBB { return 0xAB }
+    scalar
+}
+
+/// LF, VT, FF, CR, NEL, and the Unicode line and paragraph separators.
+priv fn is_line_break(scalar: u32) -> bool {
+    (scalar >= 10 && scalar <= 13) || scalar == 133 || scalar == 8232 || scalar == 8233
+}
+
+/// Tab and the Unicode space separators, including no-break spaces.
+priv fn is_space(scalar: u32) -> bool {
+    if scalar == 9 || scalar == 32 || scalar == 160 || scalar == 5760 { return true }
+    if scalar >= 8192 && scalar <= 8202 { return true }
+    scalar == 8239 || scalar == 8287 || scalar == 12288
+}
+
+/// Restores the hyphen that PDFium reports as U+0002 at a line end and drops other controls.
+/// Unmapped characters, surrogates and values past U+10FFFF become U+FFFD.
+priv fn printable_scalar(scalar: u32) -> Option<u32> {
+    if scalar == 2 { return .Some(45) }
+    if scalar == 0 || scalar > 1114111 { return .Some(65533) }
+    if scalar >= 55296 && scalar <= 57343 { return .Some(65533) }
+    if scalar < 32 || (scalar >= 127 && scalar <= 159) { return .None }
+    .Some(scalar)
+}
+
+/// Appends UTF-8 for a scalar that `printable_scalar` returned.
+priv fn push_scalar(mut out: std.bytes.Bytes, scalar: u32) {
+    if scalar < 128 {
+        out.push_byte(scalar.to_u8())
+        return
+    }
+    if scalar < 2048 {
+        out.push_byte((192 + scalar / 64).to_u8())
+    } else {
+        if scalar < 65536 {
+            out.push_byte((224 + scalar / 4096).to_u8())
+        } else {
+            out.push_byte((240 + scalar / 262144).to_u8())
+            out.push_byte((128 + scalar / 4096 % 64).to_u8())
+        }
+        out.push_byte((128 + scalar / 64 % 64).to_u8())
+    }
+    out.push_byte((128 + scalar % 64).to_u8())
+}
+
+/// `push_scalar` only writes valid UTF-8, so a failure here is a bug and must stop.
+priv fn encoded_text(bytes: std.bytes.Bytes) -> str {
+    bytes.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// A 10 point glyph.
+priv fn ink(scalar: u32, bounds: Rect) -> Glyph {
+    Glyph { scalar: scalar, bounds: bounds, size: 10000 }
+}
+
+/// Appends 10 point glyphs 5000 wide and 7000 tall with no gaps.
+/// Spaces and breaks have zero bounds and still advance by 5000.
+priv fn add_run(mut glyphs: Vec<Glyph>, text: str, left: i64, top: i64) {
+    let x = left
+    for scalar in text.chars() {
+        let blank = is_space(scalar) || is_line_break(scalar)
+        glyphs.push(ink(scalar, if blank { empty_rect() } else { rect(x, top, x + 5000, top + 7000) }))
+        x += 5000
+    }
+}
+
+priv fn page_words(glyphs: [Glyph], window: Option<Rect>) -> Vec<Word> {
+    let copied: Vec<Glyph> = Vec.with_capacity(glyphs.len())
+    for i in 0..glyphs.len() { copied.push(glyphs[i]) }
+    let page = PageFacts { width: 612000, height: 792000, glyphs: copied, images: [] }
+    words(page, window)
+}
+
+priv fn page_text(glyphs: [Glyph]) -> str {
+    let found = page_words(glyphs, .None)
+    plain_text(found.view_of())
+}
+
+test "intersection needs positive area" {
+    let base = rect(0, 0, 10, 10)
+    assert(intersects(base, rect(9, 9, 20, 20)))
+    assert(intersects(base, rect(2, 2, 3, 3)))
+    assert(intersects(rect(0 - 5, 0 - 5, 1, 1), base))
+    assert(!intersects(base, rect(10, 0, 20, 10)))
+    assert(!intersects(base, rect(0, 10, 10, 20)))
+    assert(!intersects(base, rect(5, 0, 5, 10)))
+    assert(!intersects(base, rect(0, 5, 10, 5)))
+    assert(!intersects(base, rect(20, 20, 30, 30)))
+}
+
+test "generated spaces split words without changing bounds" {
+    let glyphs: Vec<Glyph> = []
+    add_run(mut glyphs, "Hi yo  ", 1000, 2000)
+    let found = page_words(glyphs.view_of(), .None)
+    assert(found.len() == 2)
+    assert(found[0].text == "Hi")
+    assert(found[0].bounds == rect(1000, 2000, 11000, 9000))
+    assert(found[1].text == "yo")
+    assert(found[1].bounds == rect(16000, 2000, 26000, 9000))
+    assert(found[0].line == 1 && found[1].line == 1)
+    assert(plain_text(found.view_of()) == "Hi yo")
+}
+
+test "blank lines and trailing breaks add no lines" {
+    let glyphs: Vec<Glyph> = []
+    add_run(mut glyphs, "\r\nab \r\n\r\n", 0, 2000)
+    add_run(mut glyphs, "cd\r\n ", 0, 30000)
+    let found = page_words(glyphs.view_of(), .None)
+    assert(found.len() == 2)
+    assert(found[0].line == 1)
+    assert(found[1].line == 2)
+    assert(plain_text(found.view_of()) == "ab\ncd")
+}
+
+test "a missing space needs more than a third of an em" {
+    let left = ink(97, rect(0, 0, 5000, 7000))
+    let kerned: Vec<Glyph> = [left, ink(98, rect(8333, 0, 13000, 7000))]
+    let spaced: Vec<Glyph> = [left, ink(98, rect(8334, 0, 13000, 7000))]
+    assert(page_text(kerned.view_of()) == "ab")
+    assert(page_text(spaced.view_of()) == "a b")
+}
+
+test "large gaps stay on the line" {
+    let glyphs: Vec<Glyph> = []
+    add_run(mut glyphs, "Total", 0, 2000)
+    add_run(mut glyphs, "42", 400000, 2000)
+    assert(page_text(glyphs.view_of()) == "Total 42")
+}
+
+test "missing breaks are found from position" {
+    let glyphs: Vec<Glyph> = []
+    add_run(mut glyphs, "ab", 0, 2000)
+    add_run(mut glyphs, "cd", 0, 14000)
+    assert(page_text(glyphs.view_of()) == "ab\ncd")
+
+    // The gap is within the baseline tolerance, but the second glyph does not follow the first.
+    let stacked: Vec<Glyph> = [
+        ink(112, rect(0, 0, 5000, 7000)),
+        ink(98, rect(0, 10000, 5000, 17000)),
+    ]
+    assert(page_text(stacked.view_of()) == "p\nb")
+}
+
+test "raised and lowered glyphs stay in their word" {
+    let glyphs: Vec<Glyph> = [
+        ink(120, rect(0, 5000, 5000, 10000)),
+        ink(178, rect(5000, 2000, 8000, 4500)),
+        ink(121, rect(8000, 6000, 13000, 12000)),
+    ]
+    let found = page_words(glyphs.view_of(), .None)
+    assert(found.len() == 1)
+    assert(found[0].text == "x²y")
+    assert(found[0].bounds == rect(0, 2000, 13000, 12000))
+}
+
+test "unknown sizes use the glyph extent" {
+    let glyphs: Vec<Glyph> = [
+        Glyph { scalar: 97, bounds: rect(0, 0, 5000, 6000) },
+        Glyph { scalar: 98, bounds: rect(7000, 0, 12000, 6000) },
+        Glyph { scalar: 99, bounds: rect(14001, 0, 19000, 6000) },
+    ]
+    assert(page_text(glyphs.view_of()) == "ab c")
+}
+
+test "right to left glyphs form one word" {
+    let glyphs: Vec<Glyph> = [
+        ink(1488, rect(10000, 0, 15000, 7000)),
+        ink(1489, rect(5000, 0, 10000, 7000)),
+        ink(1490, rect(0, 0, 5000, 7000)),
+    ]
+    assert(page_text(glyphs.view_of()) == "אבג")
+}
+
+test "regions keep whole words and page line numbers" {
+    let glyphs: Vec<Glyph> = []
+    add_run(mut glyphs, "one two\r\n", 0, 0)
+    add_run(mut glyphs, "three four", 0, 20000)
+    // Covers part of the first letter of "four" only.
+    let found = page_words(glyphs.view_of(), .Some(rect(30000, 21000, 31000, 22000)))
+    assert(found.len() == 1)
+    assert(found[0].text == "four")
+    assert(found[0].bounds == rect(30000, 20000, 50000, 27000))
+    assert(found[0].line == 2)
+
+    // Touches the right edge of "one" and the left edge of "two" without covering either.
+    assert(page_words(glyphs.view_of(), .Some(rect(15000, 0, 20000, 7000))).is_empty())
+}
+
+test "scalars of every UTF-8 length are encoded" {
+    let scalars: Vec<u32> = [65, 233, 8364, 128512]
+    let glyphs: Vec<Glyph> = []
+    for i in 0..scalars.len() {
+        let x = i.to_i64() * 5000
+        glyphs.push(ink(scalars[i], rect(x, 0, x + 5000, 7000)))
+    }
+    assert(page_text(glyphs.view_of()) == "Aé€😀")
+}
+
+test "controls are dropped and invalid scalars are replaced" {
+    assert(printable_scalar(1) is .None)
+    assert(printable_scalar(127) is .None)
+    assert((printable_scalar(2) ?? 0) == 45)
+    assert((printable_scalar(0) ?? 0) == 65533)
+    assert((printable_scalar(55296) ?? 0) == 65533)
+    assert((printable_scalar(57343) ?? 0) == 65533)
+    assert((printable_scalar(1114112) ?? 0) == 65533)
+    assert((printable_scalar(1114111) ?? 0) == 1114111)
+}
+
+test "glyphs without a position join a word but match no region" {
+    let glyphs: Vec<Glyph> = [
+        ink(101, rect(0, 0, 5000, 7000)),
+        ink(769, empty_rect()),
+        ink(120, rect(5000, 0, 10000, 7000)),
+        ink(32, empty_rect()),
+        ink(122, empty_rect()),
+    ]
+    let found = page_words(glyphs.view_of(), .None)
+    assert(found.len() == 2)
+    assert(found[0].bounds == rect(0, 0, 10000, 7000))
+    assert(found[1].bounds == empty_rect())
+    assert(page_words(glyphs.view_of(), .Some(rect(0, 0, 612000, 792000))).len() == 1)
+}
+
+test "a gap that the pen covers does not split a word" {
+    // A full stop in a monospaced font leaves two thirds of an em of blank space.
+    let stop = Glyph { scalar: 46, bounds: rect(0, 0, 1000, 7000), size: 10000, advance: rect(0, 0, 6000, 7000) }
+    let joined: Vec<Glyph> = [stop, Glyph { scalar: 53, bounds: rect(7667, 0, 9000, 7000), size: 10000, advance: rect(7666, 0, 9000, 7000) }]
+    let spaced: Vec<Glyph> = [stop, Glyph { scalar: 53, bounds: rect(7667, 0, 9000, 7000), size: 10000, advance: rect(7667, 0, 9000, 7000) }]
+    assert(page_text(joined.view_of()) == ".5")
+    assert(page_text(spaced.view_of()) == ". 5")
+    // Without an advance on both sides the ink decides.
+    let unknown: Vec<Glyph> = [stop, ink(53, rect(7667, 0, 9000, 7000))]
+    assert(page_text(unknown.view_of()) == ". 5")
+}
+
+/// Two letters of a turned word.
+priv fn turned_pair(turn: u64, first: Rect, second: Rect) -> Vec<Glyph> {
+    [
+        Glyph { scalar: 97, bounds: first, size: 10000, turn: turn },
+        Glyph { scalar: 98, bounds: second, size: 10000, turn: turn },
+    ]
+}
+
+test "turned words keep their page bounds" {
+    let down = turned_pair(1, rect(20000, 0, 27000, 5000), rect(20000, 5000, 27000, 10000))
+    let over = turned_pair(2, rect(10000, 0, 15000, 7000), rect(5000, 0, 10000, 7000))
+    let up = turned_pair(3, rect(0, 10000, 7000, 15000), rect(0, 5000, 7000, 10000))
+    let pages: Vec<Vec<Glyph>> = [down, over, up]
+    let bounds: Vec<Rect> = [rect(20000, 0, 27000, 10000), rect(5000, 0, 15000, 7000), rect(0, 5000, 7000, 15000)]
+    for i in 0..pages.len() {
+        let found = page_words(pages[i].view_of(), .None)
+        assert(found.len() == 1)
+        assert(found[0].text == "ab")
+        assert(found[0].turn == i + 1)
+        assert(found[0].bounds == bounds[i])
+    }
+}
+
+test "the writing frame leads back to the page" {
+    let area = rect(1000, 2000, 5000, 9000)
+    for turn in 0..4 { assert(writing_frame(writing_frame(area, turn), (4 - turn) % 4) == area) }
+}
+
+test "a change of direction starts a line" {
+    let glyphs: Vec<Glyph> = [
+        ink(97, rect(0, 0, 5000, 7000)),
+        Glyph { scalar: 98, bounds: rect(5000, 0, 12000, 5000), size: 10000, turn: 1 },
+    ]
+    let found = page_words(glyphs.view_of(), .None)
+    assert(plain_text(found.view_of()) == "a\nb")
+    assert(found[0].turn == 0 && found[1].turn == 1)
+}
+
+test "lines turned clockwise are read from the right" {
+    let glyphs = turned_pair(1, rect(0, 0, 7000, 5000), rect(0, 5000, 7000, 10000))
+    glyphs.push(ink(10, empty_rect()))
+    glyphs.push(Glyph { scalar: 99, bounds: rect(14000, 0, 21000, 5000), size: 10000, turn: 1 })
+    let found = page_words(glyphs.view_of(), .None)
+    assert(plain_text(found.view_of()) == "c\nab")
+    assert(found[0].line == 1 && found[1].line == 2)
+}
+
+/// Writes small letters as Hebrew ones and a tilde as a vowel mark.
+priv fn hebrew(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for scalar in text.chars() {
+        let letter: u32 = scalar
+        if is_between(letter, 97, 122) { letter = letter - 97 + 0x5D0 }
+        if letter == 126 { letter = 0x5B7 }
+        push_scalar(mut out, letter)
+    }
+    encoded_text(out)
+}
+
+/// The text of a line whose glyphs were read from left to right.
+priv fn text_read_rightwards(text: str) -> str {
+    let glyphs: Vec<Glyph> = []
+    add_run(mut glyphs, hebrew(text), 0, 0)
+    page_text(glyphs.view_of())
+}
+
+test "right to left lines that step right are turned around" {
+    assert(text_read_rightwards("cba") == hebrew("abc"))
+    assert(text_read_rightwards("fed cba") == hebrew("abc def"))
+    assert(text_read_rightwards("fed 1,250 cba") == hebrew("abc 1,250 def"))
+    assert(text_read_rightwards("ihg fed BIG CAT cba") == hebrew("abc BIG CAT def ghi"))
+    // PDFium mirrors brackets that it reverses, and puts a mark before its letter.
+    assert(text_read_rightwards("fed (cba)") == hebrew("(abc) def"))
+    assert(text_read_rightwards("cb~a") == hebrew("a~bc"))
+}
+
+test "only the right to left part of a latin line is turned around" {
+    assert(text_read_rightwards("SEE THE cba SIGN") == hebrew("SEE THE abc SIGN"))
+    assert(text_read_rightwards("SEE 12 (A) SIGN") == "SEE 12 (A) SIGN")
+}
+
+test "a vowel drawn before its letter stays after it" {
+    let glyphs: Vec<Glyph> = [
+        Glyph { scalar: 0x915, bounds: rect(6000, 0, 12000, 10000), size: 10000 },
+        Glyph { scalar: 0x93F, bounds: rect(0, 0, 5000, 10000), size: 10000 },
+    ]
+    let expected = std.bytes.Bytes.new()
+    push_scalar(mut expected, 0x915)
+    push_scalar(mut expected, 0x93F)
+    assert(page_text(glyphs.view_of()) == encoded_text(expected))
+}
+
+test "empty and blank pages have no words" {
+    let none: Vec<Glyph> = []
+    assert(page_words(none.view_of(), .None).is_empty())
+    assert(page_text(none.view_of()) == "")
+    let blank: Vec<Glyph> = []
+    add_run(mut blank, " \r\n \t", 0, 0)
+    assert(page_words(blank.view_of(), .None).is_empty())
+}

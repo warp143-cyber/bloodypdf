@@ -1,0 +1,236 @@
+namespace bloodypdf
+
+/// Visibility decisions for a whole save. Each generated group must be unambiguous.
+priv struct LayerPlan {
+    priv states: Map<str, LayerState>,
+    priv advanced: bool,
+    priv runs: Vec<LayerRun>,
+    priv reserved: Set<str>,
+    priv renamed: bool,
+}
+
+/// Every append to pdf.Writer emits whole objects between these byte offsets.
+/// This lets two sources keep independent controls even if the names match.
+priv struct LayerRun {
+    priv start: u64,
+    priv end: u64,
+    priv states: Map<str, LayerState>,
+}
+
+priv fn empty_layers() -> LayerPlan {
+    return LayerPlan { states: Map.new(), advanced: false, runs: [], reserved: Set.new(), renamed: false }
+}
+
+/// Read the source catalog once before writing the selected pages.
+priv fn include_layers(data: [u8], mut doc: pdf.Doc, mut plan: LayerPlan) fails { pdf.Error } {
+    plan.states = layer_states(data, mut doc)?
+    if plan.states.len() == 0 { return }
+    let .Some(root_ref) = doc.root_ref else { fail .InvalidTrailer }
+    let root = pdf.get_obj(data, mut doc, root_ref.0)?
+    let .Some(oc) = property_id(data, mut doc, root, "OCProperties")? else { return }
+    if extra_layer_settings(data, mut doc, oc, "Configs")? {
+        plan.advanced = true
+    }
+    let .Some(config) = property_id(data, mut doc, oc, "D")? else { return }
+    if extra_layer_settings(data, mut doc, config, "RBGroups")? {
+        plan.advanced = true
+    }
+}
+
+priv fn extra_layer_settings(data: [u8], mut doc: pdf.Doc, parent: pdf.ObjId, key: str) -> bool fails { pdf.Error } {
+    let .Some(id) = property_id(data, mut doc, parent, key)? else { return false }
+    return is_nonempty(doc, id)
+}
+
+priv fn layer_notices(mut warnings: Vec<str>, plan: LayerPlan) {
+    if plan.states.len() == 0 { return }
+    warnings.push("layer controls use a flat list")
+    if plan.renamed {
+        warnings.push("repeated layer names were renamed to keep controls separate")
+    }
+    if plan.advanced {
+        warnings.push("alternate layer configurations and radio groups are omitted")
+    }
+}
+
+priv fn capture_layers(mut plan: LayerPlan, start: u64, end: u64) fails { pdf.Error } {
+    if plan.states.len() == 0 { return }
+    for (name, _) in plan.states.entries() {
+        let _ = plan.reserved.insert(name.clone())
+        if plan.reserved.len() > 16384 {
+            fail .LimitExceeded { what: "layer groups" }
+        }
+    }
+    let run = LayerRun { start, end, states: move plan.states }
+    plan.states = Map.new()
+    plan.runs.push(move run)
+}
+
+/// Gives every generated group a unique name and records its state under it.
+/// The source of a generated object is determined from its byte span, never from
+/// its name alone, so equal names from separate runs may have different states.
+priv fn name_prepared_layers(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut plan: LayerPlan,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    let spans = read_part_spans(data, doc.declared_size)?
+    let serials: Map<str, u64> = Map.new()
+    let cursor: u64 = 0
+    let max_nodes = arena_nodes(doc) + MAX_NEW_NODES
+    let max_pool = pdf.arena_mark(doc.arena).pool + MAX_NEW_POOL
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let num = span.num.to_u32()
+        let group = read_layer_name(data, mut doc, num)?
+        layer_source_check_work(doc, max_nodes, max_pool)?
+        if group is .Some(name) {
+            while cursor < plan.runs.len() && plan.runs[cursor].end <= span.start {
+                cursor += 1
+            }
+            if cursor >= plan.runs.len() || span.start < plan.runs[cursor].start || span.end > plan.runs[cursor].end {
+                fail .Unsupported { what: "layer visibility" }
+            }
+            let .Some(state) = plan.runs[cursor].states.lookup(name) else {
+                fail .Unsupported { what: "layer visibility" }
+            }
+            if plan.states.len() >= MAX_LAYER_SOURCE_ITEMS {
+                fail .LimitExceeded { what: "layer groups" }
+            }
+            let display = unique_layer_name(name, mut serials, plan.reserved)?
+            if display != name {
+                rename_layer(data, mut doc, num, display, mut edits)?
+                plan.renamed = true
+            }
+            plan.states.insert(move display, state)
+        }
+    }
+}
+
+/// Restore visibility before measuring a completed preparation candidate.
+priv fn apply_layers(move bytes: Vec<u8>, mut plan: LayerPlan) -> Vec<u8> fails { pdf.Error } {
+    if plan.runs.is_empty() { return bytes }
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    name_prepared_layers(bytes.view_of(), mut doc, mut plan, mut edits)?
+    if plan.states.len() == 0 { return bytes }
+    if edits.replacements.len() == 0 {
+        return restore_layer_catalog(bytes.view_of(), mut doc, plan.states)?
+    }
+    // States are keyed by the new names, so the groups must carry them first.
+    let named = assemble_part(bytes.view_of(), edits)?
+    let named_doc = pdf.parse_doc(named.view_of())?
+    return restore_layer_catalog(named.view_of(), mut named_doc, plan.states)?
+}
+
+/// Rebuilds the file with a catalog that holds the state of every layer group.
+priv fn restore_layer_catalog(
+    data: [u8],
+    mut doc: pdf.Doc,
+    states: Map<str, LayerState>,
+) -> Vec<u8> fails { pdf.Error } {
+    let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<< /Type /Catalog /Pages 2 0 R")
+    let _ = append_layers(mut catalog, data, mut doc, states)?
+    catalog.push_str(" >>")
+    put_body(mut edits, 1, catalog.into_vec())?
+    return assemble_part(data, edits)?
+}
+
+/// A one page part whose objects 4 and 5 are layer groups with these names.
+priv fn layer_plan_file(first: str, second: str) -> Vec<u8> fails { pdf.Error } {
+    return part_test_file([1, 4, 5, 3, 2], [
+        part_test_catalog(),
+        std.bytes.of_str("<< /Type /OCG /Name (${first}) >>"),
+        std.bytes.of_str("<< /Type /OCG /Name (${second}) >>"),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R >>"),
+        part_test_root(),
+    ])?
+}
+
+/// Captures a run that covers one object and knows a single layer.
+priv fn layer_plan_capture(
+    mut plan: LayerPlan,
+    span: PartSpan,
+    name: str,
+    state: LayerState,
+) fails { pdf.Error } {
+    plan.states.insert(name.clone(), state)
+    capture_layers(mut plan, span.start, span.end)?
+}
+
+priv fn layer_plan_outcome(move bytes: Vec<u8>, mut plan: LayerPlan) -> str {
+    return match (try apply_layers(move bytes, mut plan)) {
+        .Ok(_) => "applied",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+test "layer runs with one name keep conflicting states apart" {
+    let bytes = layer_plan_file("Plan", "Plan")?
+    let spans = read_part_spans(bytes.view_of(), 6)?
+    let plan = empty_layers()
+    layer_plan_capture(mut plan, spans[1], "Plan", LayerState { on: true, locked: false })?
+    layer_plan_capture(mut plan, spans[2], "Plan", LayerState { on: false, locked: true })?
+
+    let output = apply_layers(move bytes, mut plan)?
+    assert(plan.renamed)
+    let doc = pdf.parse_doc(output.view_of())?
+    assert(is_text(read_layer_name(output.view_of(), mut doc, 4)?, "Plan"))
+    assert(is_text(read_layer_name(output.view_of(), mut doc, 5)?, "Plan (2)"))
+    let states = layer_states(output.view_of(), mut doc)?
+    assert(states.len() == 2)
+    assert(layer_source_is(states, "Plan", true, false))
+    assert(layer_source_is(states, "Plan (2)", false, true))
+
+    // A merge writes the catalog again from the same plan.
+    let catalog = std.bytes.Bytes.new()
+    assert(append_layers(mut catalog, output.view_of(), mut doc, plan.states)? == 2)
+}
+
+test "layer runs with distinct names are not renamed" {
+    let bytes = layer_plan_file("Plan", "Notes")?
+    let spans = read_part_spans(bytes.view_of(), 6)?
+    let plan = empty_layers()
+    layer_plan_capture(mut plan, spans[1], "Plan", LayerState { on: false, locked: false })?
+    layer_plan_capture(mut plan, spans[2], "Notes", LayerState { on: true, locked: true })?
+
+    let output = apply_layers(move bytes, mut plan)?
+    assert(!plan.renamed)
+    let doc = pdf.parse_doc(output.view_of())?
+    let states = layer_states(output.view_of(), mut doc)?
+    assert(states.len() == 2)
+    assert(layer_source_is(states, "Plan", false, false))
+    assert(layer_source_is(states, "Notes", true, true))
+}
+
+test "layer runs do not borrow states from another run" {
+    let bytes = layer_plan_file("Plan", "Plan")?
+    let spans = read_part_spans(bytes.view_of(), 6)?
+    let plan = empty_layers()
+    layer_plan_capture(mut plan, spans[1], "Plan", LayerState { on: true, locked: false })?
+    layer_plan_capture(mut plan, spans[2], "Notes", LayerState { on: true, locked: false })?
+    assert(layer_plan_outcome(move bytes, mut plan) == "unsupported")
+}
+
+test "layer groups outside every run are rejected" {
+    let bytes = layer_plan_file("Plan", "Plan")?
+    let spans = read_part_spans(bytes.view_of(), 6)?
+    let plan = empty_layers()
+    layer_plan_capture(mut plan, spans[1], "Plan", LayerState { on: true, locked: false })?
+    assert(layer_plan_outcome(move bytes, mut plan) == "unsupported")
+}
+
+test "one input with a repeated layer name stays ambiguous" {
+    let groups: Vec<str> = ["<< /Type /OCG /Name (Plan) >>", "<< /Type /OCG /Name (Plan) >>"]
+    let bytes = inventory_fixture("/OCProperties << /OCGs [4 0 R 5 0 R] /D << /OFF [5 0 R] >> >>", "", groups, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let plan = empty_layers()
+    let outcome = match (try include_layers(bytes.view_of(), mut doc, mut plan)) {
+        .Ok(_) => "included",
+        .Err(error) => part_test_error(error),
+    }
+    assert(outcome == "unsupported")
+}

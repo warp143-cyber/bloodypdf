@@ -1,0 +1,322 @@
+namespace bloodypdf
+
+/// Links recorded for one merged document, counting every input.
+priv const MAX_CROSS_LINKS: u64 = 500000
+
+/// Records the links of one input whose explicit destination is a page that the
+/// merged document keeps, in any run of the same input.
+/// `pages` are all pages of the input. `outputs` and `origins` pair each output
+/// page with its input page, both zero-based. `first` maps "source/origin" to
+/// the first output copy of an input page.
+/// Links within one run are recorded too. Named, remote and malformed
+/// destinations are ignored. Do not attempt to repair a link with both A and Dest.
+/// Fails on pages outside the input and exceeded limits. The caller must
+/// discard `links` after a failure.
+priv fn record_cross_links(
+    mut links: Vec<CrossLink>,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    outputs: [u64],
+    origins: [u64],
+    source: u64,
+    first: Map<str, u64>,
+) fails { pdf.Error } {
+    record_cross_links_within(
+        mut links, data, mut doc, pages, outputs, origins, source, first, MAX_LINK_STEPS, MAX_CROSS_LINKS,
+    )?
+}
+
+priv fn record_cross_links_within(
+    mut links: Vec<CrossLink>,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    outputs: [u64],
+    origins: [u64],
+    source: u64,
+    first: Map<str, u64>,
+    steps: u64,
+    max_links: u64,
+) fails { pdf.Error } {
+    if outputs.len() != origins.len() {
+        fail .InvalidPageRange { msg: "output and input pages do not match" }
+    }
+    let targets = cross_link_targets(pages, source, first)
+    // Only the work limits of the cleaner apply here. Nothing is rewritten.
+    let cleaner = LinkCleaner {
+        targets: Set.new(),
+        nulled: Set.new(),
+        steps: steps,
+        bytes_left: 0,
+        max_nodes: arena_nodes(doc) + MAX_LINK_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + MAX_LINK_POOL,
+    }
+    // The range of `links` recorded for each input page already scanned.
+    let scanned: Map<u64, (u64, u64)> = Map.new()
+    for i in 0..outputs.len() {
+        let origin = origins[i]
+        if origin >= pages.len() {
+            fail .InvalidPageRange { msg: "selected page is outside the document" }
+        }
+        if scanned.lookup(origin) is .Some(range) {
+            let begin = range.0
+            let end = range.1
+            for at in begin..end {
+                link_spend(doc, mut cleaner, 1)?
+                let link = links[at]
+                cross_link_push(mut links, outputs[i], link.slot, link.target, link.action, max_links)?
+            }
+            continue
+        }
+        let start = links.len()
+        cross_link_scan_page(
+            mut links, data, mut doc, mut cleaner, targets, pages[origin].obj_num, outputs[i], max_links,
+        )?
+        scanned.insert(origin, (start, links.len()))
+    }
+}
+
+/// Maps each kept page object to its generation and first output page.
+priv fn cross_link_targets(pages: [pdf.PageInfo], source: u64, first: Map<str, u64>) -> Map<u32, (u16, u64)> {
+    let targets: Map<u32, (u16, u64)> = Map.new()
+    for origin in 0..pages.len() {
+        let obj_num = pages[origin].obj_num
+        if first.lookup("$source/$origin") is .Some(output) {
+            if !targets.contains(obj_num) {
+                targets.insert(obj_num, (pages[origin].gen, output))
+            }
+        }
+    }
+    return targets
+}
+
+priv fn cross_link_scan_page(
+    mut links: Vec<CrossLink>,
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    targets: Map<u32, (u16, u64)>,
+    obj_num: u32,
+    output: u64,
+    max_links: u64,
+) fails { pdf.Error } {
+    link_spend(doc, mut cleaner, 1)?
+    let page = pdf.get_obj(data, mut doc, obj_num)?
+    let annots = link_lookup(data, mut doc, mut cleaner, page, "Annots")?
+    let .Some(list) = annots else { return }
+    // A malformed Annots value holds no links.
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else { return }
+    for slot in 0..len.to_u64() {
+        let annotation = doc.arena.items()[start.to_u64() + slot]
+        // Null and dangling entries have no subtype but still occupy a slot.
+        let subtype = link_lookup(data, mut doc, mut cleaner, annotation, "Subtype")?
+        let .Some(kind) = subtype else { continue }
+        if !is_name(data, doc, kind, "Link") {
+            continue
+        }
+        let dest = link_lookup(data, mut doc, mut cleaner, annotation, "Dest")?
+        if dest.is_some() && link_lookup(data, mut doc, mut cleaner, annotation, "A")?.is_some() {
+            continue
+        }
+        if cross_link_target(doc, targets, dest) is .Some(target) {
+            cross_link_push(mut links, output, slot, target, false, max_links)?
+        }
+        let action_dest = cross_link_action_dest(data, mut doc, mut cleaner, annotation)?
+        if cross_link_target(doc, targets, action_dest) is .Some(target) {
+            cross_link_push(mut links, output, slot, target, true, max_links)?
+        }
+    }
+}
+
+/// Returns the destination of a GoTo action. Other action types have none.
+priv fn cross_link_action_dest(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    annotation: pdf.ObjId,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let action = link_lookup(data, mut doc, mut cleaner, annotation, "A")?
+    let .Some(action_id) = action else { return .None }
+    let action_type = link_lookup(data, mut doc, mut cleaner, action_id, "S")?
+    let .Some(type_id) = action_type else { return .None }
+    if !is_name(data, doc, type_id, "GoTo") {
+        return .None
+    }
+    return link_lookup(data, mut doc, mut cleaner, action_id, "D")?
+}
+
+/// Returns the output page of an explicit destination array that starts with a
+/// reference to a kept page.
+priv fn cross_link_target(
+    doc: pdf.Doc,
+    targets: Map<u32, (u16, u64)>,
+    dest: Option<pdf.ObjId>,
+) -> Option<u64> {
+    let .Some(id) = dest else { return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else { return .None }
+    if len == 0 {
+        return .None
+    }
+    let page_ref = doc.arena.items()[start.to_u64()]
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, page_ref) else { return .None }
+    let .Some(page) = targets.lookup(num) else { return .None }
+    if page.0 != gen {
+        return .None
+    }
+    return .Some(page.1)
+}
+
+priv fn cross_link_push(
+    mut links: Vec<CrossLink>,
+    page: u64,
+    slot: u64,
+    target: u64,
+    action: bool,
+    max_links: u64,
+) fails { pdf.Error } {
+    if links.len() >= max_links {
+        fail .LimitExceeded { what: "merged links" }
+    }
+    links.push(CrossLink { page, slot, target, action })
+}
+
+/// Records the links of input 0 and lists page, slot, target and entry of each.
+/// `first` covers the given pages under the input index `mapped`.
+priv fn cross_link_test_record(
+    bytes: Vec<u8>,
+    outputs: Vec<u64>,
+    origins: Vec<u64>,
+    mapped: u64,
+    steps: u64,
+    max_links: u64,
+) -> str fails { pdf.Error } {
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let first: Map<str, u64> = Map.new()
+    for i in 0..origins.len() {
+        let origin = origins[i]
+        if i < outputs.len() && !first.contains("$mapped/$origin") {
+            first.insert("$mapped/$origin", outputs[i])
+        }
+    }
+    let links: Vec<CrossLink> = []
+    record_cross_links_within(
+        mut links, data, mut doc, pages.view_of(), outputs.view_of(), origins.view_of(), 0, first, steps, max_links,
+    )?
+    let lines: Vec<str> = []
+    for i in 0..links.len() {
+        let entry = if links[i].action { "action" } else { "dest" }
+        lines.push("${links[i].page} ${links[i].slot} ${links[i].target} $entry")
+    }
+    return std.text.join(lines, ", ")
+}
+
+priv fn cross_link_test_within(
+    bytes: Vec<u8>,
+    outputs: Vec<u64>,
+    origins: Vec<u64>,
+    steps: u64,
+    max_links: u64,
+) -> str {
+    return match (try cross_link_test_record(bytes, outputs, origins, 0, steps, max_links)) {
+        .Ok(text) => text,
+        .Err(error) => match (error) {
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageRange { .. } => "range",
+            _ => "other",
+        },
+    }
+}
+
+priv fn cross_link_test_outcome(bytes: Vec<u8>, outputs: Vec<u64>, origins: Vec<u64>) -> str {
+    return cross_link_test_within(bytes, outputs, origins, MAX_LINK_STEPS, MAX_CROSS_LINKS)
+}
+
+test "cross links record direct and indirect destinations" {
+    let page = "/Annots [null 99 0 R << /Subtype /Link /Dest [4 0 R /Fit] >> 5 0 R << /Subtype /Link /Dest 7 0 R >>]"
+    let extras: Vec<str> = [
+        "<< /Subtype /Link /A 6 0 R >>",
+        "<< /S /GoTo /D 7 0 R >>",
+        "[4 0 R /XYZ 0 100 null]",
+    ]
+    let bytes = annotation_sample_pdf([page, ""], extras)
+    assert(cross_link_test_outcome(bytes, [1, 5], [0, 1]) == "1 2 5 dest, 1 3 5 action, 1 4 5 dest")
+}
+
+test "cross links read an indirect annotation list" {
+    let extras: Vec<str> = ["[6 0 R]", "<< /Subtype /Link /Dest [3 0 R /Fit] >>"]
+    let bytes = annotation_sample_pdf(["", "/Annots 5 0 R"], extras)
+    assert(cross_link_test_outcome(bytes, [0, 3], [0, 1]) == "3 0 0 dest")
+}
+
+test "cross links repeat for each copy and use the first target copy" {
+    let pages: Vec<str> = ["/Annots [null << /Subtype /Link /Dest [4 0 R /Fit] >>]", ""]
+    let bytes = annotation_sample_pdf(pages, [])
+    let found = cross_link_test_outcome(bytes, [0, 2, 4, 6], [0, 1, 0, 1])
+    assert(found == "0 1 2 dest, 4 1 2 dest")
+}
+
+test "cross links leave conflicting actions and destinations alone" {
+    let page = "/Annots [<< /Subtype /Link /Dest [3 0 R /Fit] /A << /S /GoTo /D [4 0 R /Fit] >> >>]"
+    let bytes = annotation_sample_pdf([page, ""], [])
+    assert(cross_link_test_outcome(bytes, [0, 2], [0, 1]) == "")
+}
+
+test "cross links ignore pages that are not kept" {
+    let pages: Vec<str> = ["/Annots [<< /Subtype /Link /Dest [4 0 R /Fit] >>]", ""]
+    let bytes = annotation_sample_pdf(pages, [])
+    assert(cross_link_test_outcome(bytes, [0], [0]) == "")
+}
+
+test "cross links stay within their own input" {
+    let pages: Vec<str> = ["/Annots [<< /Subtype /Link /Dest [4 0 R /Fit] >>]", ""]
+    let bytes = annotation_sample_pdf(pages, [])
+    assert(cross_link_test_record(bytes, [0, 2], [0, 1], 0, MAX_LINK_STEPS, MAX_CROSS_LINKS)? == "0 0 2 dest")
+    assert(cross_link_test_record(bytes, [0, 2], [0, 1], 1, MAX_LINK_STEPS, MAX_CROSS_LINKS)? == "")
+}
+
+test "cross links ignore unsupported destinations" {
+    let annotations: Vec<str> = [
+        "<< /Subtype /Link >>",
+        "<< /Subtype /Link /Dest (chapter) >>",
+        "<< /Subtype /Link /Dest /chapter >>",
+        "<< /Subtype /Link /Dest [] >>",
+        "<< /Subtype /Link /Dest [1 /Fit] >>",
+        "<< /Subtype /Link /Dest [null /Fit] >>",
+        "<< /Subtype /Link /Dest [2 0 R /Fit] >>",
+        "<< /Subtype /Link /Dest [99 0 R /Fit] >>",
+        "<< /Subtype /Link /Dest [4 1 R /Fit] >>",
+        "<< /Subtype /Link /A << /S /GoTo >> >>",
+        "<< /Subtype /Link /A << /S /GoTo /D (chapter) >> >>",
+        "<< /Subtype /Link /A << /D [4 0 R /Fit] >> >>",
+        "<< /Subtype /Link /A << /S /GoToR /F (other.pdf) /D [4 0 R /Fit] >> >>",
+        "<< /Subtype /Link /A << /S /URI /URI (https://example.com) >> >>",
+        "<< /Subtype /Widget /Dest [4 0 R /Fit] >>",
+        "7",
+    ]
+    let list = std.text.join(annotations, " ")
+    let page = "/Annots [$list]"
+    let bytes = annotation_sample_pdf([page, ""], [])
+    assert(cross_link_test_outcome(bytes, [0, 2], [0, 1]) == "")
+    let malformed = annotation_sample_pdf(["/Annots 7", ""], [])
+    assert(cross_link_test_outcome(malformed, [0, 2], [0, 1]) == "")
+}
+
+test "cross links reject invalid page lists" {
+    let bytes = annotation_sample_pdf(["", ""], [])
+    assert(cross_link_test_outcome(bytes, [0], [2]) == "range")
+    assert(cross_link_test_outcome(bytes, [0], [0, 1]) == "range")
+    assert(cross_link_test_outcome(bytes, [], []) == "")
+}
+
+test "cross links bound work and recorded links" {
+    let bytes = annotation_sample_pdf(["/Annots [<< /Subtype /Link /Dest [3 0 R /Fit] >>]"], [])
+    assert(cross_link_test_within(bytes, [0], [0], 1, 10) == "limit")
+    assert(cross_link_test_within(bytes, [0], [0], 1000, 0) == "limit")
+    assert(cross_link_test_within(bytes, [0], [0], 1000, 1) == "0 0 0 dest")
+    // Copies of a page count toward the limit as well.
+    assert(cross_link_test_within(bytes, [0, 1], [0, 0], 1000, 1) == "limit")
+    assert(cross_link_test_within(bytes, [0, 1], [0, 0], 1000, 2) == "0 0 0 dest, 1 0 0 dest")
+}

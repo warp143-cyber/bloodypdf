@@ -1,0 +1,279 @@
+namespace revisions
+
+/// Bytes in one record, as declared by `/W [1 4 2]`.
+priv const XREF_STREAM_RECORD_BYTES: u64 = 7
+
+/// Appends one uncompressed cross-reference stream as object `next`.
+/// It replaces both the classic table and the trailer of an update.
+/// Expects `numbers` in ascending order, each below `next` and at generation zero.
+/// The caller writes the `startxref` section, which points to the start of this object.
+priv fn revision_stream(
+    mut out: std.bytes.Bytes,
+    doc: pdf.Doc,
+    next: u32,
+    previous: u64,
+    numbers: Vec<u32>,
+    offsets: Map<u32, u64>,
+    ids: [u8] = [],
+) fails { pdf.Error } {
+    let .Some(root) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    if next == 0 || next > REVISION_MAX_OBJECT {
+        fail .LimitExceeded { what: "PDF update objects" }
+    }
+    let start = out.len()
+    if previous == 0 || previous >= start {
+        fail .InvalidXref { at: previous }
+    }
+    let length = (numbers.len() + 1) * XREF_STREAM_RECORD_BYTES
+    // This also keeps every offset within its four-byte column.
+    revision_room(start, length, REVISION_MAX_FILE, "updated PDF bytes")?
+    let records = xref_stream_records(next, start, numbers, offsets)?
+
+    let size = next + 1
+    revision_text(mut out, "$next 0 obj\n<< /Type /XRef /Size $size /Root ${root.0} ${root.1} R")?
+    if doc.info_ref is .Some(info) {
+        revision_text(mut out, " /Info ${info.0} ${info.1} R")?
+    }
+    revision_bytes(mut out, ids)?
+    revision_text(mut out, " /Prev $previous /W [1 4 2]")?
+    xref_stream_index(mut out, next, numbers)?
+    revision_text(mut out, " /Length $length >>\nstream\n")?
+    revision_bytes(mut out, records.view_of())?
+    revision_text(mut out, "\nendstream\nendobj\n")?
+}
+
+/// Encodes the changed objects, followed by the stream object at `start`.
+priv fn xref_stream_records(
+    next: u32,
+    start: u64,
+    numbers: Vec<u32>,
+    offsets: Map<u32, u64>,
+) -> std.bytes.Bytes fails { pdf.Error } {
+    let records = std.bytes.Bytes.with_capacity((numbers.len() + 1) * XREF_STREAM_RECORD_BYTES)
+    let lowest: u32 = 1
+    for i in 0..numbers.len() {
+        let number = numbers[i]
+        if number < lowest || number >= next {
+            fail .InvalidObject { obj_num: number.to_u64(), at: 0 }
+        }
+        let .Some(offset) = offsets.lookup(number) else {
+            fail .ObjectNotFound { obj_num: number.to_u64() }
+        }
+        if offset == 0 || offset >= start {
+            fail .InvalidObject { obj_num: number.to_u64(), at: offset }
+        }
+        xref_stream_record(mut records, offset)
+        lowest = number + 1
+    }
+    xref_stream_record(mut records, start)
+    return records
+}
+
+/// Writes an in-use record at generation zero.
+priv fn xref_stream_record(mut records: std.bytes.Bytes, offset: u64) {
+    records.push_byte(1)
+    records.push_u32_be(offset.to_u32())
+    records.push_u16_be(0)
+}
+
+/// Writes one `/Index` pair for each run of consecutive numbers, including `next`.
+priv fn xref_stream_index(
+    mut out: std.bytes.Bytes,
+    next: u32,
+    numbers: Vec<u32>,
+) fails { pdf.Error } {
+    let listed = numbers.clone()
+    listed.push(next)
+    revision_text(mut out, " /Index [")?
+    let start: u64 = 0
+    while start < listed.len() {
+        let end = start + 1
+        while end < listed.len() && listed[end] == listed[end - 1] + 1 {
+            end += 1
+        }
+        if start > 0 {
+            revision_text(mut out, " ")?
+        }
+        let first = listed[start]
+        let count = end - start
+        revision_text(mut out, "$first $count")?
+        start = end
+    }
+    revision_text(mut out, "]")?
+}
+
+/// A test file and the offset of its newest cross-reference stream.
+priv struct XrefStreamSample {
+    priv data: Vec<u8>,
+    priv xref: u64,
+}
+
+/// A file that has only a cross-reference stream, written without `revision_stream`.
+/// Objects 4 to 6 are compressed in object 7, and object 8 is the stream itself.
+priv fn xref_stream_test_file() -> XrefStreamSample {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+    ]
+    let out = std.bytes.Bytes.new()
+    let records = std.bytes.Bytes.new()
+    records.push_byte(0)
+    records.push_u32_be(0)
+    records.push_u16_be(65535)
+    out.push_str("%PDF-1.7\n")
+    for i in 0..bodies.len() {
+        xref_stream_record(mut records, out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_str(bodies[i])
+        out.push_str("\nendobj\n")
+    }
+    for i in 0..3 {
+        records.push_byte(2)
+        records.push_u32_be(7)
+        records.push_u16_be(i.to_u16())
+    }
+
+    let header = "4 0 5 6 6 13 "
+    let objects = "(old) (kept) << /Title (sample) >>"
+    let length = header.len() + objects.len()
+    xref_stream_record(mut records, out.len())
+    out.push_str("7 0 obj\n<< /Type /ObjStm /N 3 /First ${header.len()} /Length $length >>\n")
+    out.push_str("stream\n$header$objects\nendstream\nendobj\n")
+
+    let xref = out.len()
+    xref_stream_record(mut records, xref)
+    out.push_str("8 0 obj\n<< /Type /XRef /Size 9 /Root 1 0 R /Info 6 0 R /W [1 4 2]")
+    out.push_str(" /Length ${records.len()} >>\nstream\n")
+    out.push_bytes(records.view_of())
+    out.push_str("\nendstream\nendobj\nstartxref\n$xref\n%%EOF\n")
+    return XrefStreamSample { data: out.into_vec(), xref }
+}
+
+/// Appends the given objects and a cross-reference stream to `source`.
+priv fn xref_stream_test_update(
+    source: XrefStreamSample,
+    next: u32,
+    numbers: Vec<u32>,
+    bodies: Vec<str>,
+) -> XrefStreamSample fails { pdf.Error } {
+    let doc = pdf.parse_doc(source.data.view_of())?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(source.data.view_of())
+    let offsets: Map<u32, u64> = Map.new()
+    for i in 0..numbers.len() {
+        let number = numbers[i]
+        offsets.insert(number, out.len())
+        out.push_str("$number 0 obj\n")
+        out.push_str(bodies[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    revision_stream(mut out, doc, next, source.xref, numbers, offsets)?
+    out.push_str("startxref\n$xref\n%%EOF\n")
+    return XrefStreamSample { data: out.into_vec(), xref }
+}
+
+/// Writes after 300 filler bytes and reports the outcome.
+priv fn xref_stream_test_write(
+    doc: pdf.Doc,
+    next: u32,
+    previous: u64,
+    numbers: Vec<u32>,
+    offsets: Map<u32, u64>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let filler: Vec<u8> = Vec.filled(300, 0x20)
+    out.push_bytes(filler.view_of())
+    return match (try revision_stream(mut out, doc, next, previous, numbers, offsets)) {
+        .Ok(_) => "written",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+test "cross-reference streams keep consecutive revisions readable" {
+    let source = xref_stream_test_file()
+    assert(revision_test_string(source.data.view_of(), 4)? == "old")
+    assert(revision_test_string(source.data.view_of(), 5)? == "kept")
+
+    let first = xref_stream_test_update(source, 10, [4, 9], ["(new)", "(added)"])?
+    assert(revision_at(first.data.view_of(), 0, source.data.view_of()))
+    assert(revision_test_string(first.data.view_of(), 4)? == "new")
+    assert(revision_test_string(first.data.view_of(), 5)? == "kept")
+    assert(revision_test_string(first.data.view_of(), 9)? == "added")
+    let first_doc = pdf.parse_doc(first.data.view_of())?
+    assert(first_doc.has_xref_stream)
+    assert(first_doc.declared_size == 11)
+    assert(first_doc.info_ref.is_some())
+    assert(pdf.quick_page_count(first.data.view_of(), mut first_doc)? == 1)
+
+    let second = xref_stream_test_update(first, 12, [4, 11], ["(newest)", "(more)"])?
+    assert(revision_at(second.data.view_of(), 0, first.data.view_of()))
+    assert(revision_test_string(second.data.view_of(), 4)? == "newest")
+    assert(revision_test_string(second.data.view_of(), 5)? == "kept")
+    assert(revision_test_string(second.data.view_of(), 9)? == "added")
+    assert(revision_test_string(second.data.view_of(), 11)? == "more")
+    let second_doc = pdf.parse_doc(second.data.view_of())?
+    assert(second_doc.has_xref_stream)
+    assert(second_doc.declared_size == 13)
+    assert(pdf.quick_page_count(second.data.view_of(), mut second_doc)? == 1)
+}
+
+test "cross-reference streams use the exact binary layout" {
+    let source = xref_stream_test_file()
+    let doc = pdf.parse_doc(source.data.view_of())?
+    let offsets: Map<u32, u64> = Map.new()
+    offsets.insert(9, 7)
+    offsets.insert(3, 258)
+    offsets.insert(4, 20)
+    let out = std.bytes.Bytes.new()
+    let filler: Vec<u8> = Vec.filled(300, 0x20)
+    out.push_bytes(filler.view_of())
+    revision_stream(mut out, doc, 10, 5, [3, 4, 9], offsets)?
+
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("10 0 obj\n<< /Type /XRef /Size 11 /Root 1 0 R /Info 6 0 R /Prev 5")
+    expected.push_str(" /W [1 4 2] /Index [3 2 9 2] /Length 28 >>\nstream\n")
+    let records: Vec<u8> = [
+        1, 0, 0, 1, 2, 0, 0,
+        1, 0, 0, 0, 20, 0, 0,
+        1, 0, 0, 0, 7, 0, 0,
+        1, 0, 0, 1, 44, 0, 0,
+    ]
+    expected.push_bytes(records.view_of())
+    expected.push_str("\nendstream\nendobj\n")
+    assert(out.len() == 300 + expected.len())
+    assert(revision_at(out.view_of(), 300, expected.view_of()))
+}
+
+test "cross-reference streams refuse inconsistent updates" {
+    let source = xref_stream_test_file()
+    let doc = pdf.parse_doc(source.data.view_of())?
+    let offsets: Map<u32, u64> = Map.new()
+    offsets.insert(0, 10)
+    offsets.insert(3, 10)
+    offsets.insert(4, 299)
+    offsets.insert(5, 300)
+    offsets.insert(6, 0)
+    offsets.insert(9, 10)
+    assert(xref_stream_test_write(doc, 9, 299, [3, 4], offsets) == "written")
+
+    assert(xref_stream_test_write(doc, 9, 5, [0, 3], offsets) == "object")
+    assert(xref_stream_test_write(doc, 9, 5, [4, 3], offsets) == "object")
+    assert(xref_stream_test_write(doc, 9, 5, [3, 3], offsets) == "object")
+    assert(xref_stream_test_write(doc, 9, 5, [3, 9], offsets) == "object")
+    assert(xref_stream_test_write(doc, 9, 5, [5], offsets) == "object")
+    assert(xref_stream_test_write(doc, 9, 5, [6], offsets) == "object")
+    assert(xref_stream_test_write(doc, 9, 5, [7], offsets) == "missing")
+    assert(xref_stream_test_write(doc, 9, 0, [3], offsets) == "xref")
+    assert(xref_stream_test_write(doc, 9, 300, [3], offsets) == "xref")
+
+    assert(xref_stream_test_write(doc, 0, 5, [], offsets) == "limit")
+    assert(xref_stream_test_write(doc, REVISION_MAX_OBJECT, 5, [3], offsets) == "written")
+    assert(xref_stream_test_write(doc, REVISION_MAX_OBJECT + 1, 5, [3], offsets) == "limit")
+
+    doc.root_ref = .None
+    assert(xref_stream_test_write(doc, 9, 5, [3], offsets) == "trailer")
+}

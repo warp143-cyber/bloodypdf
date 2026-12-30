@@ -1,0 +1,123 @@
+namespace bloodypdf
+
+/// Builds a two-page PDF whose name tree holds one attachment named "note".
+priv fn runs_test_attached() -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(note) 5 0 R] >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Filespec /F (note) /EF << /F 6 0 R >> >>",
+        "<< /Type /EmbeddedFile /Length 7 >>\nstream\npayload\nendstream",
+    ]
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+/// Source 0 has the attachment, source 1 is a plain page, and source 2 is an
+/// independent original with the same bytes as source 0.
+priv fn runs_test_sources() -> Vec<Source> {
+    return [
+        Source { name: "attached.pdf", bytes: runs_test_attached() },
+        Source { name: "plain.pdf", bytes: inventory_fixture("", "", [], "") },
+        Source { name: "copy.pdf", bytes: runs_test_attached() },
+    ]
+}
+
+/// Merges the runs and parses the output again. Lists the pages, every stream in
+/// the file, the attachment names and the warnings. The fixture pages have no
+/// content streams, so each stream is an attachment payload.
+priv fn runs_test_outcome(runs: Vec<SourceRun>) -> str fails { pdf.Error } {
+    let sources = runs_test_sources()
+    let result = prepare_runs(sources.view_of(), runs.view_of(), .None, 55, .None)
+    let .Ready { bytes, page_count, warnings, .. } = result else { return run_test_refusal(result) }
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data)?
+    let checked = pdf.check_doc(data, mut doc)?
+    if checked.pages != page_count {
+        return "wrong page count"
+    }
+    let files: Vec<EmbeddedItem> = []
+    if !record_attachments(mut files, data, mut doc)? {
+        return "unreadable attachments"
+    }
+    let names: Vec<str> = []
+    for i in 0..files.len() {
+        let body = std.text.from_utf8_slice(files[i].stream.view_of()) ?? "not text"
+        if !body.ends_with("\nstream\npayload\nendstream") {
+            return "damaged payload"
+        }
+        names.push(files[i].name.clone())
+    }
+    let listed = std.text.join(names, ", ")
+    let notices = std.text.join(warnings, ", ")
+    return "${page_count} pages, ${checked.streams} streams, files [${listed}], warnings [${notices}]"
+}
+
+test "interleaved runs that cover a source keep one attachment" {
+    let forward = runs_test_outcome([
+        SourceRun { source: 0, selection: .Some("1") },
+        SourceRun { source: 1, selection: .None },
+        SourceRun { source: 0, selection: .Some("2") },
+    ])?
+    assert(forward == "3 pages, 1 streams, files [note], warnings []")
+    let backward = runs_test_outcome([
+        SourceRun { source: 0, selection: .Some("2") },
+        SourceRun { source: 1, selection: .None },
+        SourceRun { source: 0, selection: .Some("1") },
+    ])?
+    assert(backward == "3 pages, 1 streams, files [note], warnings []")
+}
+
+test "interleaved runs that repeat a page omit the attachment once" {
+    let found = runs_test_outcome([
+        SourceRun { source: 0, selection: .Some("1") },
+        SourceRun { source: 1, selection: .None },
+        SourceRun { source: 0, selection: .Some("1") },
+    ])?
+    assert(found == "3 pages, 0 streams, files [], warnings [some document attachments are omitted]")
+}
+
+test "partial and full runs of a source keep one attachment without a notice" {
+    let partial_first = runs_test_outcome([
+        SourceRun { source: 0, selection: .Some("1") },
+        SourceRun { source: 0, selection: .None },
+    ])?
+    assert(partial_first == "3 pages, 1 streams, files [note], warnings []")
+    let full_first = runs_test_outcome([
+        SourceRun { source: 0, selection: .None },
+        SourceRun { source: 0, selection: .Some("1") },
+    ])?
+    assert(full_first == "3 pages, 1 streams, files [note], warnings []")
+}
+
+test "independent full sources keep separate attachments" {
+    let found = runs_test_outcome([
+        SourceRun { source: 0, selection: .None },
+        SourceRun { source: 2, selection: .None },
+    ])?
+    assert(found == "4 pages, 2 streams, files [note, note (2)], warnings [duplicate attachments were renamed (1)]")
+}
+
+test "independent partial sources do not complete each other" {
+    let found = runs_test_outcome([
+        SourceRun { source: 0, selection: .Some("1") },
+        SourceRun { source: 2, selection: .Some("2") },
+    ])?
+    assert(found == "2 pages, 0 streams, files [], warnings [some document attachments are omitted]")
+}

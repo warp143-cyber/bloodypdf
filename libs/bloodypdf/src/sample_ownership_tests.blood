@@ -1,0 +1,154 @@
+namespace bloodypdf
+
+/// Varied samples from a small generator that cannot overflow.
+priv fn ownership_test_photo(seed: u64, w: u32, h: u32, opaque: bool) -> image.Image {
+    let pixels: Vec<u8> = []
+    let state = seed % 65537
+    for i in 0..w.to_u64() * h.to_u64() * 4 {
+        state = (state * 75 + 74) % 65537
+        if opaque && i % 4 == 3 {
+            pixels.push(255)
+        } else {
+            pixels.push((state % 256).to_u8())
+        }
+    }
+    // One clear pixel guarantees transparency for every seed.
+    if !opaque { pixels[3] = 0 }
+    image.Image { w: w, h: h, pixels: pixels }
+}
+
+priv fn ownership_test_copy(photo: image.Image) -> image.Image {
+    image.Image { w: photo.w, h: photo.h, pixels: photo.pixels.slice(0, photo.pixels.len()) }
+}
+
+/// Both paths must give the same result or both refuse. The public path keeps its input.
+priv fn ownership_test_agrees(photo: image.Image, placement: PhotoPlacement, options: PhotoAdjust) -> bool {
+    let before = ownership_test_copy(photo)
+    let owned = ownership_test_copy(photo)
+    let .Some(wanted) = sheet_photo(photo, placement, options) else {
+        return photo.pixels == before.pixels && sheet_photo_owned(mut owned, placement, options) is .None
+    }
+    if photo.w != before.w || photo.h != before.h || photo.pixels != before.pixels { return false }
+    let actual = sheet_photo_owned(mut owned, placement, options) ?? return false
+    if actual.width != wanted.width || actual.height != wanted.height { return false }
+    if actual.jpeg != wanted.jpeg || actual.gray != wanted.gray { return false }
+    actual.orientation == wanted.orientation && actual.bytes == wanted.bytes
+}
+
+/// Lossless output must equal the input samples, not only the public result.
+priv fn ownership_test_lossless(photo: image.Image, placement: PhotoPlacement) -> bool {
+    let owned = ownership_test_copy(photo)
+    let sheet = sheet_photo_owned(mut owned, placement, PhotoAdjust {}) ?? return false
+    !sheet.jpeg && sheet.width == photo.w && sheet.height == photo.h && sheet.bytes == photo.pixels
+}
+
+/// Color channels become equal and alpha stays.
+priv fn ownership_test_gray(photo: image.Image, placement: PhotoPlacement) -> bool {
+    let owned = ownership_test_copy(photo)
+    let sheet = sheet_photo_owned(mut owned, placement, PhotoAdjust { grayscale: true }) ?? return false
+    if sheet.jpeg || sheet.bytes.len() != photo.pixels.len() { return false }
+    for i in 0..sheet.bytes.len() / 4 {
+        let at = i * 4
+        if sheet.bytes[at] != sheet.bytes[at + 1] || sheet.bytes[at] != sheet.bytes[at + 2] { return false }
+        if sheet.bytes[at + 3] != photo.pixels[at + 3] { return false }
+    }
+    true
+}
+
+/// Applies every kind of setting to one valid photo.
+priv fn ownership_test_settings(photo: image.Image) -> bool {
+    let placement = samples_test_placement(144.0, 96.0)
+    if !ownership_test_lossless(photo, placement) || !ownership_test_gray(photo, placement) { return false }
+    let choices: Vec<PhotoAdjust> = [
+        PhotoAdjust {},
+        PhotoAdjust { grayscale: true },
+        PhotoAdjust { max_edge: .Some(3) },
+        PhotoAdjust { dpi: .Some(2), grayscale: true },
+        PhotoAdjust { quality: .Some(80) },
+    ]
+    for i in 0..choices.len() {
+        if !ownership_test_agrees(photo, placement, choices[i]) { return false }
+    }
+    true
+}
+
+test "owned photo matches the public path for varied samples" (seed: u64) {
+    let widths: Vec<u32> = [1, 2, 3, 5, 7]
+    let heights: Vec<u32> = [1, 2, 4, 6]
+    let w = widths[seed % 5]
+    let h = heights[seed / 5 % 4]
+    for kind in 0..2 {
+        let photo = ownership_test_photo(seed, w, h, kind == 0)
+        assert(ownership_test_settings(photo))
+
+        let larger = ownership_test_photo(seed, w + 2, h + 2, kind == 0)
+        let inner = CropRect { x: 1, y: 1, width: w, height: h }
+        let .Some(cropped) = upright_photo(mut larger, 1, 0, .Some(inner)) else {
+            assert(false)
+            return
+        }
+        assert(cropped.w == w && cropped.h == h)
+        assert(ownership_test_settings(cropped))
+    }
+}
+
+test "owned photo scales to the same samples" {
+    let placement = samples_test_placement(144.0, 72.0)
+    let options = PhotoAdjust { max_edge: .Some(4) }
+    for kind in 0..2 {
+        let photo = ownership_test_photo(17, 8, 4, kind == 0)
+        assert(ownership_test_agrees(photo, placement, options))
+        let .Some(sheet) = sheet_photo_owned(mut photo, placement, options) else {
+            assert(false)
+            return
+        }
+        assert(!sheet.jpeg)
+        assert(sheet.width == 4 && sheet.height == 2)
+        assert(sheet.bytes.len() == 32)
+    }
+}
+
+test "owned photo refuses bad sizes and options" {
+    let placement = samples_test_placement(72.0, 72.0)
+    let short = image.Image { w: 4, h: 4, pixels: Vec.filled<u8>(60, 255) }
+    let long = image.Image { w: 4, h: 4, pixels: Vec.filled<u8>(68, 255) }
+    let empty = image.Image { w: 0, h: 4, pixels: [] }
+    assert(sheet_photo_owned(mut short, placement, PhotoAdjust {}) is .None)
+    assert(sheet_photo_owned(mut long, placement, PhotoAdjust {}) is .None)
+    assert(sheet_photo_owned(mut empty, placement, PhotoAdjust {}) is .None)
+
+    let bad: Vec<PhotoAdjust> = [
+        PhotoAdjust { quality: .Some(0) },
+        PhotoAdjust { quality: .Some(101) },
+        PhotoAdjust { dpi: .Some(0) },
+        PhotoAdjust { max_edge: .Some(0) },
+    ]
+    for i in 0..bad.len() {
+        let photo = samples_test_solid(4, 4, 255)
+        assert(sheet_photo_owned(mut photo, placement, bad[i]) is .None)
+    }
+    let photo = samples_test_solid(4, 4, 255)
+    assert(sheet_photo_owned(mut photo, samples_test_placement(0.0, 72.0), PhotoAdjust {}) is .None)
+}
+
+test "owned photo without net turns matches a full crop" {
+    let full = CropRect { x: 0, y: 0, width: 3, height: 2 }
+    // Each EXIF orientation is paired with the turns that complete a full circle.
+    let plain: Vec<u32> = [1, 3, 6, 8]
+    let plain_turns: Vec<u32> = [0, 2, 3, 1]
+    let mirrored: Vec<u32> = [2, 4, 5, 7]
+    let mirrored_turns: Vec<u32> = [0, 2, 1, 3]
+    for i in 0..4 {
+        assert(samples_test_upright(plain[i], plain_turns[i], .None, 3, 2, [1, 2, 3, 4, 5, 6]))
+        assert(samples_test_upright(plain[i], plain_turns[i], .Some(full), 3, 2, [1, 2, 3, 4, 5, 6]))
+        assert(samples_test_upright(mirrored[i], mirrored_turns[i], .None, 3, 2, [3, 2, 1, 6, 5, 4]))
+        assert(samples_test_upright(mirrored[i], mirrored_turns[i], .Some(full), 3, 2, [3, 2, 1, 6, 5, 4]))
+    }
+}
+
+test "owned photo without turns still checks its size" {
+    let short = samples_test_photo([1, 2, 3, 4, 5], 3, 2)
+    let empty = image.Image { w: 0, h: 2, pixels: [] }
+    assert(upright_photo(mut short, 1, 0, .None) is .None)
+    assert(upright_photo(mut empty, 1, 0, .None) is .None)
+}

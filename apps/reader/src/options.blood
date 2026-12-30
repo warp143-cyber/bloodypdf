@@ -1,0 +1,310 @@
+namespace reader
+
+/// One validated reading request. Page numbers are one-based.
+/// `order` is `stored` or `position` and only matters for text, markdown and words.
+/// `query`, `limit` and the cursor fields only matter for search.
+pub struct Options {
+    pub command: str
+    pub path: str
+    pub page: Option<u64>
+    pub window: Option<reading.Rect>
+    pub order: str
+    pub query: str
+    pub limit: u64
+    pub cursor_page: u64
+    pub cursor_byte: u64
+}
+
+/// Help text without a trailing newline.
+pub fn usage() -> str {
+    return std.text.join([
+        "usage",
+        "  bloodypdf-read COMMAND FILE [--page N] [--region LEFT,TOP,RIGHT,BOTTOM]",
+        "                 [--order stored|position]",
+        "  bloodypdf-read search FILE --query STRING [--limit N] [--cursor PAGE:BYTE]",
+        "  bloodypdf-read extract-image FILE --page N --image N --output NEW.png",
+        "  Extraction can include source pixels hidden on the page.",
+        "  bloodypdf-read --help",
+        "",
+        "commands",
+        "  text markdown words chars tables classify images search",
+        "",
+        "options",
+        "  --page N      one-based page, for every command except search",
+        "  --region BOX  thousandths of a point from the top left of the visible page,",
+        "                for text, markdown, words, chars and tables",
+        "  --order ORDER stored keeps the order of the file, position reads from top to",
+        "                bottom and left to right, for text, markdown and words,",
+        "                default stored",
+        "  --query TEXT  text to find, required by search",
+        "  --limit N     excerpt bytes from 1 to 65536, at least the query length,",
+        "                default 240",
+        "  --cursor P:B  page and byte offset to search from, default 1:0",
+    ], "\n")
+}
+
+/// Parses `COMMAND FILE` followed by flags. Any usage error returns `.None`.
+/// The caller handles `--help` before calling this.
+pub fn options(args: [str]) -> Option<Options> {
+    if args.len() < 2 || !is_command(args[0]) { return .None }
+    if args[1].is_empty() || args[1].starts_with("-") { return .None }
+
+    // An empty order or query, zero limit and zero cursor page mean "not given" until the end.
+    let parsed = Options {
+        command: args[0].clone(),
+        path: args[1].clone(),
+        page: .None,
+        window: .None,
+        order: "",
+        query: "",
+        limit: 0,
+        cursor_page: 0,
+        cursor_byte: 0,
+    }
+    let i: u64 = 2
+    while i < args.len() {
+        if args.len() - i < 2 { return .None }
+        if args[i + 1].is_empty() || args[i + 1].starts_with("--") { return .None }
+        if !set_option(mut parsed, args[i], args[i + 1]) { return .None }
+        i += 2
+    }
+
+    if parsed.order.is_empty() { parsed.order = "stored" }
+    if parsed.limit == 0 { parsed.limit = 240 }
+    if parsed.cursor_page == 0 { parsed.cursor_page = 1 }
+    if parsed.command == "search" {
+        if parsed.query.is_empty() || parsed.query.len() > parsed.limit { return .None }
+    }
+    return .Some(parsed)
+}
+
+priv fn is_command(name: str) -> bool {
+    return accepts_region(name) || name == "classify" || name == "images" || name == "search"
+}
+
+priv fn accepts_region(command: str) -> bool {
+    return command == "text" || command == "markdown" || command == "words"
+        || command == "chars" || command == "tables"
+}
+
+priv fn accepts_order(command: str) -> bool {
+    return command == "text" || command == "markdown" || command == "words"
+}
+
+/// Unknown, repeated and inapplicable flags all fall through to false.
+priv fn set_option(mut parsed: Options, flag: str, value: str) -> bool {
+    if parsed.command == "search" { return set_search_option(mut parsed, flag, value) }
+    if flag == "--page" && parsed.page is .None {
+        parsed.page = parse_positive(value, std.u64.MAX)
+        return parsed.page.is_some()
+    }
+    if flag == "--region" && parsed.window is .None && accepts_region(parsed.command) {
+        parsed.window = parse_region(value)
+        return parsed.window.is_some()
+    }
+    if flag == "--order" && parsed.order.is_empty() && accepts_order(parsed.command) {
+        parsed.order = value.clone()
+        return value == "stored" || value == "position"
+    }
+    return false
+}
+
+priv fn set_search_option(mut parsed: Options, flag: str, value: str) -> bool {
+    if flag == "--query" && parsed.query.is_empty() {
+        parsed.query = value.clone()
+        return true
+    }
+    if flag == "--limit" && parsed.limit == 0 {
+        let .Some(limit) = parse_positive(value, 65536) else { return false }
+        parsed.limit = limit
+        return true
+    }
+    if flag == "--cursor" && parsed.cursor_page == 0 {
+        let parts = value.split(":")
+        if parts.len() != 2 { return false }
+        let .Some(page) = parse_positive(parts[0], std.u64.MAX) else { return false }
+        let .Some(offset) = parse_decimal(parts[1], std.u64.MAX) else { return false }
+        parsed.cursor_page = page
+        parsed.cursor_byte = offset
+        return true
+    }
+    return false
+}
+
+/// Requires positive area because an empty box can never match anything.
+priv fn parse_region(text: str) -> Option<reading.Rect> {
+    let parts = text.split(",")
+    if parts.len() != 4 { return .None }
+    let .Some(left) = parse_coordinate(parts[0]) else { return .None }
+    let .Some(top) = parse_coordinate(parts[1]) else { return .None }
+    let .Some(right) = parse_coordinate(parts[2]) else { return .None }
+    let .Some(bottom) = parse_coordinate(parts[3]) else { return .None }
+    if left >= right || top >= bottom { return .None }
+    return .Some(reading.Rect { left: left, top: top, right: right, bottom: bottom })
+}
+
+/// The bound is the largest i64, so the conversion always fits.
+priv fn parse_coordinate(text: str) -> Option<i64> {
+    let .Some(value) = parse_decimal(text, 9223372036854775807) else { return .None }
+    return .Some(value.to_i64())
+}
+
+priv fn parse_positive(text: str, high: u64) -> Option<u64> {
+    let .Some(value) = parse_decimal(text, high) else { return .None }
+    if value == 0 { return .None }
+    return .Some(value)
+}
+
+/// Accepts plain decimal digits from 0 to `high`, which must be at least 9.
+priv fn parse_decimal(text: str, high: u64) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { return .None }
+        let digit = (text.byte(i) - 48).to_u64()
+        if value > (high - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    return .Some(value)
+}
+
+priv fn rejects_options(args: [str]) -> bool {
+    return options(args) is .None
+}
+
+test "every command parses with defaults" {
+    for command in ["text", "markdown", "words", "chars", "tables", "classify", "images"] {
+        let .Some(parsed) = options([command.clone(), "a b.pdf"]) else {
+            assert(false)
+            return
+        }
+        assert(parsed.command == command && parsed.path == "a b.pdf")
+        assert(parsed.page is .None && parsed.window is .None && parsed.query.is_empty())
+    }
+    let .Some(search) = options(["search", "a.pdf", "--query", "total due"]) else {
+        assert(false)
+        return
+    }
+    assert(search.query == "total due" && search.limit == 240)
+    assert(search.cursor_page == 1 && search.cursor_byte == 0)
+}
+
+test "page and region parse in either order" {
+    let .Some(parsed) = options(["words", "a.pdf", "--region", "0,10,2000,3000", "--page", "7"]) else {
+        assert(false)
+        return
+    }
+    assert((parsed.page ?? 0) == 7)
+    let .Some(window) = parsed.window else {
+        assert(false)
+        return
+    }
+    assert(window.left == 0 && window.top == 10)
+    assert(window.right == 2000 && window.bottom == 3000)
+    assert(!rejects_options(["text", "a.pdf", "--page", "1", "--region", "0,0,1,1"]))
+}
+
+test "search reads limit and cursor" {
+    let .Some(parsed) = options([
+        "search", "a.pdf", "--cursor", "3:120", "--limit", "65536", "--query", "-5",
+    ]) else {
+        assert(false)
+        return
+    }
+    assert(parsed.query == "-5" && parsed.limit == 65536)
+    assert(parsed.cursor_page == 3 && parsed.cursor_byte == 120)
+}
+
+test "search limit covers the query in bytes" {
+    assert(!rejects_options(["search", "a.pdf", "--query", "éé", "--limit", "4"]))
+    assert(rejects_options(["search", "a.pdf", "--query", "éé", "--limit", "3"]))
+
+    let query: str = ""
+    for _ in 0..240 { query.push("a") }
+    assert(!rejects_options(["search", "a.pdf", "--query", query.clone()]))
+    query.push("a")
+    assert(rejects_options(["search", "a.pdf", "--query", query.clone()]))
+    assert(!rejects_options(["search", "a.pdf", "--query", query.clone(), "--limit", "241"]))
+}
+
+test "order applies to the text commands once" {
+    for command in ["text", "markdown", "words"] {
+        for order in ["stored", "position"] {
+            assert(!rejects_options([command.clone(), "a.pdf", "--order", order.clone()]))
+            assert(rejects_options([command.clone(), "a.pdf", "--order", order.clone(), "--order", order.clone()]))
+        }
+        for order in ["", "Position", "top", "stored,position"] {
+            assert(rejects_options([command.clone(), "a.pdf", "--order", order.clone()]))
+        }
+        assert(!rejects_options([command.clone(), "a.pdf", "--order", "position", "--page", "1", "--region", "0,0,1,1"]))
+    }
+    for command in ["chars", "tables", "classify", "images"] {
+        assert(rejects_options([command.clone(), "a.pdf", "--order", "position"]))
+        assert(rejects_options([command.clone(), "a.pdf", "--order", "stored"]))
+    }
+    assert(rejects_options(["search", "a.pdf", "--query", "x", "--order", "position"]))
+    assert(usage().contains("--order"))
+}
+
+test "missing and unknown arguments are rejected" {
+    assert(rejects_options([]) && rejects_options(["text"]) && rejects_options(["--help"]))
+    assert(rejects_options(["Text", "a.pdf"]) && rejects_options(["text", ""]))
+    assert(rejects_options(["text", "--page", "1"]))
+    assert(rejects_options(["text", "a.pdf", "b.pdf"]))
+    assert(rejects_options(["text", "a.pdf", "--page"]))
+    assert(rejects_options(["text", "a.pdf", "--pages", "1"]))
+    assert(rejects_options(["search", "a.pdf"]))
+    assert(rejects_options(["search", "a.pdf", "--query", ""]))
+    assert(rejects_options(["search", "a.pdf", "--query", "--limit", "5"]))
+}
+
+test "repeated flags are rejected even with default values" {
+    assert(rejects_options(["text", "a.pdf", "--page", "1", "--page", "1"]))
+    assert(rejects_options(["text", "a.pdf", "--region", "0,0,1,1", "--region", "0,0,1,1"]))
+    assert(rejects_options(["search", "a.pdf", "--query", "x", "--query", "x"]))
+    assert(rejects_options(["search", "a.pdf", "--query", "x", "--limit", "240", "--limit", "240"]))
+    assert(rejects_options(["search", "a.pdf", "--query", "x", "--cursor", "1:0", "--cursor", "1:0"]))
+}
+
+test "flags must apply to the command" {
+    assert(rejects_options(["search", "a.pdf", "--query", "x", "--page", "1"]))
+    assert(rejects_options(["search", "a.pdf", "--query", "x", "--region", "0,0,1,1"]))
+    assert(rejects_options(["classify", "a.pdf", "--region", "0,0,1,1"]))
+    assert(rejects_options(["images", "a.pdf", "--region", "0,0,1,1"]))
+    assert(rejects_options(["text", "a.pdf", "--query", "x"]))
+    assert(rejects_options(["text", "a.pdf", "--limit", "240"]))
+    assert(rejects_options(["text", "a.pdf", "--cursor", "1:0"]))
+}
+
+test "malformed and out of range numbers are rejected" {
+    for page in ["0", "-1", "+1", "1.0", " 1", "1x", "18446744073709551616"] {
+        assert(rejects_options(["text", "a.pdf", "--page", page.clone()]))
+    }
+    for limit in ["0", "65537", "1e3"] {
+        assert(rejects_options(["search", "a.pdf", "--query", "x", "--limit", limit.clone()]))
+    }
+    for cursor in ["1", "0:0", "1:", ":0", "1:-1", "1:0:0", "1:18446744073709551616"] {
+        assert(rejects_options(["search", "a.pdf", "--query", "x", "--cursor", cursor.clone()]))
+    }
+}
+
+test "malformed and empty regions are rejected" {
+    for window in [
+        "0,0,1", "0,0,1,1,1", "0,0,1,", "-1,0,1,1", "0, 0,1,1", "0,0,1.5,1",
+        "1,0,1,1", "2,0,1,1", "0,1,1,1", "0,2,1,1", "0,0,9223372036854775808,1",
+    ] {
+        assert(rejects_options(["text", "a.pdf", "--region", window.clone()]))
+    }
+    assert(!rejects_options(["text", "a.pdf", "--region", "0,0,9223372036854775807,1"]))
+}
+
+test "usage names every command and flag" {
+    let help = usage()
+    for name in [
+        "text", "markdown", "words", "chars", "tables", "classify", "images", "search",
+        "--page", "--region", "--query", "--limit", "--cursor", "--help",
+    ] {
+        assert(help.contains(name))
+    }
+    assert(!help.ends_with("\n"))
+}

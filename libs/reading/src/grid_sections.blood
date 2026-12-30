@@ -1,0 +1,121 @@
+namespace reading
+
+// Joins the parts of a drawn table that a row of text separates, and finds words by height.
+
+/// The centre of a word, which decides the cell it belongs to.
+@derive(Copy) priv struct WordSpot { pub x: i64, pub y: i64, pub index: u64 }
+
+/// Joins equal grids that only a row of text separates, because a section
+/// heading often interrupts the vertical lines. Lone lines in between are rows.
+priv fn join_sections(grids: [Grid], spots: [WordSpot], mut roots: Vec<u64>, mut steps: u64) {
+    let lefts: Vec<i64> = []
+    let rights: Vec<i64> = []
+    let order: Vec<u64> = []
+    for i in 0..grids.len() {
+        lefts.push(grids[i].columns[0])
+        rights.push(grids[i].columns[grids[i].columns.len() - 1])
+        order.push(i)
+    }
+    snap_edges(mut lefts)
+    snap_edges(mut rights)
+    order.sort_by { a, b => compare_sections(grids, lefts.view_of(), rights.view_of(), a, b) }
+    // The latest grid with several columns, as a place in `order`.
+    let open: Option<u64> = .None
+    for k in 0..order.len() {
+        let below = order[k]
+        let divided = grids[below].columns.len() > 2
+        if open is .Some(start) {
+            let above = order[k - 1]
+            let aligned = lefts[above] == lefts[below] && rights[above] == rights[below]
+            if !aligned || !text_row_between(grids[order[start]], grids[above], grids[below], spots, mut steps) {
+                open = .None
+            } else if divided && same_columns(grids[order[start]], grids[below]) {
+                for p in (start + 1)..=k {
+                    unite(mut roots, grids[order[start]].first, grids[order[p]].first)
+                }
+            }
+        }
+        if divided { open = .Some(k) }
+    }
+}
+
+/// Gives values within the line tolerance of each other the same value.
+priv fn snap_edges(mut edges: Vec<i64>) {
+    let order: Vec<u64> = []
+    for i in 0..edges.len() {
+        order.push(i)
+    }
+    let places = edges.clone()
+    order.sort_by { a, b => places[a].cmp(places[b]) }
+    for i in 0..order.len() {
+        let previous = if i == 0 { places[order[0]] } else { edges[order[i - 1]] }
+        edges[order[i]] = if places[order[i]] - previous <= LINE_SNAP { previous } else { places[order[i]] }
+    }
+}
+
+priv fn compare_sections(grids: [Grid], lefts: [i64], rights: [i64], a: u64, b: u64) -> Ordering {
+    if lefts[a] != lefts[b] { return lefts[a].cmp(lefts[b]) }
+    if rights[a] != rights[b] { return rights[a].cmp(rights[b]) }
+    if grids[a].rows[0] != grids[b].rows[0] { return grids[a].rows[0].cmp(grids[b].rows[0]) }
+    return a.cmp(b)
+}
+
+/// A caption between two tables has space around it, so the gap may be at most
+/// half as tall again as the nearest row of `table` or `below`.
+priv fn text_row_between(table: Grid, above: Grid, below: Grid, spots: [WordSpot], mut steps: u64) -> bool {
+    let top = above.rows[above.rows.len() - 1]
+    let bottom = below.rows[0]
+    let height: i64 = 0
+    if table.rows.len() > 1 { height = table.rows[table.rows.len() - 1] - table.rows[table.rows.len() - 2] }
+    if below.columns.len() > 2 && below.rows.len() > 1 { height = table_max(height, below.rows[1] - bottom) }
+    if bottom <= top || (bottom - top) * 2 > height * 3 { return false }
+    for i in first_spot(spots, top)..first_spot(spots, bottom) {
+        if steps == 0 { return false }
+        steps -= 1
+        if spots[i].x >= below.columns[0] && spots[i].x < below.columns[below.columns.len() - 1] { return true }
+    }
+    return false
+}
+
+priv fn same_columns(a: Grid, b: Grid) -> bool {
+    if a.columns.len() != b.columns.len() { return false }
+    for i in 0..a.columns.len() {
+        if !within(a.columns[i] - b.columns[i], LINE_SNAP) { return false }
+    }
+    return true
+}
+
+/// Sorts word centres from top to bottom.
+priv fn word_spots(items: [Word]) -> Vec<WordSpot> {
+    let count = items.len()
+    let keys: Vec<u64> = []
+    for i in 0..count {
+        keys.push(position_key(word_spot(items, i).y, i, count))
+    }
+    keys.sort()
+    let spots: Vec<WordSpot> = []
+    for i in 0..count {
+        spots.push(word_spot(items, keys[i] % count))
+    }
+    return spots
+}
+
+priv fn word_spot(items: [Word], index: u64) -> WordSpot {
+    let bounds = items[index].bounds
+    return WordSpot {
+        x: (bounded_place(bounds.left) + bounded_place(bounds.right)) / 2,
+        y: (bounded_place(bounds.top) + bounded_place(bounds.bottom)) / 2,
+        index,
+    }
+}
+
+/// Finds the first word centred at or below `place`.
+priv fn first_spot(spots: [WordSpot], place: i64) -> u64 {
+    let from: u64 = 0
+    let to = spots.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if spots[middle].y < place { from = middle + 1 } else { to = middle }
+    }
+    return from
+}

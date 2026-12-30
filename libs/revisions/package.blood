@@ -1,0 +1,5 @@
+Package {
+    name: "revisions"
+    caps: []
+    deps: [Dep { name: "pdf", source: .Blood, caps: [] }]
+}

@@ -1,0 +1,169 @@
+namespace bloodypdf
+
+/// Parses a positive whole size such as `2MB`, `2 MB` or `2,000 KB` into bytes.
+/// Units are decimal: 1 KB is 1,000 bytes and 1 MB is 1,000,000 bytes.
+pub fn parse_limit(text: str) -> Option<u64> {
+    let end = number_end(text)
+    let .Some(count) = parse_count(text[0..end]) else { return .None }
+    let .Some(scale) = unit_scale(text[end..text.len()]) else { return .None }
+    if (count == 0 || count > std.u64.MAX / scale) { return .None }
+    .Some(count * scale)
+}
+
+/// Maps a candidate index to its JPEG quality. Index 0 is the original encoding.
+pub fn quality_at(index: u64) -> Option<u32> {
+    if (index == 1) { return .Some(85) }
+    if (index == 2) { return .Some(70) }
+    if (index == 3) { return .Some(55) }
+    .None
+}
+
+/// Picks from measured final lengths ordered as [original, 85, 70, 55].
+/// Returns the first allowed index that fits, else the smallest allowed miss.
+/// The caller must compare the chosen length with the limit to detect a miss.
+pub fn best_candidate(lengths: [u64], limit: u64, floor: u32) -> u64 {
+    let best: u64 = 0
+    for i in 0..lengths.len() {
+        if (is_allowed(i, floor)) {
+            if (lengths[i] <= limit) { return i }
+            // Strict comparison keeps the higher quality on a tie.
+            if (lengths[i] < lengths[best]) { best = i }
+        }
+    }
+    best
+}
+
+priv fn is_allowed(index: u64, floor: u32) -> bool {
+    if (index == 0) { return true }
+    let .Some(quality) = quality_at(index) else { return false }
+    quality >= floor
+}
+
+/// Returns the end of the leading run of ASCII digits and commas.
+priv fn number_end(text: str) -> u64 {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b != 44 && (b < 48 || b > 57)) { return i }
+    }
+    text.len()
+}
+
+/// Expects only digits and commas. Commas must separate groups of three digits.
+priv fn parse_count(text: str) -> Option<u64> {
+    let value: u64 = 0
+    let group: u64 = 0
+    let grouped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b == 44) {
+            if (!is_group(group, grouped)) { return .None }
+            grouped = true
+            group = 0
+        } else {
+            let digit = (b - 48).to_u64()
+            if (value > (std.u64.MAX - digit) / 10) { return .None }
+            value = value * 10 + digit
+            group += 1
+        }
+    }
+    if (group == 0 || (grouped && group != 3)) { return .None }
+    .Some(value)
+}
+
+/// The first group has one to three digits. Later groups have exactly three.
+priv fn is_group(digits: u64, grouped: bool) -> bool {
+    if (grouped) { return digits == 3 }
+    digits >= 1 && digits <= 3
+}
+
+priv fn unit_scale(unit: str) -> Option<u64> {
+    if (unit == "B" || unit == " B") { return .Some(1) }
+    if (unit == "KB" || unit == " KB") { return .Some(1000) }
+    if (unit == "MB" || unit == " MB") { return .Some(1000000) }
+    .None
+}
+
+/// Zero stands for a rejected limit because parse_limit never returns zero.
+priv fn limit_or_zero(text: str) -> u64 {
+    parse_limit(text) ?? 0
+}
+
+test "limit units are decimal" {
+    assert(limit_or_zero("2MB") == 2000000)
+    assert(limit_or_zero("2 MB") == 2000000)
+    assert(limit_or_zero("2000KB") == 2000000)
+    assert(limit_or_zero("2,000 KB") == 2000000)
+    assert(limit_or_zero("2,000,000 B") == 2000000)
+    assert(limit_or_zero("1B") == 1)
+}
+
+test "limit rejects bad text" {
+    let bad: Vec<str> = [
+        "", "MB", "2", "0MB", "-2MB", "+2MB", "1.5MB", "2MiB", "2  MB", " 2MB", "2MB ",
+        ",MB", "2,MB", ",200KB", "2,00KB", "2000,000B", "1,,000B", "2é",
+    ]
+    for i in 0..bad.len() {
+        assert(limit_or_zero(bad[i]) == 0)
+    }
+}
+
+test "limit rejects overflow" {
+    assert(limit_or_zero("18446744073709551615B") == std.u64.MAX)
+    assert(limit_or_zero("18446744073709551616B") == 0)
+    assert(limit_or_zero("18446744073709551KB") == 18446744073709551000)
+    assert(limit_or_zero("18446744073709552KB") == 0)
+    assert(limit_or_zero("18446744073709MB") == 18446744073709000000)
+    assert(limit_or_zero("18446744073710MB") == 0)
+}
+
+test "quality matches candidate order" {
+    assert(quality_at(0) is .None)
+    assert((quality_at(1) ?? 0) == 85)
+    assert((quality_at(2) ?? 0) == 70)
+    assert((quality_at(3) ?? 0) == 55)
+    assert(quality_at(4) is .None)
+}
+
+test "exact limit fits and one more byte misses" {
+    let below: Vec<u64> = [1999999, 1000]
+    let equal: Vec<u64> = [2000000, 1000]
+    let above: Vec<u64> = [2000001, 1000]
+    assert(best_candidate(below, 2000000, 55) == 0)
+    assert(best_candidate(equal, 2000000, 55) == 0)
+    assert(best_candidate(above, 2000000, 55) == 1)
+}
+
+test "example d selects by measured length" {
+    let lengths: Vec<u64> = [137054, 45534, 33212, 26751]
+    assert(best_candidate(lengths, 35000, 55) == 2)
+    assert(best_candidate(lengths, 33212, 55) == 2)
+    assert(best_candidate(lengths, 33211, 55) == 3)
+    let miss = best_candidate(lengths, 26000, 55)
+    assert(miss == 3)
+    assert(lengths[miss] == 26751)
+}
+
+test "quality floor is never crossed" {
+    let lengths: Vec<u64> = [137054, 45534, 33212, 26751]
+    assert(best_candidate(lengths, 35000, 85) == 1)
+    assert(best_candidate(lengths, 26000, 70) == 2)
+    assert(best_candidate(lengths, 26000, 71) == 1)
+    assert(best_candidate(lengths, 26000, 100) == 0)
+}
+
+test "nonmonotone lengths do not stop the search" {
+    // Example K has a larger quality 55 candidate than quality 70.
+    let fits: Vec<u64> = [137054, 45534, 33212, 36000]
+    assert(best_candidate(fits, 35000, 55) == 2)
+    assert(best_candidate(fits, 33211, 55) == 2)
+}
+
+test "original and ties keep highest quality" {
+    let single: Vec<u64> = [500]
+    let tied: Vec<u64> = [900, 500, 500, 500]
+    let original_smallest: Vec<u64> = [500, 600, 700, 800]
+    assert(best_candidate(single, 100, 85) == 0)
+    assert(best_candidate(tied, 100, 55) == 1)
+    assert(best_candidate(original_smallest, 100, 55) == 0)
+    assert(best_candidate(tied, 1000, 55) == 0)
+}

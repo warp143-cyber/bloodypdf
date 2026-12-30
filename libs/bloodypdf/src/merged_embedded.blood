@@ -1,0 +1,550 @@
+namespace bloodypdf
+
+/// Most attachments kept across all inputs.
+priv const EMBEDDED_MAX_FILES: u64 = 1024
+
+/// Most bytes of names, descriptions and streams kept across all inputs.
+priv const EMBEDDED_MAX_BYTES: u64 = 67108864
+
+/// Room reserved for the generated stream dictionary and keywords of one file.
+priv const EMBEDDED_HEADER_BYTES: u64 = 1024
+
+/// Longest media type name that is kept.
+priv const EMBEDDED_MAX_SUBTYPE: u64 = 127
+
+/// Deepest accepted nesting of name tree nodes.
+priv const EMBEDDED_MAX_DEPTH: u64 = 64
+
+/// Work and arena growth allowed for one document.
+priv const EMBEDDED_STEPS: u64 = 1000000
+priv const EMBEDDED_NEW_NODES: u64 = 8000000
+priv const EMBEDDED_NEW_POOL: u64 = 67108864
+
+/// One attachment that no longer depends on its source document.
+priv struct EmbeddedItem {
+    /// The name tree key, which need not be unique across inputs.
+    priv name: str,
+    priv file: str = "",
+    priv unicode_file: str = "",
+    /// Empty when the source has no usable description.
+    priv description: str,
+    /// A complete stream object body without its object header and `endobj`.
+    priv stream: Vec<u8>,
+}
+
+/// The work and output still allowed while reading one document.
+priv struct EmbeddedScan {
+    priv steps: u64,
+    priv max_nodes: u64,
+    priv max_pool: u64,
+    priv max_files: u64,
+    priv bytes_left: u64,
+    /// Object numbers of the name tree nodes already read.
+    priv visited: Set<u32>,
+    /// False once something at document level could not be kept.
+    priv supported: bool,
+}
+
+/// Appends the attachments in the EmbeddedFiles name tree of `doc` to `files`.
+/// Returns false when an attachment was left out, including for the file and
+/// byte limits, or when the catalog has associated files or a collection.
+/// Fails on damaged objects, repeated tree nodes and exceeded work limits.
+/// `files` may hold part of the document after a failure.
+priv fn record_attachments(
+    mut files: Vec<EmbeddedItem>,
+    data: [u8],
+    mut doc: pdf.Doc,
+) -> bool fails { pdf.Error } {
+    return embedded_record_within(mut files, data, mut doc, EMBEDDED_MAX_FILES, EMBEDDED_MAX_BYTES)?
+}
+
+priv fn embedded_record_within(
+    mut files: Vec<EmbeddedItem>,
+    data: [u8],
+    mut doc: pdf.Doc,
+    max_files: u64,
+    max_bytes: u64,
+) -> bool fails { pdf.Error } {
+    let .Some((root_num, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let used = embedded_bytes_used(files)
+    let scan = EmbeddedScan {
+        steps: EMBEDDED_STEPS,
+        max_nodes: arena_nodes(doc) + EMBEDDED_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + EMBEDDED_NEW_POOL,
+        max_files: max_files,
+        bytes_left: if used < max_bytes { max_bytes - used } else { 0 },
+        visited: Set.new(),
+        supported: true,
+    }
+    embedded_spend(doc, mut scan, 1)?
+    let root = pdf.get_obj(data, mut doc, root_num)?
+    embedded_refuse_entry(data, mut doc, mut scan, root, "AF")?
+    embedded_refuse_entry(data, mut doc, mut scan, root, "Collection")?
+    let .Some(names) = embedded_child(data, mut doc, mut scan, root, "Names")? else {
+        return scan.supported
+    }
+    let .Some(tree) = embedded_child(data, mut doc, mut scan, names.id, "EmbeddedFiles")? else {
+        return scan.supported
+    }
+    embedded_read_node(data, mut doc, mut scan, mut files, tree, 0)?
+    return scan.supported
+}
+
+priv fn embedded_bytes_used(files: Vec<EmbeddedItem>) -> u64 {
+    let used: u64 = 0
+    for i in 0..files.len() {
+        used += files[i].name.len() + files[i].file.len() + files[i].unicode_file.len() + files[i].description.len() + files[i].stream.len()
+    }
+    return used
+}
+
+/// Marks the document as not fully supported when `key` has a nonempty value.
+priv fn embedded_refuse_entry(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    owner: pdf.ObjId,
+    key: str,
+) fails { pdf.Error } {
+    let .Some(value) = embedded_child(data, mut doc, mut scan, owner, key)? else { return }
+    if is_nonempty(doc, value.id) {
+        scan.supported = false
+    }
+}
+
+priv fn embedded_read_node(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    mut files: Vec<EmbeddedItem>,
+    node: FieldNode,
+    depth: u64,
+) fails { pdf.Error } {
+    if depth >= EMBEDDED_MAX_DEPTH {
+        fail .DepthLimitExceeded
+    }
+    if node.num is .Some(num) {
+        if !scan.visited.insert(num) {
+            fail .CycleDetected { obj_num: num.to_u64() }
+        }
+    }
+    if !is_dict(doc, node.id) {
+        scan.supported = false
+        return
+    }
+    if embedded_child(data, mut doc, mut scan, node.id, "Names")? is .Some(names) {
+        embedded_read_names(data, mut doc, mut scan, mut files, names.id)?
+    }
+    let .Some(kids) = embedded_child(data, mut doc, mut scan, node.id, "Kids")? else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else {
+        scan.supported = false
+        return
+    }
+    for i in 0..len.to_u64() {
+        let kid = embedded_element(data, mut doc, mut scan, start.to_u64() + i)?
+        if kid is .Some(child) {
+            embedded_read_node(data, mut doc, mut scan, mut files, child, depth + 1)?
+        } else {
+            scan.supported = false
+        }
+    }
+}
+
+/// Reads the alternating keys and file specifications of one leaf.
+priv fn embedded_read_names(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    mut files: Vec<EmbeddedItem>,
+    names: pdf.ObjId,
+) fails { pdf.Error } {
+    let .Array { start, len } = pdf.arena_get(doc.arena, names) else {
+        scan.supported = false
+        return
+    }
+    let count = len.to_u64()
+    if count % 2 != 0 {
+        scan.supported = false
+    }
+    for pair in 0..count / 2 {
+        if files.len() >= scan.max_files {
+            scan.supported = false
+            return
+        }
+        let at = start.to_u64() + pair * 2
+        let item = embedded_read_file(data, mut doc, mut scan, at)?
+        if item is .Some(file) {
+            files.push(file)
+        } else {
+            scan.supported = false
+        }
+    }
+}
+
+/// Reads the key at array slot `at` and the file specification after it.
+/// Returns `None` when the file is not supported or does not fit.
+priv fn embedded_read_file(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    at: u64,
+) -> Option<EmbeddedItem> fails { pdf.Error } {
+    let .Some(key) = embedded_element(data, mut doc, mut scan, at)? else { return .None }
+    let .Some(spec) = embedded_element(data, mut doc, mut scan, at + 1)? else { return .None }
+    let .Some(versions) = embedded_child(data, mut doc, mut scan, spec.id, "EF")? else { return .None }
+    let source = embedded_child(data, mut doc, mut scan, versions.id, "F")?
+    if source.is_none() {
+        source = embedded_child(data, mut doc, mut scan, versions.id, "UF")?
+    }
+    let .Some(stream) = source else { return .None }
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, stream.id) else {
+        return .None
+    }
+    if data_len > scan.bytes_left {
+        return .None
+    }
+    let .Some(filter) = embedded_filter(data, mut doc, mut scan, dict)? else { return .None }
+    let .Some(name) = embedded_text(data, doc, mut scan, key.id)? else { return .None }
+    let description = embedded_spec_text(data, mut doc, mut scan, spec.id, "Desc")?
+    let file = embedded_spec_text(data, mut doc, mut scan, spec.id, "F")?
+    let unicode_file = embedded_spec_text(data, mut doc, mut scan, spec.id, "UF")?
+
+    // Checked before the payload is copied, so refused files stay cheap.
+    let text_bytes = name.len() + file.len() + unicode_file.len() + description.len()
+    if data_len + text_bytes + EMBEDDED_HEADER_BYTES > scan.bytes_left {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(data_len + EMBEDDED_HEADER_BYTES)
+    embedded_write_dict(mut out, data, mut doc, mut scan, dict, data_len, filter)?
+    out.push_str("\nstream\n")
+    let payload = pdf.ByteSpan { src: data_src, start: data_start, len: data_len }
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), payload)
+    out.push_str("\nendstream")
+    scan.bytes_left -= out.len() + text_bytes
+    return .Some(EmbeddedItem { name, file, unicode_file, description, stream: out.into_vec() })
+}
+
+/// Preserve usable file names and descriptions independently of the tree key.
+priv fn embedded_spec_text(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    spec: pdf.ObjId,
+    key: str,
+) -> str fails { pdf.Error } {
+    let .Some(value) = embedded_child(data, mut doc, mut scan, spec, key)? else { return "" }
+    let .Some(text) = embedded_text(data, doc, mut scan, value.id)? else {
+        scan.supported = false
+        return ""
+    }
+    return text
+}
+
+/// Returns the filter entry to write, which is empty for unfiltered data.
+/// Returns `None` for external data, decode parameters and other filters.
+priv fn embedded_filter(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    dict: pdf.ObjId,
+) -> Option<str> fails { pdf.Error } {
+    if embedded_child(data, mut doc, mut scan, dict, "F")?.is_some() {
+        return .None
+    }
+    if embedded_child(data, mut doc, mut scan, dict, "DecodeParms")?.is_some() {
+        return .None
+    }
+    let filter = embedded_child(data, mut doc, mut scan, dict, "Filter")?
+    let .Some(value) = filter else { return .Some("") }
+    let name = value.id
+    if pdf.arena_get(doc.arena, value.id) is .Array { start, len } {
+        if len == 0 {
+            return .Some("")
+        }
+        if len > 1 {
+            return .None
+        }
+        let .Some(only) = embedded_element(data, mut doc, mut scan, start.to_u64())? else { return .None }
+        name = only.id
+    }
+    if is_name(data, doc, name, "FlateDecode") {
+        return .Some(" /Filter /FlateDecode")
+    }
+    return .None
+}
+
+/// Writes a fresh dictionary, so no source reference or action is carried over.
+priv fn embedded_write_dict(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    dict: pdf.ObjId,
+    data_len: u64,
+    filter: str,
+) fails { pdf.Error } {
+    out.push_str("<< /Type /EmbeddedFile /Length ")
+    out.push_u64(data_len)
+    out.push_str(filter)
+    if embedded_child(data, mut doc, mut scan, dict, "Subtype")? is .Some(subtype) {
+        if pdf.arena_get(doc.arena, subtype.id) is .Name(span) {
+            if span.len <= EMBEDDED_MAX_SUBTYPE {
+                out.push_str(" /Subtype ")
+                copy_key(mut out, data, doc, span)?
+            }
+        }
+    }
+    if embedded_size(data, mut doc, mut scan, dict, "DL")? is .Some(decoded_len) {
+        out.push_str(" /DL ")
+        out.push_u64(decoded_len)
+    }
+    if embedded_child(data, mut doc, mut scan, dict, "Params")? is .Some(params) {
+        if embedded_size(data, mut doc, mut scan, params.id, "Size")? is .Some(size) {
+            out.push_str(" /Params << /Size ")
+            out.push_u64(size)
+            out.push_str(" >>")
+        }
+    }
+    out.push_str(" >>")
+}
+
+/// Reads a size hint. Values that are not whole nonnegative numbers are absent.
+priv fn embedded_size(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    owner: pdf.ObjId,
+    key: str,
+) -> Option<u64> fails { pdf.Error } {
+    let .Some(value) = embedded_child(data, mut doc, mut scan, owner, key)? else { return .None }
+    let .Int(size) = pdf.arena_get(doc.arena, value.id) else { return .None }
+    if size < 0 {
+        return .None
+    }
+    return .Some(size.to_u64())
+}
+
+/// Decodes a text string. Other objects and oversized strings give `None`.
+priv fn embedded_text(
+    data: [u8],
+    doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    id: pdf.ObjId,
+) -> Option<str> fails { pdf.Error } {
+    let .Str(span) = pdf.arena_get(doc.arena, id) else { return .None }
+    if span.len > MAX_TEXT_BYTES {
+        return .None
+    }
+    embedded_spend(doc, mut scan, 1 + span.len / 32)?
+    return object_text(data, doc, id)
+}
+
+/// Loads the value of `key`. Null values and references to missing objects are absent.
+priv fn embedded_child(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    owner: pdf.ObjId,
+    key: str,
+) -> Option<FieldNode> fails { pdf.Error } {
+    let .Dict { len, .. } = pdf.arena_get(doc.arena, owner) else { return .None }
+    // The search is linear, so oversized dictionaries cost more.
+    embedded_spend(doc, mut scan, 1 + len.to_u64() / 32)?
+    let name = std.bytes.of_str(key)
+    let found = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), owner, name.view_of())
+    let .Some(value) = found else { return .None }
+    return embedded_load(data, mut doc, mut scan, value)?
+}
+
+/// Loads one slot of the arena's shared array storage.
+priv fn embedded_element(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    index: u64,
+) -> Option<FieldNode> fails { pdf.Error } {
+    let item = doc.arena.items()[index]
+    return embedded_load(data, mut doc, mut scan, item)?
+}
+
+priv fn embedded_load(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: EmbeddedScan,
+    value: pdf.ObjId,
+) -> Option<FieldNode> fails { pdf.Error } {
+    embedded_spend(doc, mut scan, 1)?
+    let obj_num: Option<u32> = match (pdf.arena_get(doc.arena, value)) {
+        .Ref { num, .. } => .Some(num),
+        _ => .None,
+    }
+    let target: Option<pdf.ObjId> = .Some(value)
+    if obj_num is .Some(num) {
+        target = match (try pdf.get_obj(data, mut doc, num)) {
+            .Ok(id) => .Some(id),
+            .Err(error) => null_if_missing(move error)?,
+        }
+    }
+    let .Some(id) = drop_null(doc, target) else { return .None }
+    return .Some(FieldNode { num: obj_num, id: id })
+}
+
+/// Charges `cost` steps. The arena caps also bound repeated parsing of large objects.
+priv fn embedded_spend(doc: pdf.Doc, mut scan: EmbeddedScan, cost: u64) fails { pdf.Error } {
+    let pool = pdf.arena_mark(doc.arena).pool
+    if cost > scan.steps || arena_nodes(doc) > scan.max_nodes || pool > scan.max_pool {
+        fail .LimitExceeded { what: "attachment work" }
+    }
+    scan.steps -= cost
+}
+
+/// Appends one sample document to `files`. Extra objects start at number 4.
+priv fn embedded_sample(
+    mut files: Vec<EmbeddedItem>,
+    catalog: str,
+    extras: Vec<str>,
+    max_files: u64,
+    max_bytes: u64,
+) -> bool fails { pdf.Error } {
+    let bytes = inventory_fixture(catalog, "", extras, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    return embedded_record_within(mut files, bytes.view_of(), mut doc, max_files, max_bytes)?
+}
+
+/// Lists the result followed by the name and description of each file.
+priv fn embedded_outcome_within(catalog: str, extras: Vec<str>, max_files: u64, max_bytes: u64) -> str {
+    let files: Vec<EmbeddedItem> = []
+    return match (try embedded_sample(mut files, catalog, extras, max_files, max_bytes)) {
+        .Ok(supported) => {
+            let parts: Vec<str> = [if supported { "all" } else { "partial" }]
+            for i in 0..files.len() {
+                parts.push("${files[i].name}:${files[i].description}")
+            }
+            std.text.join(parts, " ")
+        }
+        .Err(error) => match (error) {
+            .CycleDetected { .. } => "cycle",
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            _ => "other",
+        },
+    }
+}
+
+priv fn embedded_outcome(catalog: str, extras: Vec<str>) -> str {
+    return embedded_outcome_within(catalog, extras, EMBEDDED_MAX_FILES, EMBEDDED_MAX_BYTES)
+}
+
+/// Catalog entry for a tree with the given node entries.
+priv fn embedded_tree(entries: str) -> str {
+    return "/Names << /EmbeddedFiles << $entries >> >>"
+}
+
+/// Reads one file whose stream dictionary has the given extra entries.
+priv fn embedded_stream_outcome(entries: str) -> str {
+    return embedded_outcome(embedded_tree("/Names [(a) << /EF << /F 4 0 R >> >>]"), [
+        "<< /Length 3 $entries >>\nstream\nabc\nendstream",
+    ])
+}
+
+/// Returns the recorded body of a single file with the given stream entries.
+priv fn embedded_body(entries: str) -> str fails { pdf.Error } {
+    let files: Vec<EmbeddedItem> = []
+    let catalog = embedded_tree("/Names [(a) << /EF << /F 4 0 R >> >>]")
+    let extras: Vec<str> = ["<< /Length 3 $entries >>\nstream\nabc\nendstream"]
+    let supported = embedded_sample(mut files, catalog, extras, EMBEDDED_MAX_FILES, EMBEDDED_MAX_BYTES)?
+    if !supported || files.len() != 1 {
+        return "not recorded"
+    }
+    return match (try std.text.from_utf8_slice(files[0].stream.view_of())) {
+        .Ok(text) => text,
+        .Err(_) => "invalid text",
+    }
+}
+
+test "attachments are complete when there are none" {
+    assert(embedded_outcome("", []) == "all")
+    assert(embedded_outcome("/Names << /Dests << >> >> /AF []", []) == "all")
+    assert(embedded_outcome(embedded_tree("/Names []"), []) == "all")
+}
+
+test "attachments write a fresh stream dictionary" {
+    let raw = embedded_body("/Subtype /text#2Fplain /Params << /Size 3 /Extra 1 0 R >> /Other 1 0 R")?
+    let raw_dict = "<< /Type /EmbeddedFile /Length 3 /Subtype /text#2Fplain /Params << /Size 3 >> >>"
+    assert(raw == "$raw_dict\nstream\nabc\nendstream")
+    let flate = embedded_body("/Filter [/FlateDecode] /DL 9 /Params << /Size -1 >>")?
+    let flate_dict = "<< /Type /EmbeddedFile /Length 3 /Filter /FlateDecode /DL 9 >>"
+    assert(flate == "$flate_dict\nstream\nabc\nendstream")
+}
+
+test "attachments walk kids and use tree keys as names" {
+    let extras: Vec<str> = [
+        "<< /Limits [(a) (a)] /Names [(a) 6 0 R] >>",
+        "<< /Kids [<< /Names [<FEFF00E9> 7 0 R] >>] >>",
+        "<< /F (other) /Desc (Note) /EF << /F 8 0 R >> >>",
+        "<< /UF (other) /EF << /UF 8 0 R >> >>",
+        "<< /Length 3 >>\nstream\nabc\nendstream",
+    ]
+    assert(embedded_outcome(embedded_tree("/Kids [4 0 R 5 0 R]"), extras) == "all a:Note é:")
+}
+
+test "attachments refuse unsupported streams" {
+    assert(embedded_stream_outcome("/Filter /FlateDecode") == "all a:")
+    assert(embedded_stream_outcome("/Filter []") == "all a:")
+    assert(embedded_stream_outcome("/Filter /ASCIIHexDecode") == "partial")
+    assert(embedded_stream_outcome("/Filter [/FlateDecode /FlateDecode]") == "partial")
+    assert(embedded_stream_outcome("/Filter /FlateDecode /DecodeParms << /Predictor 12 >>") == "partial")
+    assert(embedded_stream_outcome("/F (external.bin)") == "partial")
+}
+
+test "attachments keep usable files beside unusable ones" {
+    let names = "/Names [(text) (a.txt) (none) << /F (x) >> (gone) 99 0 R /key 4 0 R (ok) 4 0 R (odd)]"
+    let extras: Vec<str> = ["<< /Desc 7 /EF << /F 5 0 R >> >>", "<< /Length 3 >>\nstream\nabc\nendstream"]
+    assert(embedded_outcome(embedded_tree(names), extras) == "partial ok:")
+}
+
+test "attachments report malformed trees" {
+    assert(embedded_outcome("/Names << /EmbeddedFiles 7 >>", []) == "partial")
+    assert(embedded_outcome(embedded_tree("/Names 7"), []) == "partial")
+    assert(embedded_outcome(embedded_tree("/Kids 7"), []) == "partial")
+    assert(embedded_outcome(embedded_tree("/Kids [99 0 R]"), []) == "partial")
+}
+
+test "attachments report associated files and collections" {
+    let extras: Vec<str> = ["<< /EF << /F 5 0 R >> >>", "<< /Length 3 >>\nstream\nabc\nendstream"]
+    let tree = embedded_tree("/Names [(a) 4 0 R]")
+    assert(embedded_outcome("$tree /AF [4 0 R]", extras) == "partial a:")
+    assert(embedded_outcome("$tree /Collection << /View /D >>", extras) == "partial a:")
+}
+
+test "attachments reject cyclic and deep trees" {
+    assert(embedded_outcome(embedded_tree("/Kids [4 0 R]"), ["<< /Kids [4 0 R] >>"]) == "cycle")
+    let chain: Vec<str> = []
+    for i in 0..EMBEDDED_MAX_DEPTH {
+        chain.push("<< /Kids [${i + 5} 0 R] >>")
+    }
+    assert(embedded_outcome(embedded_tree("/Kids [4 0 R]"), chain) == "depth")
+}
+
+test "attachments bound files and bytes" {
+    let tree = embedded_tree("/Names [(a) 4 0 R (b) 4 0 R]")
+    let extras: Vec<str> = ["<< /EF << /F 5 0 R >> >>", "<< /Length 3 >>\nstream\nabc\nendstream"]
+    assert(embedded_outcome_within(tree, extras, 2, EMBEDDED_MAX_BYTES) == "all a: b:")
+    assert(embedded_outcome_within(tree, extras, 1, EMBEDDED_MAX_BYTES) == "partial a:")
+    let one_file = EMBEDDED_HEADER_BYTES + 4
+    assert(embedded_outcome_within(tree, extras, 2, one_file) == "partial a:")
+    assert(embedded_outcome_within(tree, extras, 2, one_file - 1) == "partial")
+}
+
+test "attachments count files from earlier inputs" {
+    let files: Vec<EmbeddedItem> = []
+    let tree = embedded_tree("/Names [(a) 4 0 R]")
+    let extras: Vec<str> = ["<< /EF << /F 5 0 R >> >>", "<< /Length 3 >>\nstream\nabc\nendstream"]
+    let max_bytes = EMBEDDED_HEADER_BYTES + 4
+    assert(embedded_sample(mut files, tree, extras, 2, max_bytes)?)
+    assert(!embedded_sample(mut files, tree, extras, 2, max_bytes)?)
+    assert(!embedded_sample(mut files, tree, extras, 1, EMBEDDED_MAX_BYTES)?)
+    assert(files.len() == 1)
+    assert(embedded_sample(mut files, tree, extras, 2, EMBEDDED_MAX_BYTES)?)
+    assert(files.len() == 2)
+}

@@ -1,0 +1,264 @@
+namespace bloodypdf
+
+/// How the pages of one input are shown. The turns are clockwise quarter turns, 0 to 3,
+/// added to the rotation a page already has. The crop then keeps whole points measured
+/// from the top left of the turned page. Page content never changes, so a crop only hides.
+@derive(Copy)
+pub struct PageView {
+    pub turns: u32 = 0
+    pub crop: Option<CropRect> = .None
+}
+
+/// Refusals that need their own reason because no PDF error describes them.
+@derive(Copy)
+priv enum PageFault {
+    UnreadableSelection
+    CropOutside
+}
+
+/// Visible part of a page in its own units. `unit` is the size of one unit in points.
+@derive(Copy)
+priv struct PageBox {
+    left: f64
+    bottom: f64
+    right: f64
+    top: f64
+    unit: f64 = 1.0
+}
+
+/// Largest UserUnit that the PDF standard allows.
+priv const MAX_USER_UNIT: f64 = 75000.0
+
+/// Longest accepted spelling of one box number.
+priv const MAX_BOX_NUMBER_TEXT: u64 = 64
+
+/// Reads the displayed size in points of a one-based page, as it looks after `view`.
+/// Rotation, CropBox and UserUnit of the page itself are included.
+/// Nothing is rendered or copied, so an editor can call this for every change of a crop.
+/// Returns .None for an unreadable page and for a crop that leaves the visible page.
+pub fn page_size(data: [u8], number: u64, view: PageView) -> Option<LayoutSize> {
+    if number == 0 || view.turns > 3 { return .None }
+    let doc = pdf.parse_doc(data) ?? return .None
+    let pages = pdf.collect_pages_strict(data, mut doc) ?? return .None
+    if number > pages.len() { return .None }
+    let page = pages[number - 1]
+    let shown = visible_box(data, mut doc, page) ?? return .None
+    let turns = page_turns(page.inh_rotate, view.turns)
+    if view.crop is .Some(area) { shown = cropped_box(shown, turns, area) ?? return .None }
+    .Some(displayed_size(shown, turns))
+}
+
+priv fn has_view(view: PageView) -> bool {
+    view.turns != 0 || view.crop.is_some()
+}
+
+/// Sets the rotation and visible box that the writer gives the selected pages.
+/// The writer treats both like values inherited from a parent and drops the page's own.
+/// Every run has its own page list, so other uses of the same page stay unchanged.
+priv fn set_page_views(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut pages: Vec<pdf.PageInfo>,
+    selected: [u64],
+    view: PageView,
+) fails { pdf.Error, PageFault } {
+    let done: Set<u64> = Set.new()
+    for i in 0..selected.len() {
+        let at = selected[i]
+        if !done.insert(at) { continue }
+        let page = pages[at]
+        let turns = page_turns(page.inh_rotate, view.turns)
+        if view.crop is .Some(area) {
+            let kept = cropped_box(visible_box(data, mut doc, page)?, turns, area) ?? fail PageFault.CropOutside
+            page.inh_cropbox = .Some(add_box(data, mut doc, kept)?)
+            page.has_cropbox = false
+        }
+        page.inh_rotate = .Some(turns.to_i64() * 90)
+        page.has_rotate = false
+        pages[at] = page
+    }
+}
+
+/// Total clockwise quarter turns. A rotation that is not a multiple of 90 loses its
+/// remainder, as in PDFium.
+priv fn page_turns(own: Option<i64>, added: u32) -> u32 {
+    let quarters = (own ?? 0) / 90 % 4
+    let positive = if quarters < 0 { quarters + 4 } else { quarters }
+    (positive.to_u32() + added) % 4
+}
+
+/// The CropBox limited to the MediaBox. An empty CropBox counts as absent, as in PDFium.
+/// Fails without a usable area, because a crop could not be placed reliably.
+priv fn visible_box(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> PageBox fails { pdf.Error } {
+    let shown = read_box(data, mut doc, page.inh_mediabox)?
+    if page.inh_cropbox.is_some() {
+        let crop = read_box(data, mut doc, page.inh_cropbox)?
+        if has_area(crop) { shown = overlap(shown, crop) }
+    }
+    if !has_area(shown) { fail .Unsupported { what: "page without a visible area" } }
+    shown.unit = user_unit(data, mut doc, page.obj_num)?
+    shown
+}
+
+/// Reads four numbers and orders the corners, which may be stored either way round.
+priv fn read_box(data: [u8], mut doc: pdf.Doc, id: Option<pdf.ObjId>) -> PageBox fails { pdf.Error } {
+    let .Some(found) = id else { fail .Unsupported { what: "page without a MediaBox" } }
+    let resolved = pdf.resolve_obj(data, mut doc, found)?
+    let .Array { start, len } = pdf.arena_get(doc.arena, resolved) else {
+        fail .Unsupported { what: "page box" }
+    }
+    if len != 4 { fail .Unsupported { what: "page box" } }
+    let values: Vec<f64> = []
+    for i in 0..4 {
+        let item = doc.arena.items()[start.to_u64() + i]
+        values.push(box_number(data, mut doc, item)?)
+    }
+    PageBox {
+        left: lesser_of(values[0], values[2]),
+        bottom: lesser_of(values[1], values[3]),
+        right: greater_of(values[0], values[2]),
+        top: greater_of(values[1], values[3]),
+    }
+}
+
+/// Refuses values that fixed-point output could not write exactly.
+priv fn box_number(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> f64 fails { pdf.Error } {
+    let resolved = pdf.resolve_obj(data, mut doc, id)?
+    let value = match (pdf.arena_get(doc.arena, resolved)) {
+        .Int(whole) => whole.to_f64(),
+        .Real(span) => {
+            if span.len > MAX_BOX_NUMBER_TEXT { fail .Unsupported { what: "page box number" } }
+            let text = part_value_span(0, data, doc, span)?
+            std.num.parse_f64_bytes(text.view_of()) ?? fail .Unsupported { what: "page box number" }
+        }
+        _ => fail .Unsupported { what: "page box number" },
+    }
+    let bounded = value <= MAX_COORDINATE && value + MAX_COORDINATE >= 0.0
+    if !bounded { fail .Unsupported { what: "page box number" } }
+    value
+}
+
+/// UserUnit belongs to the page alone and is never inherited.
+priv fn user_unit(data: [u8], mut doc: pdf.Doc, num: u32) -> f64 fails { pdf.Error } {
+    let page = pdf.get_obj(data, mut doc, num)?
+    let .Some(id) = property_id(data, mut doc, page, "UserUnit")? else { return 1.0 }
+    let unit = box_number(data, mut doc, id)?
+    if unit <= 0.0 || unit > MAX_USER_UNIT { fail .Unsupported { what: "page unit" } }
+    unit
+}
+
+priv fn has_area(area: PageBox) -> bool {
+    area.right - area.left >= MIN_LENGTH && area.top - area.bottom >= MIN_LENGTH
+}
+
+priv fn overlap(a: PageBox, b: PageBox) -> PageBox {
+    PageBox {
+        left: greater_of(a.left, b.left),
+        bottom: greater_of(a.bottom, b.bottom),
+        right: lesser_of(a.right, b.right),
+        top: lesser_of(a.top, b.top),
+        unit: a.unit,
+    }
+}
+
+/// Width and height in points as a reader sees them.
+priv fn displayed_size(shown: PageBox, turns: u32) -> LayoutSize {
+    let across = (shown.right - shown.left) * shown.unit
+    let down = (shown.top - shown.bottom) * shown.unit
+    if turns % 2 == 1 { return LayoutSize { width: down, height: across } }
+    LayoutSize { width: across, height: down }
+}
+
+/// Maps displayed points back to the page's own units. Returns .None outside the page.
+priv fn cropped_box(shown: PageBox, turns: u32, area: CropRect) -> Option<PageBox> {
+    let size = displayed_size(shown, turns)
+    let x = area.x.to_f64()
+    let y = area.y.to_f64()
+    let width = area.width.to_f64()
+    let height = area.height.to_f64()
+    if area.width == 0 || area.height == 0 { return .None }
+    // Edges come from decimal numbers, so an exact fit can miss by a rounding error.
+    let slack = 0.001
+    if x + width > size.width + slack || y + height > size.height + slack { return .None }
+
+    let left = x / shown.unit
+    let top = y / shown.unit
+    let right = (x + width) / shown.unit
+    let bottom = (y + height) / shown.unit
+    // Each case starts from the page corner that is shown at the top left.
+    let kept = match turns {
+        1 => PageBox {
+            left: shown.left + top, right: shown.left + bottom,
+            bottom: shown.bottom + left, top: shown.bottom + right,
+        }
+        2 => PageBox {
+            left: shown.right - right, right: shown.right - left,
+            bottom: shown.bottom + top, top: shown.bottom + bottom,
+        }
+        3 => PageBox {
+            left: shown.right - bottom, right: shown.right - top,
+            bottom: shown.top - right, top: shown.top - left,
+        }
+        _ => PageBox {
+            left: shown.left + left, right: shown.left + right,
+            bottom: shown.top - bottom, top: shown.top - top,
+        }
+    }
+    let inside = overlap(shown, kept)
+    if !has_area(inside) { return .None }
+    .Some(inside)
+}
+
+/// Adds a box to the parsed document, in the text pool that object streams also use.
+priv fn add_box(data: [u8], mut doc: pdf.Doc, area: PageBox) -> pdf.ObjId fails { pdf.Error } {
+    let start = doc.objstm_pool.len()
+    let left = pdf_number(area.left)
+    let bottom = pdf_number(area.bottom)
+    let right = pdf_number(area.right)
+    let top = pdf_number(area.top)
+    doc.objstm_pool.push_str("[$left $bottom $right $top]")
+    let lex = pdf.Lexer.new(start, doc.objstm_pool.len())
+    pdf.parse_value(data, doc.objstm_pool.view_of(), .ObjStm, mut lex, mut doc.arena, 0)?
+}
+
+/// Resolves a page list against `count` pages and tells unreadable lists from missing pages.
+priv fn select_pages(list: str, count: u64) -> Vec<u64> fails { pdf.Error, PageFault } {
+    match (try pdf.parse_page_spec(list, count)) {
+        .Ok(selected) => {
+            if selected.is_empty() { fail pdf.Error.InvalidPageRange { msg: "page selection matches no pages" } }
+            selected
+        }
+        .Err(error) => {
+            if error is .InvalidPageRange { .. } && !is_readable_list(list, count) {
+                fail PageFault.UnreadableSelection
+            }
+            fail error
+        }
+    }
+}
+
+/// Follows the grammar of `pdf.parse_page_spec` without asking whether the pages exist.
+/// Items are `N`, `N-M` and `N-`, where `z`, `Z` and `end` stand for the last page.
+priv fn is_readable_list(list: str, count: u64) -> bool {
+    let items = list.split(",")
+    for i in 0..items.len() {
+        let ends = items[i].split("-")
+        if ends.len() > 2 { return false }
+        let .Some(first) = listed_page(ends[0], count) else { return false }
+        if ends.len() == 2 && !ends[1].is_empty() {
+            let .Some(last) = listed_page(ends[1], count) else { return false }
+            if first > last { return false }
+        }
+    }
+    true
+}
+
+priv fn listed_page(text: str, count: u64) -> Option<u64> {
+    if text == "z" || text == "Z" || text == "end" { return .Some(count) }
+    if text.is_empty() { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { return .None }
+    }
+    // Only a number too large for any document can overflow here.
+    .Some(std.num.parse_u64(text) ?? std.u64.MAX)
+}

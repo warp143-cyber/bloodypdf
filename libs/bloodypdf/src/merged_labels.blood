@@ -1,0 +1,315 @@
+namespace bloodypdf
+
+/// Page labels collected in output order while inputs are merged.
+/// `nums` stays empty until an input contributes a supported label.
+priv struct MergedLabels {
+    pub nums: std.bytes.Bytes,
+    /// Output position after the last recorded input.
+    pub end: u64,
+    /// True when the last written run already uses physical page numbers.
+    pub physical: bool,
+}
+
+priv fn new_merged_labels() -> MergedLabels {
+    return MergedLabels { nums: std.bytes.Bytes.new(), end: 0, physical: false }
+}
+
+/// Records the labels of one input whose first selected page lands at `offset`.
+/// `selected` holds zero-based source pages in output order and may repeat pages.
+/// Inputs must arrive in output order. Returns false for unsupported labels and
+/// true when the labels were recorded or none apply.
+/// `labels` is unchanged after a failure or an unsupported tree.
+priv fn record_labels(
+    mut labels: MergedLabels,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    selected: [u64],
+    offset: u64,
+) -> bool fails { pdf.Error } {
+    if offset < labels.end {
+        fail .InvalidPageRange { msg: "merged label inputs overlap" }
+    }
+    let .Some((first, last)) = merged_label_bounds(selected, pages.len())? else {
+        return true
+    }
+    let .Some(root_ref) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    let root = pdf.get_obj(data, mut doc, root_ref.0)?
+    let .Some(tree) = property_id(data, mut doc, root, "PageLabels")? else {
+        return true
+    }
+    let scan = LabelScan {
+        first,
+        last,
+        nodes: 0,
+        entries: 0,
+        previous: 0,
+        visited: Set.new(),
+        runs: [],
+    }
+    let scanned = scan_label_node(data, mut doc, tree, mut scan, 0)?
+    if scanned == false {
+        return false
+    }
+    if scan.runs.is_empty() {
+        return true
+    }
+
+    let nums = std.bytes.Bytes.new()
+    let physical = labels.physical
+    if offset > labels.end && physical == false {
+        push_physical_run(mut nums, labels.end)
+        physical = true
+    }
+    let dicts: Map<u64, pdf.ObjId> = Map.new()
+    for i in 0..selected.len() {
+        let page = selected[i]
+        let found = merged_label_run_index(scan.runs.view_of(), page)
+        if found is .Some(at) {
+            let run = scan.runs[at]
+            // The preceding source page shares this run unless the run starts here.
+            let continues = i > 0 && run.page < page && selected[i - 1] == page - 1
+            if continues == false {
+                let dict = merged_label_dict(data, mut doc, mut dicts, at, run.label)?
+                let supported = write_label_run(mut nums, data, mut doc, dict, offset + i, page - run.page)?
+                if supported == false {
+                    return false
+                }
+                physical = false
+            }
+        } else if physical == false {
+            push_physical_run(mut nums, offset + i)
+            physical = true
+        }
+    }
+
+    if labels.nums.len() + nums.len() > MAX_LABEL_OUTPUT_BYTES {
+        fail .LimitExceeded { what: "page label bytes" }
+    }
+    labels.nums.push_bytes(nums.view_of())
+    labels.end = offset + selected.len()
+    labels.physical = physical
+    return true
+}
+
+/// Appends the merged labels to an open catalog dictionary for `count` output pages.
+/// Writes nothing when no input contributed a supported label.
+priv fn emit_labels(mut catalog: std.bytes.Bytes, labels: MergedLabels, count: u64) fails { pdf.Error } {
+    if count < labels.end {
+        fail .InvalidPageRange { msg: "merged labels exceed the page count" }
+    }
+    if labels.nums.is_empty() {
+        return
+    }
+    catalog.push_str(" /PageLabels << /Nums [ ")
+    catalog.push_bytes(labels.nums.view_of())
+    if labels.end < count && labels.physical == false {
+        push_physical_run(mut catalog, labels.end)
+    }
+    catalog.push_str("] >>")
+}
+
+/// Starts decimal numbering that matches the one-based output position.
+priv fn push_physical_run(mut nums: std.bytes.Bytes, position: u64) {
+    nums.push_str("$position << /S /D /St ${position + 1} >> ")
+}
+
+/// Returns the lowest and highest selected page, or `None` for an empty selection.
+priv fn merged_label_bounds(selected: [u64], page_count: u64) -> Option<(u64, u64)> fails { pdf.Error } {
+    if selected.len() == 0 {
+        return .None
+    }
+    let first = selected[0]
+    let last = selected[0]
+    for i in 0..selected.len() {
+        let page = selected[i]
+        if page >= page_count {
+            fail .InvalidPageRange { msg: "selected label page is outside the document" }
+        }
+        if page < first {
+            first = page
+        }
+        if page > last {
+            last = page
+        }
+    }
+    return .Some((first, last))
+}
+
+/// Finds the last run that starts at or before `page`. Runs are in ascending page order.
+priv fn merged_label_run_index(runs: [LabelRun], page: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = runs.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if runs[middle].page <= page {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low == 0 {
+        return .None
+    }
+    return .Some(low - 1)
+}
+
+/// Resolves each label dictionary once, because reordered pages may reuse a run many times.
+priv fn merged_label_dict(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut dicts: Map<u64, pdf.ObjId>,
+    at: u64,
+    label: pdf.ObjId,
+) -> pdf.ObjId fails { pdf.Error } {
+    if dicts.lookup(at) is .Some(known) {
+        return known
+    }
+    let dict = pdf.resolve_obj(data, mut doc, label)?
+    dicts.insert(at, dict)
+    return dict
+}
+
+/// Records pages of a three-page document. Extra objects start at 6.
+priv fn merged_label_test_record(
+    mut labels: MergedLabels,
+    catalog: str,
+    extra: Vec<str>,
+    selected: Vec<u64>,
+    offset: u64,
+) -> bool fails { pdf.Error } {
+    let data = chapter_test_pdf(catalog, extra)
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    return record_labels(mut labels, data.view_of(), mut doc, pages.view_of(), selected.view_of(), offset)?
+}
+
+priv fn merged_label_test_nums(
+    mut labels: MergedLabels,
+    nums: str,
+    selected: Vec<u64>,
+    offset: u64,
+) -> bool fails { pdf.Error } {
+    return merged_label_test_record(mut labels, "/PageLabels << /Nums [$nums] >>", [], selected, offset)?
+}
+
+priv fn merged_label_test_outcome(
+    mut labels: MergedLabels,
+    nums: str,
+    selected: Vec<u64>,
+    offset: u64,
+) -> str {
+    return match (try merged_label_test_nums(mut labels, nums, selected, offset)) {
+        .Ok(supported) => if supported { "recorded" } else { "unsupported" },
+        .Err(error) => chapter_error(error),
+    }
+}
+
+priv fn merged_label_test_text(labels: MergedLabels, count: u64) -> str fails { pdf.Error } {
+    let catalog = std.bytes.Bytes.new()
+    emit_labels(mut catalog, labels, count)?
+    return match (try catalog.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => "invalid text",
+    }
+}
+
+test "merged labels follow style transitions" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_nums(mut labels, "0 << /S /r >> 2 << /S /D >>", [0, 1, 2], 0)?)
+    assert(merged_label_test_text(labels, 3)? == " /PageLabels << /Nums [ 0 << /S /r /St 1 >> 2 << /S /D /St 1 >> ] >>")
+}
+
+test "merged labels follow reordered and repeated pages" {
+    let labels = new_merged_labels()
+    let nums = "0 << /S /r >> 2 << /P (A) /S /D /St 5 >>"
+    assert(merged_label_test_nums(mut labels, nums, [2, 0, 1, 1], 0)?)
+    let expected = " /PageLabels << /Nums [ 0 << /P <FEFF0041> /S /D /St 5 >> 1 << /S /r /St 1 >> 3 << /S /r /St 2 >> ] >>"
+    assert(merged_label_test_text(labels, 4)? == expected)
+}
+
+test "merged labels reuse indirect dictionaries" {
+    let labels = new_merged_labels()
+    let catalog = "/PageLabels << /Nums [0 6 0 R] >>"
+    assert(merged_label_test_record(mut labels, catalog, ["<< /S /A >>"], [2, 1, 0], 0)?)
+    let expected = " /PageLabels << /Nums [ 0 << /S /A /St 3 >> 1 << /S /A /St 2 >> 2 << /S /A /St 1 >> ] >>"
+    assert(merged_label_test_text(labels, 3)? == expected)
+}
+
+test "merged labels reset gaps to physical numbers" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_nums(mut labels, "0 << /S /r >>", [0, 1], 2)?)
+    let first = "0 << /S /D /St 1 >> 2 << /S /r /St 1 >> 4 << /S /D /St 5 >> "
+    assert(merged_label_test_text(labels, 7)? == " /PageLabels << /Nums [ $first] >>")
+    assert(merged_label_test_nums(mut labels, "0 << /P (B) >>", [0], 5)?)
+    assert(merged_label_test_text(labels, 6)? == " /PageLabels << /Nums [ ${first}5 << /P <FEFF0042> >> ] >>")
+}
+
+test "merged labels restart for an adjacent input" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_nums(mut labels, "0 << /S /D >>", [0, 1], 0)?)
+    assert(merged_label_test_nums(mut labels, "0 << /S /D >>", [0, 1], 2)?)
+    assert(merged_label_test_text(labels, 4)? == " /PageLabels << /Nums [ 0 << /S /D /St 1 >> 2 << /S /D /St 1 >> ] >>")
+}
+
+test "merged labels number unlabeled source pages by output position" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_nums(mut labels, "1 << /S /A >>", [1, 0, 0, 2], 0)?)
+    let expected = " /PageLabels << /Nums [ 0 << /S /A /St 1 >> 1 << /S /D /St 2 >> 3 << /S /A /St 2 >> 4 << /S /D /St 5 >> ] >>"
+    assert(merged_label_test_text(labels, 6)? == expected)
+}
+
+test "merged labels do not repeat a physical run across inputs" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_nums(mut labels, "1 << /S /A >>", [1, 0], 0)?)
+    assert(merged_label_test_nums(mut labels, "1 << /S /A >>", [0, 1], 4)?)
+    let expected = " /PageLabels << /Nums [ 0 << /S /A /St 1 >> 1 << /S /D /St 2 >> 5 << /S /A /St 1 >> ] >>"
+    assert(merged_label_test_text(labels, 6)? == expected)
+}
+
+test "merged labels write nothing without applicable labels" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_record(mut labels, "", [], [0, 1, 2], 0)?)
+    assert(merged_label_test_nums(mut labels, "", [0, 1, 2], 3)?)
+    assert(merged_label_test_nums(mut labels, "2 << /S /r >>", [1, 0], 6)?)
+    assert(merged_label_test_nums(mut labels, "0 << /S /r >>", [], 8)?)
+    assert(merged_label_test_text(labels, 8)? == "")
+}
+
+test "merged labels leave earlier runs unchanged for unsupported input" {
+    let labels = new_merged_labels()
+    assert(merged_label_test_outcome(mut labels, "0 << /S /D >> 1 << /S /X >>", [0, 1], 0) == "unsupported")
+    assert(merged_label_test_text(labels, 2)? == "")
+    assert(merged_label_test_nums(mut labels, "0 << /S /r >>", [0], 2)?)
+    assert(merged_label_test_outcome(mut labels, "0 << /S /D >> 1 << /S /X >>", [0, 1], 3) == "unsupported")
+    assert(merged_label_test_outcome(mut labels, "0 7", [0], 5) == "unsupported")
+    assert(merged_label_test_outcome(mut labels, "0", [0], 6) == "unsupported")
+    let expected = " /PageLabels << /Nums [ 0 << /S /D /St 1 >> 2 << /S /r /St 1 >> 3 << /S /D /St 4 >> ] >>"
+    assert(merged_label_test_text(labels, 7)? == expected)
+}
+
+test "merged labels reject invalid positions" {
+    let labels = new_merged_labels()
+    let outside: pdf.Error = .InvalidPageRange { msg: "selected label page is outside the document" }
+    assert(merged_label_test_outcome(mut labels, "0 << /S /D >>", [0, 3], 0) == pdf.format_pdf_error(outside))
+    assert(merged_label_test_nums(mut labels, "0 << /S /D >>", [0, 1], 0)?)
+    let overlap: pdf.Error = .InvalidPageRange { msg: "merged label inputs overlap" }
+    assert(merged_label_test_outcome(mut labels, "0 << /S /D >>", [0], 1) == pdf.format_pdf_error(overlap))
+    let short: pdf.Error = .InvalidPageRange { msg: "merged labels exceed the page count" }
+    let outcome = match (try merged_label_test_text(labels, 1)) {
+        .Ok(text) => text,
+        .Err(error) => pdf.format_pdf_error(error),
+    }
+    assert(outcome == pdf.format_pdf_error(short))
+}
+
+test "merged labels bound cumulative output" {
+    let labels = new_merged_labels()
+    let filler: Vec<u8> = Vec.filled(MAX_LABEL_OUTPUT_BYTES, 0x20)
+    labels.nums.push_bytes(filler.view_of())
+    assert(merged_label_test_outcome(mut labels, "0 << /S /D >>", [0], 0) == "limit page label bytes")
+    assert(labels.nums.len() == MAX_LABEL_OUTPUT_BYTES)
+    assert(labels.end == 0)
+}

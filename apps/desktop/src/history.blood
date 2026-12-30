@@ -1,0 +1,418 @@
+namespace desktop
+
+/// The oldest action is dropped once this many can be undone.
+priv const MAX_ACTIONS: u64 = 100
+
+/// One reversible page edit. A move sets both indices, a deletion only `from`
+/// and a duplication only `to`. A replacement sets both to the same index and keeps
+/// the old asset in `replaced`. Swapping each pair gives the inverse edit.
+@derive(Copy)
+priv struct Edit {
+    asset: u64
+    replaced: Option<u64> = .None
+    from: Option<u64>
+    to: Option<u64>
+}
+
+/// One undoable step. A page edit stores only its delta. A layout change has no
+/// `edit` and stores the order and options to swap in when it is undone or redone.
+priv struct Action {
+    edit: Option<Edit>
+    pages: Vec<u64>
+    photo_options: str
+}
+
+/// Page order as asset ids and the applied photo options, plus the actions that
+/// can be undone and redone. Change `photo_options` only through `history_layout`.
+pub struct History {
+    priv pages: Vec<u64>
+    priv done: Vec<Action>
+    priv undone: Vec<Action>
+    pub photo_options: str = ""
+}
+
+pub fn history_new(ids: [u64]) -> History {
+    History { pages: copy_ids(ids), done: Vec.new(), undone: Vec.new() }
+}
+
+/// Returns the current order of asset ids.
+pub fn history_order(h: History) -> Vec<u64> {
+    copy_ids(h.pages.view_of())
+}
+
+/// Moves a page so that it ends at `to_index`. Indices are zero-based.
+/// Returns false without recording anything when the order would not change.
+pub fn history_move(mut h: History, from_index: u64, to_index: u64) -> bool {
+    let count = h.pages.len()
+    if from_index >= count || to_index >= count { return false }
+    if is_same_run(h.pages.view_of(), from_index, to_index) { return false }
+    let asset = h.pages[from_index]
+    record(mut h, Edit { asset: asset, from: .Some(from_index), to: .Some(to_index) })
+    true
+}
+
+/// Returns false when `at` is not a page.
+pub fn history_delete(mut h: History, at: u64) -> bool {
+    if at >= h.pages.len() { return false }
+    let asset = h.pages[at]
+    record(mut h, Edit { asset: asset, from: .Some(at), to: .None })
+    true
+}
+
+/// Inserts a copy directly after `at`. Returns false when `at` is not a page.
+pub fn history_duplicate(mut h: History, at: u64) -> bool {
+    if at >= h.pages.len() { return false }
+    let asset = h.pages[at]
+    record(mut h, Edit { asset: asset, from: .None, to: .Some(at + 1) })
+    true
+}
+
+/// Puts another asset at `at`. Returns false when nothing would change.
+pub fn history_replace(mut h: History, at: u64, asset: u64) -> bool {
+    if at >= h.pages.len() || h.pages[at] == asset { return false }
+    let old = h.pages[at]
+    record(mut h, Edit { asset, replaced: .Some(old), from: .Some(at), to: .Some(at) })
+    true
+}
+
+/// Replaces the whole page order and the photo options as one action.
+/// Returns false without changing anything when the options are already applied.
+pub fn history_layout(mut h: History, ids: [u64], text: str) -> bool {
+    if h.photo_options == text { return false }
+    let previous = swap_layout(mut h, ids, text)
+    push_done(mut h, move previous)
+    true
+}
+
+/// Returns false when there is nothing to undo.
+pub fn history_undo(mut h: History) -> bool {
+    let action = h.done.pop() ?? return false
+    if action.edit is .Some(edit) {
+        let inverse = Edit { asset: edit.replaced ?? edit.asset, from: edit.to, to: edit.from }
+        h.pages = apply(h.pages.view_of(), inverse)
+        h.undone.push(page_action(edit))
+    } else {
+        let newer = swap_layout(mut h, action.pages.view_of(), action.photo_options)
+        h.undone.push(newer)
+    }
+    true
+}
+
+/// Returns false when there is nothing to redo.
+pub fn history_redo(mut h: History) -> bool {
+    let action = h.undone.pop() ?? return false
+    if action.edit is .Some(edit) {
+        h.pages = apply(h.pages.view_of(), edit)
+        h.done.push(page_action(edit))
+    } else {
+        let older = swap_layout(mut h, action.pages.view_of(), action.photo_options)
+        h.done.push(older)
+    }
+    true
+}
+
+/// Applies a new page edit and records it.
+priv fn record(mut h: History, edit: Edit) {
+    h.pages = apply(h.pages.view_of(), edit)
+    let action = page_action(edit)
+    push_done(mut h, move action)
+}
+
+priv fn page_action(edit: Edit) -> Action {
+    Action { edit: .Some(edit), pages: Vec.new(), photo_options: "" }
+}
+
+/// Installs an order and options. Returns the action that restores the replaced ones.
+priv fn swap_layout(mut h: History, ids: [u64], text: str) -> Action {
+    let replaced = Action {
+        edit: .None,
+        pages: copy_ids(h.pages.view_of()),
+        photo_options: h.photo_options.clone()
+    }
+    h.pages = copy_ids(ids)
+    h.photo_options = text.clone()
+    replaced
+}
+
+/// Records a new action, clears redo and keeps the undo list bounded.
+priv fn push_done(mut h: History, move action: Action) {
+    h.undone.clear()
+    if h.done.len() >= MAX_ACTIONS { h.done = without_oldest(mut h.done) }
+    h.done.push(action)
+}
+
+/// Moves every action except the first into a new list, so no snapshot is copied.
+priv fn without_oldest(mut actions: Vec<Action>) -> Vec<Action> {
+    let reversed: Vec<Action> = Vec.new()
+    while actions.len() > 1 {
+        let action = actions.pop() ?? return reversed
+        reversed.push(action)
+    }
+    let kept: Vec<Action> = Vec.new()
+    while reversed.len() > 0 {
+        let action = reversed.pop() ?? return kept
+        kept.push(action)
+    }
+    kept
+}
+
+/// Builds the new order. `to` is the final index, counted after the removal.
+priv fn apply(pages: [u64], edit: Edit) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..pages.len() {
+        if edit.from != .Some(i) {
+            if edit.to == .Some(out.len()) { out.push(edit.asset) }
+            out.push(pages[i])
+        }
+    }
+    if edit.to == .Some(out.len()) { out.push(edit.asset) }
+    out
+}
+
+/// True when a move only passes copies of the same asset, or goes nowhere.
+priv fn is_same_run(pages: [u64], a: u64, b: u64) -> bool {
+    let low = if a < b { a } else { b }
+    let high = if a < b { b } else { a }
+    for i in low..high {
+        if pages[i] != pages[high] { return false }
+    }
+    true
+}
+
+priv fn copy_ids(ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..ids.len() { out.push(ids[i]) }
+    out
+}
+
+priv fn has_order(h: History, want: [u64]) -> bool {
+    let got = history_order(h)
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+// Example pages: A = 1, S2 = 2, B = 3, S5 = 4, C = 5.
+priv fn example_pages() -> History {
+    history_new([1, 2, 3, 4, 5])
+}
+
+test "example g move delete duplicate undo redo" {
+    let h = example_pages()
+    let moved = history_move(mut h, 4, 0)
+    assert(moved)
+    assert(has_order(h, [5, 1, 2, 3, 4]))
+    let deleted = history_delete(mut h, 1)
+    assert(deleted)
+    assert(has_order(h, [5, 2, 3, 4]))
+    let duplicated = history_duplicate(mut h, 2)
+    assert(duplicated)
+    assert(has_order(h, [5, 2, 3, 3, 4]))
+    let undone = history_undo(mut h)
+    assert(undone)
+    assert(has_order(h, [5, 2, 3, 4]))
+    let redone = history_redo(mut h)
+    assert(redone)
+    assert(has_order(h, [5, 2, 3, 3, 4]))
+}
+
+test "undo restores a deleted page before duplication" {
+    let h = example_pages()
+    let moved = history_move(mut h, 4, 0)
+    let deleted = history_delete(mut h, 1)
+    let undone = history_undo(mut h)
+    assert(moved && deleted && undone)
+    assert(has_order(h, [5, 1, 2, 3, 4]))
+}
+
+test "undo after one move restores the starting order" {
+    let h = example_pages()
+    let moved = history_move(mut h, 4, 0)
+    let undone = history_undo(mut h)
+    assert(moved && undone)
+    assert(has_order(h, [1, 2, 3, 4, 5]))
+    let again = history_undo(mut h)
+    assert(!again)
+    assert(has_order(h, [1, 2, 3, 4, 5]))
+}
+
+test "move destination is the final index" {
+    let h = example_pages()
+    let middle = history_move(mut h, 0, 2)
+    assert(middle)
+    assert(has_order(h, [2, 3, 1, 4, 5]))
+    let last = history_move(mut h, 2, 4)
+    assert(last)
+    assert(has_order(h, [2, 3, 4, 5, 1]))
+    let first_undo = history_undo(mut h)
+    let second_undo = history_undo(mut h)
+    assert(first_undo && second_undo)
+    assert(has_order(h, [1, 2, 3, 4, 5]))
+}
+
+test "replacing a page can be undone and redone" {
+    let h = example_pages()
+    assert(!history_replace(mut h, 5, 9) && !history_replace(mut h, 1, 2))
+    assert(history_replace(mut h, 4, 9) && history_replace(mut h, 0, 8) && history_replace(mut h, 0, 7))
+    assert(has_order(h, [7, 2, 3, 4, 9]))
+    assert(history_undo(mut h) && has_order(h, [8, 2, 3, 4, 9]))
+    assert(history_undo(mut h) && history_undo(mut h) && has_order(h, [1, 2, 3, 4, 5]))
+    assert(history_redo(mut h) && has_order(h, [1, 2, 3, 4, 9]) && has_focus(mut h, 4, 4))
+}
+
+test "rejected edits keep the order and redo" {
+    let h = example_pages()
+    let deleted = history_delete(mut h, 4)
+    let undone = history_undo(mut h)
+    assert(deleted && undone)
+    let same = history_move(mut h, 2, 2)
+    let bad_from = history_move(mut h, 5, 0)
+    let bad_to = history_move(mut h, 0, 5)
+    let bad_delete = history_delete(mut h, 5)
+    let bad_duplicate = history_duplicate(mut h, std.u64.MAX)
+    assert(!same && !bad_from && !bad_to && !bad_delete && !bad_duplicate)
+    assert(has_order(h, [1, 2, 3, 4, 5]))
+    let nothing = history_undo(mut h)
+    assert(!nothing)
+    let redone = history_redo(mut h)
+    assert(redone)
+    assert(has_order(h, [1, 2, 3, 4]))
+}
+
+test "moving a page past its own copy is not an action" {
+    let h = history_new([3, 3, 4])
+    let swapped = history_move(mut h, 0, 1)
+    let undone = history_undo(mut h)
+    assert(!swapped && !undone)
+    let moved = history_move(mut h, 0, 2)
+    assert(moved)
+    assert(has_order(h, [3, 4, 3]))
+}
+
+test "new edit clears redo" {
+    let h = example_pages()
+    let deleted = history_delete(mut h, 0)
+    let undone = history_undo(mut h)
+    let duplicated = history_duplicate(mut h, 4)
+    assert(deleted && undone && duplicated)
+    let redone = history_redo(mut h)
+    assert(!redone)
+    assert(has_order(h, [1, 2, 3, 4, 5, 5]))
+}
+
+test "last page can be deleted and restored" {
+    let h = history_new([7])
+    let deleted = history_delete(mut h, 0)
+    assert(deleted)
+    assert(history_order(h).len() == 0)
+    let missing = history_delete(mut h, 0)
+    let absent = history_duplicate(mut h, 0)
+    assert(!missing && !absent)
+    let undone = history_undo(mut h)
+    assert(undone)
+    assert(has_order(h, [7]))
+}
+
+test "undo and redo a deletion after a move" {
+    let h = example_pages()
+    let moved = history_move(mut h, 4, 0)
+    let deleted = history_delete(mut h, 1)
+    assert(moved && deleted)
+    let restore = history_undo(mut h)
+    assert(restore && has_order(h, [5, 1, 2, 3, 4]))
+    let original = history_undo(mut h)
+    assert(original && has_order(h, [1, 2, 3, 4, 5]))
+    let first = history_redo(mut h)
+    let second = history_redo(mut h)
+    let extra = history_redo(mut h)
+    assert(first && second && !extra)
+    assert(has_order(h, [5, 2, 3, 4]))
+}
+
+test "undo is bounded to the newest actions" {
+    let h = history_new([7])
+    for i in 0..MAX_ACTIONS + 1 {
+        let duplicated = history_duplicate(mut h, i)
+        assert(duplicated)
+    }
+    for i in 0..MAX_ACTIONS {
+        let undone = history_undo(mut h)
+        assert(undone)
+        assert(history_order(h).len() == MAX_ACTIONS + 1 - i)
+    }
+    let extra = history_undo(mut h)
+    assert(!extra)
+    assert(has_order(h, [7, 7]))
+    for i in 0..MAX_ACTIONS {
+        let redone = history_redo(mut h)
+        assert(redone)
+        assert(history_order(h).len() == 3 + i)
+    }
+    let beyond = history_redo(mut h)
+    assert(!beyond)
+}
+
+test "layout changes interleave with page edits" {
+    let h = example_pages()
+    let moved = history_move(mut h, 4, 0)
+    let paired = history_layout(mut h, [5, 1, 3], "--per-sheet 2")
+    assert(moved && paired && has_order(h, [5, 1, 3]) && h.photo_options == "--per-sheet 2")
+    let deleted = history_delete(mut h, 1)
+    let gray = history_layout(mut h, [5, 3, 3, 4], "--grayscale")
+    assert(deleted && gray && has_order(h, [5, 3, 3, 4]) && h.photo_options == "--grayscale")
+    let undo_gray = history_undo(mut h)
+    assert(undo_gray && has_order(h, [5, 3]) && h.photo_options == "--per-sheet 2")
+    let undo_delete = history_undo(mut h)
+    assert(undo_delete && has_order(h, [5, 1, 3]) && h.photo_options == "--per-sheet 2")
+    let undo_pair = history_undo(mut h)
+    assert(undo_pair && has_order(h, [5, 1, 2, 3, 4]) && h.photo_options == "")
+    let undo_move = history_undo(mut h)
+    assert(undo_move && has_order(h, [1, 2, 3, 4, 5]) && !can_undo(h))
+    let redo_move = history_redo(mut h)
+    let redo_pair = history_redo(mut h)
+    assert(redo_move && redo_pair && has_order(h, [5, 1, 3]) && h.photo_options == "--per-sheet 2")
+    let redo_delete = history_redo(mut h)
+    let redo_gray = history_redo(mut h)
+    assert(redo_delete && redo_gray && has_order(h, [5, 3, 3, 4]) && h.photo_options == "--grayscale")
+    assert(!can_redo(h))
+}
+
+test "unchanged layout keeps redo and a new layout clears it" {
+    let h = example_pages()
+    let deleted = history_delete(mut h, 0)
+    let undone = history_undo(mut h)
+    let same = history_layout(mut h, [9], "")
+    assert(deleted && undone && !same)
+    assert(has_order(h, [1, 2, 3, 4, 5]) && can_redo(h) && !can_undo(h))
+    let changed = history_layout(mut h, [1, 2, 3, 4, 5], "--grayscale")
+    assert(changed && !can_redo(h))
+    let restored = history_undo(mut h)
+    let duplicated = history_duplicate(mut h, 4)
+    assert(restored && duplicated && !can_redo(h) && h.photo_options == "")
+}
+
+test "layout changes and page edits share one bound" {
+    let h = history_new([7])
+    for i in 0..MAX_ACTIONS {
+        let changed = history_layout(mut h, [i], "option $i")
+        assert(changed)
+    }
+    let duplicated = history_duplicate(mut h, 0)
+    assert(duplicated)
+    let undone: u64 = 0
+    while history_undo(mut h) { undone += 1 }
+    assert(undone == MAX_ACTIONS)
+    assert(has_order(h, [0]) && h.photo_options == "option 0")
+    let redone: u64 = 0
+    while history_redo(mut h) { redone += 1 }
+    assert(redone == MAX_ACTIONS)
+    assert(has_order(h, [99, 99]) && h.photo_options == "option 99")
+}
+
+pub fn history_count(h: History) -> u64 { h.pages.len() }
+
+pub fn can_undo(h: History) -> bool { !h.done.is_empty() }
+
+pub fn can_redo(h: History) -> bool { !h.undone.is_empty() }

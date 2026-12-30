@@ -1,0 +1,145 @@
+namespace bloodypdf
+
+/// Decoded sample counts to embed for one placed image.
+@derive(Copy)
+pub struct SampleSize {
+    width: u32
+    height: u32
+}
+
+/// Bounds oriented source samples by the placed size at `dpi` and by `max_edge`.
+/// Both axes share the smallest ratio, so stretching affects placement only.
+/// Returns None for a zero source, a zero option or an unusable placed size.
+pub fn sample_size(w: u32, h: u32, width_pt: f64, height_pt: f64, dpi: Option<u32>, max_edge: Option<u32>) -> Option<SampleSize> {
+    if (w == 0 || h == 0) { return .None }
+    if (!is_length(width_pt) || !is_length(height_pt)) { return .None }
+    // Keep the ratio as a fraction so sample counts are rounded only once.
+    let num: f64 = 1.0
+    let den: f64 = 1.0
+    if max_edge is .Some(edge) {
+        if (edge == 0) { return .None }
+        let long = if w > h { w } else { h }
+        if (edge < long) {
+            num = edge.to_f64()
+            den = long.to_f64()
+        }
+    }
+    if dpi is .Some(density) {
+        if (density == 0) { return .None }
+        let across = width_pt * density.to_f64()
+        let across_den = 72.0 * w.to_f64()
+        if (across / across_den < num / den) {
+            num = across
+            den = across_den
+        }
+        let down = height_pt * density.to_f64()
+        let down_den = 72.0 * h.to_f64()
+        if (down / down_den < num / den) {
+            num = down
+            den = down_den
+        }
+    }
+    .Some(SampleSize { width: scale_side(w, num, den), height: scale_side(h, num, den) })
+}
+
+/// Subtracting infinity from itself gives NaN, which cannot equal zero.
+priv fn is_length(points: f64) -> bool {
+    points > 0.0 && points - points == 0.0
+}
+
+/// Rounds ties upward. A side keeps at least one sample and never grows.
+priv fn scale_side(side: u32, num: f64, den: f64) -> u32 {
+    let scaled = side.to_f64() * num / den
+    if (scaled >= side.to_f64()) { return side }
+    if (scaled < 1.0) { return 1 }
+    (scaled + 0.5).to_u64().to_u32()
+}
+
+/// Replaces RGB with rounded integer BT.601 luma. Alpha is unchanged.
+/// A buffer that is not whole RGBA pixels is left untouched.
+pub fn grayscale_rgba(mut pixels: [u8]) {
+    if (pixels.len() % 4 != 0) { return }
+    for p in 0..pixels.len() / 4 {
+        let at = p * 4
+        let red = pixels[at].to_u64() * 299
+        let green = pixels[at + 1].to_u64() * 587
+        let blue = pixels[at + 2].to_u64() * 114
+        let luma = ((red + green + blue + 500) / 1000).to_u8()
+        pixels[at] = luma
+        pixels[at + 1] = luma
+        pixels[at + 2] = luma
+    }
+}
+
+priv fn is_size(size: Option<SampleSize>, width: u32, height: u32) -> bool {
+    let .Some(found) = size else { return false }
+    found.width == width && found.height == height
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0..a.len() {
+        if (a[i] != b[i]) { return false }
+    }
+    true
+}
+
+test "example j photo is bounded by dpi" {
+    assert(is_size(sample_size(600, 600, 144.0, 144.0, .Some(150), .None), 300, 300))
+}
+
+test "small source is never upscaled" {
+    assert(is_size(sample_size(120, 120, 144.0, 144.0, .Some(150), .None), 120, 120))
+    assert(is_size(sample_size(120, 120, 144.0, 144.0, .Some(150), .Some(600)), 120, 120))
+}
+
+test "unset options keep the source size" {
+    assert(is_size(sample_size(600, 400, 144.0, 96.0, .None, .None), 600, 400))
+}
+
+test "long edge cap applies in either orientation" {
+    assert(is_size(sample_size(1200, 800, 144.0, 96.0, .None, .Some(600)), 600, 400))
+    assert(is_size(sample_size(800, 1200, 96.0, 144.0, .None, .Some(600)), 400, 600))
+}
+
+test "smallest combined limit wins once" {
+    assert(is_size(sample_size(600, 600, 144.0, 144.0, .Some(150), .Some(200)), 200, 200))
+    assert(is_size(sample_size(600, 600, 144.0, 144.0, .Some(150), .Some(400)), 300, 300))
+}
+
+test "stretched placement scales both axes equally" {
+    assert(is_size(sample_size(600, 600, 144.0, 72.0, .Some(150), .None), 150, 150))
+    assert(is_size(sample_size(600, 600, 72.0, 144.0, .Some(150), .None), 150, 150))
+}
+
+test "sample counts round ties upward and stay positive" {
+    assert(is_size(sample_size(4, 3, 72.0, 54.0, .None, .Some(2)), 2, 2))
+    assert(is_size(sample_size(1000, 1, 72.0, 72.0, .None, .Some(10)), 10, 1))
+}
+
+test "invalid sample inputs are rejected" {
+    assert(sample_size(0, 600, 144.0, 144.0, .None, .None) is .None)
+    assert(sample_size(600, 0, 144.0, 144.0, .None, .None) is .None)
+    assert(sample_size(600, 600, 0.0, 144.0, .None, .None) is .None)
+    assert(sample_size(600, 600, 144.0, -1.0, .None, .None) is .None)
+    assert(sample_size(600, 600, 144.0, 144.0, .Some(0), .None) is .None)
+    assert(sample_size(600, 600, 144.0, 144.0, .None, .Some(0)) is .None)
+}
+
+test "grayscale equalizes color and keeps alpha" {
+    let pixels: Vec<u8> = [
+        255, 0, 0, 0, 0, 255, 0, 1, 0, 0, 255, 128, 255, 255, 255, 254, 37, 37, 37, 255,
+    ]
+    let expected: Vec<u8> = [
+        76, 76, 76, 0, 150, 150, 150, 1, 29, 29, 29, 128, 255, 255, 255, 254, 37, 37, 37, 255,
+    ]
+    grayscale_rgba(mut pixels)
+    assert(same_bytes(pixels, expected))
+}
+
+test "grayscale leaves an incomplete buffer untouched" {
+    let pixels: Vec<u8> = [255, 0, 0, 128, 9]
+    let expected: Vec<u8> = [255, 0, 0, 128, 9]
+    grayscale_rgba(mut pixels)
+    assert(same_bytes(pixels, expected))
+}

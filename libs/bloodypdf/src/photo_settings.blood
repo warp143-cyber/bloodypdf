@@ -1,0 +1,379 @@
+namespace bloodypdf
+
+@derive(Copy)
+pub enum PhotoPreset {
+    Auto
+    Lossless
+    Lossy
+}
+
+/// Placement affects new photo pages only. Turns precede pixel cropping.
+/// Source DPI sets the original physical size. Output DPI bounds samples.
+pub struct PhotoSettings {
+    pub layout: Option<LayoutOptions> = .None
+    pub per_sheet: u32 = 1
+    pub dpi: Option<u32> = .None
+    pub preset: PhotoPreset = .Auto
+    pub grayscale: bool = false
+    pub turns: u32 = 0
+    pub crop: Option<CropRect> = .None
+    pub source_dpi: u32 = 72
+}
+
+/// Cautions for the selected settings, available before and after export.
+/// They describe the chosen preset only, never an automatic quality retry.
+pub fn photo_warnings(settings: PhotoSettings) -> Vec<str> {
+    if settings.preset is .Lossy { return ["Detail may be lost"] }
+    []
+}
+
+priv fn uses_photo_sheet(settings: PhotoSettings) -> bool {
+    settings.layout.is_some() || settings.per_sheet == 2 || settings.dpi.is_some() ||
+        settings.grayscale || settings.turns != 0 || settings.crop.is_some() ||
+        settings.source_dpi != 72 || !(settings.preset is .Auto)
+}
+
+priv fn physical_size(photo: image.Image, dpi: u32) -> LayoutSize {
+    LayoutSize {
+        width: photo.w.to_f64() * 72.0 / dpi.to_f64(),
+        height: photo.h.to_f64() * 72.0 / dpi.to_f64()
+    }
+}
+
+/// Pin the longer edge exactly. Scaling it back by the ratio can round above the PDF limit.
+priv fn native_sheet(size: LayoutSize) -> LayoutSize {
+    let longer = greater_of(size.width, size.height)
+    if longer <= MAX_SHEET_EDGE { return size }
+    let ratio = MAX_SHEET_EDGE / longer
+    LayoutSize {
+        width: if size.width == longer { MAX_SHEET_EDGE } else { size.width * ratio },
+        height: if size.height == longer { MAX_SHEET_EDGE } else { size.height * ratio }
+    }
+}
+
+priv fn placement_for(photo: image.Image, settings: PhotoSettings, right: Option<LayoutSize>) -> Option<PairPlacement> {
+    let size = physical_size(photo, settings.source_dpi)
+    if settings.per_sheet == 2 {
+        return place_pair(size, right, settings.layout ?? LayoutOptions {})
+    }
+    let native = native_sheet(size)
+    let bounds = LayoutOptions {
+        paper: .Custom { width: native.width, height: native.height }, orientation: .Declared
+    }
+    let first = place_photo(size, settings.layout ?? bounds) ?? return .None
+    .Some(PairPlacement { left: first, right: .None })
+}
+
+/// Preserve the original codestream when only the placement changes.
+/// Consumes the pixels of `photo`, so callers must not read them afterwards.
+priv fn embed_photo(source: Source, mut photo: image.Image, placement: PhotoPlacement, adjust: PhotoAdjust) -> Option<SheetPhoto> {
+    let kept = original_jpeg(source.bytes.view_of(), photo, placement, adjust)
+    if kept.is_some() {
+        photo.pixels = []
+        return kept
+    }
+    sheet_photo_owned(mut photo, placement, adjust)
+}
+
+/// Returns the untouched JPEG with its stored size and EXIF orientation.
+/// `photo` is the upright decoded photo. Returns .None when pixels must change.
+/// Any crop still set counts as a change. `without_full_crop` drops the others.
+priv fn original_jpeg(data: [u8], photo: image.Image, placement: PhotoPlacement, adjust: PhotoAdjust) -> Option<SheetPhoto> {
+    if !is_jpeg(data) || adjust.quality.is_some() { return .None }
+    if adjust.turns != 0 || adjust.crop.is_some() { return .None }
+    let size = sample_size(photo.w, photo.h, placement.image.width, placement.image.height, adjust.dpi, adjust.max_edge) ?? return .None
+    if size.width != photo.w || size.height != photo.h { return .None }
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let header = image.probe(data, caps) ?? return .None
+    if header.channels != 1 && header.channels != 3 { return .None }
+    // A one-channel JPEG is already gray.
+    if adjust.grayscale && header.channels != 1 { return .None }
+    let orientation = jpeg_orientation(data)
+    let sideways = orientation >= 5
+    let copy = std.bytes.Bytes.with_capacity(data.len())
+    copy.push_bytes(data)
+    .Some(SheetPhoto {
+        bytes: copy.into_vec(),
+        width: if sideways { photo.h } else { photo.w },
+        height: if sideways { photo.w } else { photo.h },
+        jpeg: true,
+        orientation: orientation,
+        gray: header.channels == 1
+    })
+}
+
+/// Lossless never encodes. Auto recompresses JPEG sources only.
+priv fn encode_quality(jpeg: bool, preset: PhotoPreset, quality: Option<u32>) -> Option<u32> {
+    if preset is .Lossless { return .None }
+    if jpeg || preset is .Lossy { return quality }
+    .None
+}
+
+priv fn adjust_for(source: Source, settings: PhotoSettings, quality: Option<u32>, edge: Option<u32>) -> PhotoAdjust {
+    PhotoAdjust {
+        turns: settings.turns, crop: settings.crop, grayscale: settings.grayscale,
+        dpi: settings.dpi, max_edge: edge,
+        quality: encode_quality(source.converted_photo || is_jpeg(source.bytes.view_of()), settings.preset, quality)
+    }
+}
+
+priv fn decode_photo(data: [u8]) -> Option<image.Image> {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let photo = image.decode(data, caps) ?? return .None
+    .Some(photo)
+}
+
+/// Whether EXIF orientation and turns together swap width and height.
+priv fn swaps_sides(orientation: u32, turns: u32) -> bool {
+    (orientation_turns(orientation) + turns) % 2 == 1
+}
+
+/// Checks the crop against the decoded size after EXIF orientation and turns.
+priv fn crop_outside(w: u32, h: u32, orientation: u32, adjust: PhotoAdjust) -> bool {
+    let .Some(area) = adjust.crop else { return false }
+    if adjust.turns > 3 { return false }
+    if swaps_sides(orientation, adjust.turns) { return !crop_fits(area, h, w) }
+    !crop_fits(area, w, h)
+}
+
+/// Drops a crop that keeps the whole upright, turned photo. Other settings stay.
+/// `w` and `h` are the decoded size, so call this before `turned_photo` crops.
+priv fn without_full_crop(w: u32, h: u32, orientation: u32, adjust: PhotoAdjust) -> PhotoAdjust {
+    if adjust.turns > 3 { return adjust }
+    let sideways = swaps_sides(orientation, adjust.turns)
+    let visible_w = if sideways { h } else { w }
+    let visible_h = if sideways { w } else { h }
+    let out = adjust
+    if keeps_whole_image(adjust.crop, visible_w, visible_h) { out.crop = .None }
+    out
+}
+
+/// Finishes a decoded photo without decoding it again.
+priv fn turned_photo(mut source: image.Image, orientation: u32, adjust: PhotoAdjust) -> Option<image.Image> {
+    if adjust.turns > 3 { return .None }
+    upright_photo(mut source, orientation, adjust.turns, adjust.crop)
+}
+
+/// A layout run consumes at most two consecutive photos. PDFs terminate a pair.
+priv fn render_sheet(sources: [Source], a: u64, b: Option<u64>, settings: PhotoSettings,
+                      quality: Option<u32>, edge: Option<u32>) -> Result {
+    let first = adjust_for(sources[a], settings, quality, edge)
+    let left_turn = jpeg_orientation(sources[a].bytes.view_of())
+    let left_raw = decode_photo(sources[a].bytes.view_of()) ?? return invalid(sources[a].name, "decode_failed")
+    if crop_outside(left_raw.w, left_raw.h, left_turn, first) { return invalid(sources[a].name, "invalid_crop") }
+    first = without_full_crop(left_raw.w, left_raw.h, left_turn, first)
+    let left = turned_photo(mut left_raw, left_turn, first) ?? return invalid(sources[a].name, "decode_failed")
+    let right: Option<SheetPhoto> = .None
+    let pair: Option<PairPlacement> = .None
+    if b is .Some(index) {
+        let second = adjust_for(sources[index], settings, quality, edge)
+        let turn = jpeg_orientation(sources[index].bytes.view_of())
+        let raw = decode_photo(sources[index].bytes.view_of()) ?? return invalid(sources[index].name, "decode_failed")
+        if crop_outside(raw.w, raw.h, turn, second) { return invalid(sources[index].name, "invalid_crop") }
+        second = without_full_crop(raw.w, raw.h, turn, second)
+        let photo = turned_photo(mut raw, turn, second) ?? return invalid(sources[index].name, "decode_failed")
+        let size = physical_size(photo, settings.source_dpi)
+        let both = placement_for(left, settings, .Some(size)) ?? return invalid(sources[a].name, "invalid_layout")
+        let slot = both.right ?? return invalid(sources[index].name, "invalid_layout")
+        right = embed_photo(sources[index], mut photo, slot, second)
+        if right is .None { return invalid(sources[index].name, "decode_failed") }
+        pair = .Some(both)
+    } else {
+        pair = placement_for(left, settings, .None)
+    }
+    let positions = pair ?? return invalid(sources[a].name, "invalid_layout")
+    let image_data = embed_photo(sources[a], mut left, positions.left, first) ?? return invalid(sources[a].name, "decode_failed")
+    let bytes = sheet_pdf(image_data, right, positions) ?? return invalid(sources[a].name, "invalid_layout")
+    .Ready { bytes, page_count: 1, limit_bytes: .None, warnings: photo_warnings(settings) }
+}
+
+/// An 8 by 8 mid-gray baseline JPEG with one component.
+priv fn settings_test_gray_jpeg() -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00]
+    for _ in 0..64 { out.push(1) }
+    let frame: Vec<u8> = [0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]
+    for i in 0..frame.len() { out.push(frame[i]) }
+    // One DC table and one AC table, each with a single one-bit code for zero.
+    let tables: Vec<u8> = [0x00, 0x10]
+    for i in 0..tables.len() {
+        let head: Vec<u8> = [0xFF, 0xC4, 0x00, 0x14, tables[i], 0x01]
+        for j in 0..head.len() { out.push(head[j]) }
+        for _ in 0..16 { out.push(0) }
+    }
+    let scan: Vec<u8> = [0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x3F, 0xFF, 0xD9]
+    for i in 0..scan.len() { out.push(scan[i]) }
+    out
+}
+
+test "oversized native pages have an exact longest edge" {
+    let wide = native_sheet(LayoutSize { width: 23000.0, height: 23.0 })
+    let tall = native_sheet(LayoutSize { width: 23.0, height: 23000.0 })
+    let square = native_sheet(LayoutSize { width: 23000.0, height: 23000.0 })
+    let near = native_sheet(LayoutSize { width: 23000.0, height: 22999.0 })
+    assert(is_sheet(wide) && is_sheet(tall) && is_sheet(square) && is_sheet(near))
+    assert(wide.width == 14400.0 && tall.height == 14400.0)
+    assert(wide.height > 14.399999 && wide.height < 14.400001)
+    assert(tall.width == wide.height)
+    assert(square.width == 14400.0 && square.height == 14400.0)
+    assert(near.width == 14400.0 && near.height < 14400.0)
+    let limit = native_sheet(LayoutSize { width: 14400.0, height: 23.0 })
+    assert(limit.width == 14400.0 && limit.height == 23.0)
+}
+
+test "A90 turned JPEG keeps its bytes, stored size and orientation" {
+    let data = samples_test_turned_jpeg()
+    let .Some(photo) = adjust_photo(data, PhotoAdjust {}) else {
+        assert(false)
+        return
+    }
+    assert(photo.w == 8 && photo.h == 16)
+    let placement = samples_test_placement(72.0, 144.0)
+    let .Some(kept) = original_jpeg(data, photo, placement, PhotoAdjust { max_edge: .Some(16) }) else {
+        assert(false)
+        return
+    }
+    assert(kept.bytes == data)
+    assert(kept.jpeg && !kept.gray)
+    assert(kept.width == 16 && kept.height == 8)
+    assert(kept.orientation == 6)
+}
+
+test "gray JPEG keeps its bytes and is marked gray" {
+    let data = settings_test_gray_jpeg()
+    let .Some(photo) = decode_photo(data) else {
+        assert(false)
+        return
+    }
+    let .Some(kept) = original_jpeg(data, photo, samples_test_placement(72.0, 72.0), PhotoAdjust {}) else {
+        assert(false)
+        return
+    }
+    assert(kept.bytes == data)
+    assert(kept.jpeg && kept.gray)
+    assert(kept.width == 8 && kept.height == 8 && kept.orientation == 1)
+}
+
+test "pixel changes never reuse the original JPEG" {
+    let data = sample_jpeg(16, 8)
+    let photo = samples_test_solid(16, 8, 255)
+    let placement = samples_test_placement(144.0, 72.0)
+    let area = CropRect { x: 0, y: 0, width: 16, height: 8 }
+    let changes: Vec<PhotoAdjust> = [
+        PhotoAdjust { quality: .Some(85) },
+        PhotoAdjust { grayscale: true },
+        PhotoAdjust { turns: 2 },
+        PhotoAdjust { crop: .Some(area) },
+        PhotoAdjust { max_edge: .Some(8) },
+        PhotoAdjust { dpi: .Some(4) },
+    ]
+    for i in 0..changes.len() {
+        assert(original_jpeg(data, photo, placement, changes[i]) is .None)
+    }
+    assert(original_jpeg(data, photo, placement, PhotoAdjust {}).is_some())
+    assert(original_jpeg(photo.pixels, photo, placement, PhotoAdjust {}) is .None)
+}
+
+test "grayscale keeps a gray JPEG unless other pixels change" {
+    let data = settings_test_gray_jpeg()
+    let photo = samples_test_solid(8, 8, 128)
+    let placement = samples_test_placement(72.0, 72.0)
+    let .Some(kept) = original_jpeg(data, photo, placement, PhotoAdjust { grayscale: true }) else {
+        assert(false)
+        return
+    }
+    assert(kept.bytes == data)
+    assert(kept.jpeg && kept.gray)
+    let changes: Vec<PhotoAdjust> = [
+        PhotoAdjust { grayscale: true, quality: .Some(85) },
+        PhotoAdjust { grayscale: true, turns: 1 },
+        PhotoAdjust { grayscale: true, max_edge: .Some(4) },
+    ]
+    for i in 0..changes.len() {
+        assert(original_jpeg(data, photo, placement, changes[i]) is .None)
+    }
+}
+
+test "only a full crop of the upright turned photo is dropped" {
+    let wide = CropRect { x: 0, y: 0, width: 16, height: 8 }
+    let tall = CropRect { x: 0, y: 0, width: 8, height: 16 }
+    let corner = CropRect { x: 0, y: 0, width: 8, height: 8 }
+    let shifted = CropRect { x: 1, y: 0, width: 15, height: 8 }
+    assert(without_full_crop(16, 8, 1, PhotoAdjust { crop: .Some(wide) }).crop is .None)
+    assert(without_full_crop(16, 8, 6, PhotoAdjust { crop: .Some(tall) }).crop is .None)
+    assert(without_full_crop(16, 8, 1, PhotoAdjust { crop: .Some(tall) }).crop.is_some())
+    assert(without_full_crop(16, 8, 1, PhotoAdjust { crop: .Some(corner) }).crop.is_some())
+    assert(without_full_crop(16, 8, 1, PhotoAdjust { crop: .Some(shifted) }).crop.is_some())
+    let turned = without_full_crop(16, 8, 1, PhotoAdjust { turns: 1, crop: .Some(tall), quality: .Some(85) })
+    assert(turned.crop is .None)
+    assert(turned.turns == 1 && (turned.quality ?? 0) == 85)
+}
+
+/// Renders one copy of a photo, or two side by side. Empty when refused.
+priv fn settings_test_render(data: Vec<u8>, paired: bool, settings: PhotoSettings) -> Vec<u8> {
+    let sources: Vec<Source> = Vec.new()
+    for _ in 0..2 { sources.push(Source { name: "photo.jpg", bytes: data.slice(0, data.len()) }) }
+    let second: Option<u64> = .None
+    if paired { second = .Some(1) }
+    let .Ready { bytes, .. } = render_sheet(sources.view_of(), 0, second, settings, .None, .None) else { return [] }
+    bytes.slice(0, bytes.len())
+}
+
+test "full crop renders like no crop on both sides of a sheet" {
+    let data = samples_test_turned_jpeg()
+    let full = CropRect { x: 0, y: 0, width: 8, height: 16 }
+    let corner = CropRect { x: 0, y: 0, width: 8, height: 8 }
+    let single = settings_test_render(data, false, PhotoSettings {})
+    assert(single.len() > 0)
+    assert(settings_test_render(data, false, PhotoSettings { crop: .Some(full) }) == single)
+    let part = settings_test_render(data, false, PhotoSettings { crop: .Some(corner) })
+    assert(part.len() > 0 && part != single)
+    let pair = settings_test_render(data, true, PhotoSettings { per_sheet: 2 })
+    assert(pair.len() > 0)
+    assert(settings_test_render(data, true, PhotoSettings { per_sheet: 2, crop: .Some(full) }) == pair)
+}
+
+test "crop is checked against the upright turned size" {
+    let wide = PhotoAdjust { crop: .Some(CropRect { x: 0, y: 0, width: 16, height: 8 }) }
+    assert(!crop_outside(16, 8, 1, wide))
+    assert(crop_outside(16, 8, 6, wide))
+    wide.turns = 1
+    assert(crop_outside(16, 8, 1, wide))
+    assert(!crop_outside(16, 8, 6, wide))
+    assert(!crop_outside(16, 8, 6, PhotoAdjust {}))
+}
+
+test "large and empty crops are outside without overflow" {
+    let bad: Vec<CropRect> = [
+        CropRect { x: 4294967295, y: 0, width: 4294967295, height: 1 },
+        CropRect { x: 0, y: 4294967295, width: 1, height: 4294967295 },
+        CropRect { x: 0, y: 0, width: 4294967295, height: 4294967295 },
+        CropRect { x: 0, y: 0, width: 0, height: 1 },
+    ]
+    for i in 0..bad.len() {
+        assert(crop_outside(16, 8, 1, PhotoAdjust { crop: .Some(bad[i]) }))
+    }
+}
+
+test "broken photos fail to decode before the crop check" {
+    assert(decode_photo([]) is .None)
+    assert(decode_photo([0xFF, 0xD8, 0xFF]) is .None)
+}
+
+test "only the lossy preset warns about detail" {
+    assert(photo_warnings(PhotoSettings {}).len() == 0)
+    assert(photo_warnings(PhotoSettings { preset: .Auto }).len() == 0)
+    assert(photo_warnings(PhotoSettings { preset: .Lossless }).len() == 0)
+    // Other pixel changes add no caution of their own.
+    assert(photo_warnings(PhotoSettings { grayscale: true, dpi: .Some(150) }).len() == 0)
+    let lossy = photo_warnings(PhotoSettings { preset: .Lossy })
+    assert(lossy.len() == 1)
+    assert(lossy[0] == "Detail may be lost")
+}
+
+test "lossless never receives an encoding quality" {
+    assert(encode_quality(true, .Lossless, .Some(85)) is .None)
+    assert(encode_quality(false, .Lossless, .Some(85)) is .None)
+    assert((encode_quality(true, .Auto, .Some(85)) ?? 0) == 85)
+    assert(encode_quality(false, .Auto, .Some(85)) is .None)
+    assert((encode_quality(false, .Lossy, .Some(85)) ?? 0) == 85)
+}

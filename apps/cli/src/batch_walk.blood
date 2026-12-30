@@ -1,0 +1,152 @@
+namespace cli
+
+/// Folder levels allowed below an explicit directory, which is level zero.
+priv fn batch_max_depth() -> u64 { return 32 }
+
+priv fn batch_max_jobs() -> u64 { return 10000 }
+
+/// Counts every listed entry across all folders, including skipped ones.
+priv fn batch_max_entries() -> u64 { return 50000 }
+
+/// Expands the inputs in command-line order, folders depth-first by name.
+/// Leave already discovered paths available for error-channel alias checks on failure.
+/// A bad individual file becomes an item with a `problem` instead.
+priv fn discover_batch(spec: BatchSpec, mut items: Vec<BatchItem>) -> bool needs { std.sys.Fs } {
+    let seen: u64 = 0
+    for i in 0..spec.base.inputs.len() {
+        let added = if is_batch_folder(spec.base.inputs[i].name) {
+            add_batch_folder(mut items, mut seen, spec.base.inputs[i].name, 0, spec.recursive)
+        } else {
+            add_batch_item(mut items, inspect_batch_file(spec.base.inputs[i].name))
+        }
+        if !added { return false }
+    }
+    !items.is_empty()
+}
+
+/// A symlink to a directory is not a folder because `stat` does not follow links.
+priv fn is_batch_folder(name: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(name) else { return false }
+    return st.kind is .Dir
+}
+
+/// Describes one file. Anything that is not a regular file gets a problem.
+priv fn inspect_batch_file(name: str) -> BatchItem needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(name) else {
+        return rejected_batch_item(name, "file_missing")
+    }
+    if st.kind is .Symlink { return rejected_batch_item(name, "symlink_input") }
+    if st.kind is .File { return BatchItem { name: name.clone(), size: st.len } }
+    return rejected_batch_item(name, "file_missing")
+}
+
+priv fn rejected_batch_item(name: str, reason: str) -> BatchItem {
+    return BatchItem { name: name.clone(), problem: .Some(reason.clone()) }
+}
+
+/// Returns false when the whole discovery must be abandoned.
+/// `list_lossless` already sorts entries by name.
+priv fn add_batch_folder(
+    mut items: Vec<BatchItem>,
+    mut seen: u64,
+    dir: str,
+    depth: u64,
+    recursive: bool,
+) -> bool needs { std.sys.Fs } {
+    if depth > batch_max_depth() { return false }
+    let .Ok(listing) = try std.sys.Fs.list_lossless(dir) else { return false }
+    if !listing.invalid.is_empty() { return false }
+    if !count_batch_entries(mut seen, listing.entries.len()) { return false }
+
+    for i in 0..listing.entries.len() {
+        let path = std.path.join_in(std.path.host_flavor(), dir, listing.entries[i].name)
+        if listing.entries[i].kind is .Dir {
+            if recursive && !add_batch_folder(mut items, mut seen, path, depth + 1, recursive) {
+                return false
+            }
+        } else if listing.entries[i].kind is .File && is_batch_type(listing.entries[i].name) {
+            if !add_batch_item(mut items, inspect_batch_file(path)) { return false }
+        }
+    }
+    return true
+}
+
+/// Returns false when the item would exceed the job limit.
+priv fn add_batch_item(mut items: Vec<BatchItem>, move item: BatchItem) -> bool {
+    if items.len() >= batch_max_jobs() { return false }
+    items.push(item)
+    return true
+}
+
+/// Returns false when the new entries would exceed the total entry limit.
+priv fn count_batch_entries(mut seen: u64, found: u64) -> bool {
+    if found > batch_max_entries() - seen { return false }
+    seen += found
+    return true
+}
+
+priv fn is_batch_type(name: str) -> bool {
+    return has_batch_suffix(name, ".pdf")
+        || has_batch_suffix(name, ".jpg")
+        || has_batch_suffix(name, ".jpeg")
+        || has_batch_suffix(name, ".png")
+        || has_batch_suffix(name, ".webp")
+        || has_batch_suffix(name, ".heic")
+        || has_batch_suffix(name, ".heif")
+}
+
+/// Ignores ASCII case. `suffix` must be lowercase.
+/// Comparing bytes avoids slicing inside a multibyte character.
+priv fn has_batch_suffix(name: str, suffix: str) -> bool {
+    if name.len() < suffix.len() { return false }
+    let start = name.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if batch_lower_byte(name.byte(start + i)) != suffix.byte(i) { return false }
+    }
+    return true
+}
+
+priv fn batch_lower_byte(value: u8) -> u8 {
+    if value >= 65 && value <= 90 { return value + 32 }
+    return value
+}
+
+test "batch types match every extension without case" {
+    assert(is_batch_type("a.pdf") && is_batch_type("a.PDF"))
+    assert(is_batch_type("a.jpg") && is_batch_type("a.JpEg"))
+    assert(is_batch_type("a.png") && is_batch_type("a.WebP"))
+    assert(is_batch_type("a.HEIC") && is_batch_type("a.heif"))
+    assert(is_batch_type(".hidden.pdf") && is_batch_type("été 日本.PDF"))
+}
+
+test "batch types reject other names" {
+    assert(!is_batch_type("") && !is_batch_type("pdf") && !is_batch_type("apdf"))
+    assert(!is_batch_type("a.pdf.txt") && !is_batch_type("a.pdf ") && !is_batch_type("a.gif"))
+    assert(!is_batch_type("日本") && !is_batch_type("a.pdé"))
+}
+
+test "batch entry limit covers all folders together" {
+    let seen: u64 = 0
+    assert(count_batch_entries(mut seen, 49999))
+    assert(count_batch_entries(mut seen, 1))
+    assert(count_batch_entries(mut seen, 0))
+    assert(!count_batch_entries(mut seen, 1))
+    assert(seen == 50000)
+    let fresh: u64 = 0
+    assert(!count_batch_entries(mut fresh, 50001) && fresh == 0)
+}
+
+test "batch job limit includes rejected items" {
+    let items: Vec<BatchItem> = []
+    for i in 0..10000 {
+        assert(add_batch_item(mut items, rejected_batch_item("a.pdf", "file_missing")))
+    }
+    assert(!add_batch_item(mut items, rejected_batch_item("b.pdf", "file_missing")))
+    assert(items.len() == 10000)
+}
+
+test "rejected batch items keep their path and reason" {
+    let item = rejected_batch_item("in/link.pdf", "symlink_input")
+    assert(item.name == "in/link.pdf" && item.size == 0)
+    assert((item.problem ?? "") == "symlink_input")
+}

@@ -1,0 +1,230 @@
+namespace cli
+
+// Row encoders for `batch` reports. No function here adds a trailing newline.
+
+/// One JSON object. `result` is the reply `prepare --json` gives for the same outcome.
+priv fn batch_json(row: BatchRow) -> str {
+    let out: str = "{\"index\":"
+    out.push("${row.index}")
+    out.push(",\"input\":")
+    push_quoted(mut out, row.input)
+    out.push(",\"output\":")
+    push_quoted(mut out, row.output)
+    out.push(",\"result\":")
+    out.push(batch_result(row))
+    out.push("}")
+    out
+}
+
+/// One CSV record in `batch_header` order. Absent numbers are empty cells.
+priv fn batch_csv(row: BatchRow) -> str {
+    let out: str = "${row.index}"
+    out.push(",")
+    push_csv_path(mut out, row.input)
+    out.push(",")
+    push_csv_path(mut out, row.output)
+    out.push(",")
+    push_csv_cell(mut out, row.outcome)
+    out.push(",")
+    push_csv_number(mut out, row.pages)
+    out.push(",")
+    push_csv_number(mut out, row.actual)
+    out.push(",")
+    push_csv_number(mut out, row.limit)
+    out.push(",")
+    push_csv_cell(mut out, row.reason)
+    out.push(",")
+    push_csv_cell(mut out, warnings_json(row.warnings))
+    out
+}
+
+priv fn batch_header() -> str {
+    "index,input,output,outcome,page_count,actual_bytes,limit_bytes,reason,warnings"
+}
+
+/// Traps when a measured outcome lacks its measurements, so a report never invents a number.
+priv fn batch_result(row: BatchRow) -> str {
+    if row.outcome == "saved" {
+        assert(row.pages.is_some())
+        assert(row.actual.is_some())
+        return saved_json(row.output, row.pages ?? 0, row.actual ?? 0, row.limit, row.warnings)
+    }
+    if row.outcome == "limit_missed" {
+        assert(row.actual.is_some())
+        assert(row.limit.is_some())
+        return miss_json(row.actual ?? 0, row.limit ?? 0)
+    }
+    if row.outcome == "invalid_input" {
+        return error_json(row.outcome, row.reason, row.input)
+    }
+    error_json(row.outcome, row.reason, row.output)
+}
+
+priv fn warnings_json(warnings: [str]) -> str {
+    let out: str = "["
+    for i in 0..warnings.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, warnings[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn push_csv_number(mut out: str, value: Option<u64>) {
+    if value is .Some(number) { out.push("$number") }
+}
+
+/// The apostrophe keeps spreadsheets from evaluating a path as a formula.
+priv fn push_csv_path(mut out: str, path: str) {
+    if leads_formula(path) {
+        let safe: str = "'"
+        safe.push(path)
+        push_csv_cell(mut out, safe)
+    } else {
+        push_csv_cell(mut out, path)
+    }
+}
+
+priv fn push_csv_cell(mut out: str, text: str) {
+    if needs_csv_quotes(text) {
+        out.push("\"")
+        out.push(text.replace("\"", "\"\""))
+        out.push("\"")
+    } else {
+        out.push(text)
+    }
+}
+
+priv fn needs_csv_quotes(text: str) -> bool {
+    text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r")
+}
+
+/// Checks the first byte after any leading spaces.
+priv fn leads_formula(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 32 { return starts_formula(b) }
+    }
+    false
+}
+
+/// Matches `=`, `+`, `-`, `@`, TAB, CR and LF.
+priv fn starts_formula(b: u8) -> bool {
+    b == 61 || b == 43 || b == 45 || b == 64 || b == 9 || b == 13 || b == 10
+}
+
+priv fn csv_path_cell(path: str) -> str {
+    let out: str = ""
+    push_csv_path(mut out, path)
+    out
+}
+
+test "batch json wraps a saved reply" {
+    let row = BatchRow {
+        index: 1,
+        input: "in/a.pdf",
+        output: "out/000001.pdf",
+        outcome: "saved",
+        pages: .Some(2),
+        actual: .Some(90),
+        limit: .Some(100),
+        warnings: ["Detail may be lost"],
+    }
+    assert(batch_json(row) == "{\"index\":1,\"input\":\"in/a.pdf\",\"output\":\"out/000001.pdf\",\"result\":{\"outcome\":\"saved\",\"path\":\"out/000001.pdf\",\"page_count\":2,\"actual_bytes\":90,\"limit_bytes\":100,\"warnings\":[\"Detail may be lost\"]}}")
+}
+
+test "batch json wraps a limit miss" {
+    let row = BatchRow {
+        index: 2,
+        input: "b.pdf",
+        output: "out/000002.pdf",
+        outcome: "limit_missed",
+        actual: .Some(150),
+        limit: .Some(100),
+    }
+    assert(batch_json(row) == "{\"index\":2,\"input\":\"b.pdf\",\"output\":\"out/000002.pdf\",\"result\":{\"outcome\":\"limit_missed\",\"actual_bytes\":150,\"limit_bytes\":100}}")
+}
+
+test "batch json input errors name the input" {
+    let row = BatchRow {
+        index: 3,
+        input: "=a\"b.pdf",
+        output: "out/000003.pdf",
+        outcome: "invalid_input",
+        reason: "file_missing",
+    }
+    assert(batch_json(row) == "{\"index\":3,\"input\":\"=a\\\"b.pdf\",\"output\":\"out/000003.pdf\",\"result\":{\"outcome\":\"invalid_input\",\"reason\":\"file_missing\",\"path\":\"=a\\\"b.pdf\"}}")
+}
+
+test "batch json output errors name the output" {
+    let row = BatchRow {
+        index: 4,
+        input: "d.pdf",
+        output: "out/000004.pdf",
+        outcome: "output_error",
+        reason: "write_failed",
+    }
+    assert(batch_json(row) == "{\"index\":4,\"input\":\"d.pdf\",\"output\":\"out/000004.pdf\",\"result\":{\"outcome\":\"output_error\",\"reason\":\"write_failed\",\"path\":\"out/000004.pdf\"}}")
+}
+
+test "batch csv header names every column" {
+    assert(batch_header() == "index,input,output,outcome,page_count,actual_bytes,limit_bytes,reason,warnings")
+}
+
+test "batch csv saved record leaves absent fields empty" {
+    let row = BatchRow {
+        index: 1,
+        input: "a.pdf",
+        output: "out/000001.pdf",
+        outcome: "saved",
+        pages: .Some(2),
+        actual: .Some(90),
+    }
+    assert(batch_csv(row) == "1,a.pdf,out/000001.pdf,saved,2,90,,,[]")
+}
+
+test "batch csv error record keeps its reason" {
+    let row = BatchRow {
+        index: 12,
+        input: "a,b.pdf",
+        output: "-out/000012.pdf",
+        outcome: "invalid_input",
+        reason: "file_missing",
+    }
+    assert(batch_csv(row) == "12,\"a,b.pdf\",'-out/000012.pdf,invalid_input,,,,file_missing,[]")
+}
+
+test "batch csv embeds escaped warnings as one cell" {
+    let row = BatchRow {
+        index: 1,
+        input: "a.pdf",
+        output: "out/000001.pdf",
+        outcome: "saved",
+        pages: .Some(1),
+        actual: .Some(9),
+        limit: .Some(10),
+        warnings: ["one", "a\"b\nc"],
+    }
+    assert(batch_csv(row) == "1,a.pdf,out/000001.pdf,saved,1,9,10,,\"[\"\"one\"\",\"\"a\\\"\"b\\nc\"\"]\"")
+}
+
+test "batch csv neutralizes formula paths" {
+    assert(csv_path_cell("=x") == "'=x")
+    assert(csv_path_cell("+x") == "'+x")
+    assert(csv_path_cell("-x") == "'-x")
+    assert(csv_path_cell("@x") == "'@x")
+    assert(csv_path_cell("\tx") == "'\tx")
+    assert(csv_path_cell("\rx") == "\"'\rx\"")
+    assert(csv_path_cell("\nx") == "\"'\nx\"")
+    assert(csv_path_cell("  =x") == "'  =x")
+    assert(csv_path_cell("=a,\"b\"") == "\"'=a,\"\"b\"\"\"")
+}
+
+test "batch csv leaves ordinary paths alone" {
+    assert(csv_path_cell("") == "")
+    assert(csv_path_cell("  ") == "  ")
+    assert(csv_path_cell(" a.pdf") == " a.pdf")
+    assert(csv_path_cell("a=b-c.pdf") == "a=b-c.pdf")
+    assert(csv_path_cell("'a.pdf") == "'a.pdf")
+    assert(csv_path_cell("é日本🙂.pdf") == "é日本🙂.pdf")
+}

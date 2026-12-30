@@ -1,0 +1,254 @@
+namespace bloodypdf
+
+/// Appends `/OCProperties` for the layer groups that the writer kept in a part.
+/// `data` and `doc` are the dense writer output, where every generation is zero.
+/// `states` holds the source state of each group by its Unicode name.
+/// Returns the number of groups. Writes nothing when there are none or on failure.
+priv fn append_layers(
+    mut catalog: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    states: Map<str, LayerState>,
+) -> u64 fails { pdf.Error } {
+    return append_layers_within(mut catalog, data, mut doc, states, MAX_NEW_NODES)?
+}
+
+/// `new_nodes` limits how far parsing may grow the arena.
+priv fn append_layers_within(
+    mut catalog: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    states: Map<str, LayerState>,
+    new_nodes: u64,
+) -> u64 fails { pdf.Error } {
+    let total = doc.declared_size
+    // Every object takes more than one byte, so a larger size cannot be genuine.
+    if total > data.len() {
+        fail .InvalidTrailer
+    }
+    if total > max_part_object() + 1 {
+        fail .LimitExceeded { what: "layer objects" }
+    }
+    let max_nodes = annotation_arena_nodes(doc) + new_nodes
+    let max_pool = pdf.arena_mark(doc.arena).pool + MAX_NEW_POOL
+
+    let groups = std.bytes.Bytes.new()
+    let shown = std.bytes.Bytes.new()
+    let hidden = std.bytes.Bytes.new()
+    let locked = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let num: u32 = 1
+    while num.to_u64() < total {
+        if read_layer_name(data, mut doc, num)? is .Some(name) {
+            let .Some(state) = states.lookup(name) else {
+                fail .Unsupported { what: "layer visibility" }
+            }
+            append_layer_ref(mut groups, num)?
+            if state.on {
+                append_layer_ref(mut shown, num)?
+            } else {
+                append_layer_ref(mut hidden, num)?
+            }
+            if state.locked {
+                append_layer_ref(mut locked, num)?
+            }
+            count += 1
+        }
+        if annotation_arena_nodes(doc) > max_nodes || pdf.arena_mark(doc.arena).pool > max_pool {
+            fail .LimitExceeded { what: "layer work" }
+        }
+        num += 1
+    }
+    if count == 0 {
+        return 0
+    }
+
+    // The entry is finished first, so a failure leaves the catalog unchanged.
+    let entry = std.bytes.Bytes.new()
+    part_value_text(mut entry, " /OCProperties <<")?
+    append_layer_list(mut entry, "OCGs", groups)?
+    part_value_text(mut entry, " /D << /BaseState /ON")?
+    append_layer_list(mut entry, "ON", shown)?
+    append_layer_list(mut entry, "OFF", hidden)?
+    append_layer_list(mut entry, "Order", groups)?
+    append_layer_list(mut entry, "Locked", locked)?
+    part_value_text(mut entry, " >> >>")?
+    part_value_room(catalog.len(), entry.len())?
+    catalog.push_bytes(entry.view_of())
+    return count
+}
+
+/// Returns the name of a layer group and `None` for every other object.
+/// A group without a readable text string as its name is not supported.
+priv fn read_layer_name(data: [u8], mut doc: pdf.Doc, num: u32) -> Option<str> fails { pdf.Error } {
+    let object = pdf.get_obj(data, mut doc, num)?
+    if !is_dict(doc, object) {
+        return .None
+    }
+    let .Some(kind) = layer_entry(data, mut doc, object, "Type")? else { return .None }
+    if !is_name(data, doc, kind, "OCG") {
+        return .None
+    }
+    let .Some(id) = layer_entry(data, mut doc, object, "Name")? else {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    let is_string = match (pdf.arena_get(doc.arena, id)) {
+        .Str(_) => true,
+        _ => false,
+    }
+    let text = object_text(data, doc, id)
+    if !is_string || text.is_none() {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    return text
+}
+
+/// Resolves `key` on `dict`. Null values and references to missing objects are absent.
+priv fn layer_entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    return match (try property_id(data, mut doc, dict, key)) {
+        .Ok(id) => id,
+        .Err(error) => annotation_null_if_missing(move error)?,
+    }
+}
+
+priv fn append_layer_ref(mut list: std.bytes.Bytes, num: u32) fails { pdf.Error } {
+    if !list.is_empty() {
+        part_value_text(mut list, " ")?
+    }
+    part_value_text(mut list, "$num 0 R")?
+}
+
+priv fn append_layer_list(mut out: std.bytes.Bytes, key: str, list: std.bytes.Bytes) fails { pdf.Error } {
+    part_value_text(mut out, " /$key [")?
+    part_value_room(out.len(), list.len())?
+    out.push_bytes(list.view_of())
+    part_value_text(mut out, "]")?
+}
+
+priv fn layer_output_states() -> Map<str, LayerState> {
+    let states: Map<str, LayerState> = Map.new()
+    states.insert("Shown", LayerState { on: true, locked: false })
+    states.insert("Hidden", LayerState { on: false, locked: false })
+    states.insert("Fixed", LayerState { on: true, locked: true })
+    states.insert("É", LayerState { on: false, locked: true })
+    return states
+}
+
+/// Runs the emitter on a one page document whose extra objects start at 4.
+priv fn layer_output_run(
+    mut catalog: std.bytes.Bytes,
+    extras: Vec<str>,
+    states: Map<str, LayerState>,
+    new_nodes: u64,
+) -> u64 fails { pdf.Error } {
+    let bytes = inventory_fixture("", "", extras, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    return append_layers_within(mut catalog, bytes.view_of(), mut doc, states, new_nodes)?
+}
+
+/// Returns the group count or the error. A failure must leave the catalog empty.
+priv fn layer_output_outcome(extras: Vec<str>, states: Map<str, LayerState>, new_nodes: u64) -> str {
+    let catalog = std.bytes.Bytes.new()
+    return match (try layer_output_run(mut catalog, extras, states, new_nodes)) {
+        .Ok(count) => "$count",
+        .Err(error) => if catalog.is_empty() { layer_output_error(error) } else { "partial output" },
+    }
+}
+
+priv fn layer_output_error(error: pdf.Error) -> str {
+    return match (error) {
+        .Unsupported { what } => "unsupported $what",
+        .LimitExceeded { what } => "limit $what",
+        .InvalidTrailer => "trailer",
+        _ => "other",
+    }
+}
+
+test "layer output keeps defaults and locks in object order" {
+    let extras: Vec<str> = [
+        "<< /Type /OCG /Name (Hidden) >>",
+        "<< /Type /OCMD /OCGs [4 0 R] >>",
+        "<< /Type /OCG /Name (Fixed) >>",
+        "<< /Type 8 0 R /Name 9 0 R >>",
+        "/OCG",
+        "<FEFF00C9>",
+        "<< /Type /OCG /Name (Shown) >>",
+    ]
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<<")
+    let count = layer_output_run(mut catalog, extras, layer_output_states(), MAX_NEW_NODES)?
+    assert(count == 4)
+    let expected = "<< /OCProperties << /OCGs [4 0 R 6 0 R 7 0 R 10 0 R] /D << /BaseState /ON /ON [6 0 R 10 0 R] /OFF [4 0 R 7 0 R] /Order [4 0 R 6 0 R 7 0 R 10 0 R] /Locked [6 0 R 7 0 R] >> >>"
+    assert(part_value_is(catalog, expected))
+}
+
+test "layer output writes a readable catalog entry" {
+    let extras: Vec<str> = ["<< /Type /OCG /Name (Shown) >>"]
+    let catalog = std.bytes.Bytes.new()
+    let count = layer_output_run(mut catalog, extras, layer_output_states(), MAX_NEW_NODES)?
+    assert(count == 1)
+    let expected = " /OCProperties << /OCGs [4 0 R] /D << /BaseState /ON /ON [4 0 R] /OFF [] /Order [4 0 R] /Locked [] >> >>"
+    assert(part_value_is(catalog, expected))
+    let found = inventory(inventory_fixture(expected, "", extras, "").view_of())?
+    assert(found.layers)
+}
+
+test "layer output skips parts without groups" {
+    let extras: Vec<str> = [
+        "<< /Length 16 >>\nstream\n<< /Type /OCG >>\nendstream",
+        "[<< /Type /OCG /Name (Nested) >>]",
+        "<< /Type (OCG) >>",
+        "<< /Type 99 0 R >>",
+        "<< /Name (Untyped) >>",
+        "null",
+    ]
+    let catalog = std.bytes.Bytes.new()
+    assert(layer_output_run(mut catalog, extras, layer_output_states(), MAX_NEW_NODES)? == 0)
+    assert(catalog.is_empty())
+}
+
+test "layer output rejects unknown and unnamed groups" {
+    let states = layer_output_states()
+    let expected = "unsupported layer visibility"
+    let shown = "<< /Type /OCG /Name (Shown) >>"
+    assert(layer_output_outcome([shown.clone()], states, MAX_NEW_NODES) == "1")
+    assert(layer_output_outcome([shown.clone(), "<< /Type /OCG /Name (Other) >>"], states, MAX_NEW_NODES) == expected)
+    assert(layer_output_outcome(["<< /Type /OCG /Name (shown) >>"], states, MAX_NEW_NODES) == expected)
+    assert(layer_output_outcome(["<< /Type /OCG >>"], states, MAX_NEW_NODES) == expected)
+    assert(layer_output_outcome(["<< /Type /OCG /Name /Shown >>"], states, MAX_NEW_NODES) == expected)
+    assert(layer_output_outcome(["<< /Type /OCG /Name 7 >>"], states, MAX_NEW_NODES) == expected)
+    assert(layer_output_outcome(["<< /Type /OCG /Name 99 0 R >>"], states, MAX_NEW_NODES) == expected)
+    let empty: Map<str, LayerState> = Map.new()
+    assert(layer_output_outcome([shown], empty, MAX_NEW_NODES) == expected)
+}
+
+test "layer output bounds parsing work" {
+    let extras: Vec<str> = ["<< /Type /OCG /Name (Shown) >>"]
+    assert(layer_output_outcome(extras, layer_output_states(), 0) == "limit layer work")
+}
+
+test "layer output bounds the catalog size" {
+    let filler: Vec<u8> = Vec.filled(PART_VALUE_MAX_BYTES, 0x20)
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_bytes(filler.view_of())
+    let extras: Vec<str> = ["<< /Type /OCG /Name (Shown) >>"]
+    let outcome = match (try layer_output_run(mut catalog, extras, layer_output_states(), MAX_NEW_NODES)) {
+        .Ok(_) => "written",
+        .Err(error) => layer_output_error(error),
+    }
+    assert(outcome == "limit generated PDF value")
+    assert(catalog.len() == PART_VALUE_MAX_BYTES)
+}
+
+test "layer output rejects a size larger than the file" {
+    let bytes = inventory_fixture("", "", [], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    doc.declared_size = bytes.len() + 1
+    let catalog = std.bytes.Bytes.new()
+    let outcome = match (try append_layers(mut catalog, bytes.view_of(), mut doc, layer_output_states())) {
+        .Ok(_) => "written",
+        .Err(error) => layer_output_error(error),
+    }
+    assert(outcome == "trailer")
+    assert(catalog.is_empty())
+}

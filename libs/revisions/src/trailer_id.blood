@@ -1,0 +1,336 @@
+namespace revisions
+
+/// Longest accepted file identifier. Common writers use 16 bytes.
+priv const TRAILER_ID_MAX_BYTES: u64 = 1024
+
+/// An unsigned integer and the offset directly after it.
+@derive(Copy)
+priv struct TrailerNumber {
+    priv value: u64,
+    priv end: u64,
+}
+
+/// Reads the latest /ID. For an update, keep its permanent ID and derive a
+/// new revision ID from the file through the last changed object.
+/// The result is empty if that trailer has no identifiers.
+/// `previous` is the last `startxref` offset of a file that already parsed.
+priv fn revision_ids(data: [u8], previous: u64, updated: [u8] = []) -> Vec<u8> fails { pdf.Error } {
+    let classic = revision_at(data, previous, std.bytes.of_str("xref").view_of())
+    let start = if classic {
+        trailer_id_after_table(data, previous)?
+    } else {
+        trailer_id_after_header(data, previous)?
+    }
+    let arena = pdf.ObjArena.new()
+    let lex = pdf.Lexer.new(start, data.len())
+    let dict = pdf.parse_value(data, [], .Main, mut lex, mut arena, 0)?
+    trailer_id_check_dict(data, arena, dict)?
+    if !classic {
+        let .Some(kind) = pdf.dict_get(data, arena, [], dict, std.bytes.of_str("Type").view_of()) else {
+            fail .InvalidXref { at: previous }
+        }
+        if !pdf.obj_is_name(data, arena, [], kind, std.bytes.of_str("XRef").view_of()) {
+            fail .InvalidXref { at: previous }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if pdf.dict_get(data, arena, [], dict, std.bytes.of_str("ID").view_of()) is .Some(id) {
+        trailer_id_write(mut out, data, arena, id, updated)?
+    }
+    return out.into_vec()
+}
+
+/// Walks the subsections of a classic table and returns the offset after `trailer`.
+/// Every record consumes input, so a false count cannot extend the work.
+priv fn trailer_id_after_table(data: [u8], previous: u64) -> u64 fails { pdf.Error } {
+    let keyword = std.bytes.of_str("trailer")
+    let at = trailer_id_skip(data, trailer_id_keyword(data, previous, "xref")?)
+    while !revision_at(data, at, keyword.view_of()) {
+        let first = trailer_id_number(data, at)?
+        let count = trailer_id_number(data, first.end)?
+        at = count.end
+        for _ in 0..count.value {
+            let offset = trailer_id_number(data, at)?
+            let generation = trailer_id_number(data, offset.end)?
+            let state = trailer_id_skip(data, generation.end)
+            if state >= data.len() || (data[state] != 'n' && data[state] != 'f') {
+                fail .InvalidXref { at: state }
+            }
+            at = state + 1
+            if !trailer_id_ends(data, at) {
+                fail .InvalidXref { at: state }
+            }
+        }
+        at = trailer_id_skip(data, at)
+    }
+    return trailer_id_keyword(data, at, "trailer")?
+}
+
+/// Returns the offset after the `N G obj` header of a cross-reference stream.
+priv fn trailer_id_after_header(data: [u8], previous: u64) -> u64 fails { pdf.Error } {
+    let number = trailer_id_number(data, previous)?
+    let generation = trailer_id_number(data, number.end)?
+    return trailer_id_keyword(data, generation.end, "obj")?
+}
+
+/// Skips whitespace and comments.
+priv fn trailer_id_skip(data: [u8], start: u64) -> u64 {
+    let at = revision_skip_space(data, start, data.len())
+    while at < data.len() && data[at] == '%' {
+        while at < data.len() && data[at] != '\n' && data[at] != '\r' {
+            at += 1
+        }
+        at = revision_skip_space(data, at, data.len())
+    }
+    return at
+}
+
+/// Reads at most ten digits, which cannot overflow.
+priv fn trailer_id_number(data: [u8], start: u64) -> TrailerNumber fails { pdf.Error } {
+    let at = trailer_id_skip(data, start)
+    let end = at
+    let value: u64 = 0
+    while end < data.len() && end - at < 10 && data[end] >= '0' && data[end] <= '9' {
+        value = value * 10 + (data[end] - '0').to_u64()
+        end += 1
+    }
+    if end == at || !trailer_id_ends(data, end) {
+        fail .InvalidXref { at }
+    }
+    return TrailerNumber { value, end }
+}
+
+/// Requires a whole keyword and returns the offset after it.
+priv fn trailer_id_keyword(data: [u8], start: u64, text: str) -> u64 fails { pdf.Error } {
+    let at = trailer_id_skip(data, start)
+    if !revision_at(data, at, std.bytes.of_str(text).view_of()) {
+        fail .InvalidXref { at }
+    }
+    let end = at + text.len()
+    if !trailer_id_ends(data, end) {
+        fail .InvalidXref { at }
+    }
+    return end
+}
+
+/// Reports whether a token can end at `at`. More input must always follow.
+priv fn trailer_id_ends(data: [u8], at: u64) -> bool {
+    return at < data.len() && (revision_is_space(data[at]) || data[at] == '%' || data[at] == '<')
+}
+
+/// Requires a dictionary with at most one `/ID`, so that the choice is unambiguous.
+priv fn trailer_id_check_dict(data: [u8], arena: pdf.ObjArena, dict: pdf.ObjId) fails { pdf.Error } {
+    match (pdf.arena_get(arena, dict)) {
+        .Dict { start, len } => {
+            let key = std.bytes.of_str("ID")
+            let entries = arena.entries()
+            let found: u64 = 0
+            for i in 0..len.to_u64() {
+                if pdf.span_eq(data, arena.pool(), [], entries[start.to_u64() + i].key, key.view_of()) {
+                    found += 1
+                }
+            }
+            if found > 1 {
+                fail .InvalidTrailer
+            }
+        }
+        _ => { fail .InvalidTrailer }
+    }
+}
+
+/// Writes the pair, or nothing for `null`, which PDF treats as an absent entry.
+priv fn trailer_id_write(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    arena: pdf.ObjArena,
+    id: pdf.ObjId,
+    updated: [u8],
+) fails { pdf.Error } {
+    match (pdf.arena_get(arena, id)) {
+        .Null => {}
+        .Array { start, len } => {
+            if len != 2 {
+                fail .InvalidTrailer
+            }
+            let items = arena.items()
+            let first = start.to_u64()
+            out.push_str(" /ID [")
+            trailer_id_write_string(mut out, data, arena, items[first])?
+            out.push_str(" ")
+            let second = std.bytes.Bytes.new()
+            trailer_id_write_string(mut second, data, arena, items[first + 1])?
+            if updated.is_empty() {
+                out.push_bytes(second.view_of())
+            } else {
+                let digest = std.enc.hex_32(std.crypto.sha256(updated))
+                out.push_str("<${digest[0..32]}>")
+            }
+            out.push_str("]")
+        }
+        .Ref { .. } => { fail .Unsupported { what: "indirect trailer identifier" } }
+        _ => { fail .InvalidTrailer }
+    }
+}
+
+priv fn trailer_id_write_string(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    arena: pdf.ObjArena,
+    id: pdf.ObjId,
+) fails { pdf.Error } {
+    match (pdf.arena_get(arena, id)) {
+        .Str(span) => {
+            if span.len > TRAILER_ID_MAX_BYTES {
+                fail .LimitExceeded { what: "trailer identifier bytes" }
+            }
+            let decoded = std.bytes.Bytes.with_capacity(span.len)
+            pdf.push_span(mut decoded, data, arena.pool(), [], span)
+            let digits = "0123456789ABCDEF"
+            out.push_str("<")
+            for i in 0..decoded.len() {
+                let byte = decoded.byte(i).to_u64()
+                out.push_byte(digits.byte(byte / 16))
+                out.push_byte(digits.byte(byte % 16))
+            }
+            out.push_str(">")
+        }
+        .Ref { .. } => { fail .Unsupported { what: "indirect trailer identifier" } }
+        _ => { fail .InvalidTrailer }
+    }
+}
+
+/// Reads the identifiers of `head` followed by `section`, which starts the newest section.
+priv fn trailer_id_test_outcome(head: str, section: str) -> str {
+    let data = std.bytes.of_str("$head$section")
+    return match (try revision_ids(data.view_of(), head.len())) {
+        .Ok(ids) => std.text.from_utf8_slice(ids.view_of()) ?? "not text",
+        .Err(error) => revision_test_error(error),
+    }
+}
+
+priv fn trailer_id_test_classic(dict: str) -> str {
+    let table = "xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n"
+    return trailer_id_test_outcome("%PDF-1.7\n", "${table}trailer\n$dict\nstartxref\n9\n%%EOF\n")
+}
+
+priv fn trailer_id_test_stream(dict: str) -> str {
+    let body = "stream\ntrailer << /ID [<BAD0> <BAD1>] >>\nendstream\nendobj\n"
+    return trailer_id_test_outcome("%PDF-1.7\n", "7 0 obj\n$dict\n${body}startxref\n9\n%%EOF\n")
+}
+
+/// Reports whether an identifier array gives the same outcome in both formats.
+priv fn trailer_id_test_both(id: str, expected: str) -> bool {
+    let classic = trailer_id_test_classic("<< /Size 2 /Root 1 0 R /ID $id >>")
+    let stream = trailer_id_test_stream("<< /Type /XRef /Size 8 /Root 1 0 R /ID $id >>")
+    return classic == expected && stream == expected
+}
+
+priv fn trailer_id_test_repeated(count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_str("AB")
+    }
+    return out.to_str() ?? ""
+}
+
+test "trailer identifiers are preserved in both formats" {
+    assert(trailer_id_test_both("[<00ff7F> <0123>]", " /ID [<00FF7F> <0123>]"))
+    assert(trailer_id_test_both("[(a\\)\\000) (>])]", " /ID [<612900> <3E5D>]"))
+    assert(trailer_id_test_both("[<> ()]", " /ID [<> <>]"))
+}
+
+test "trailer identifiers can be absent" {
+    assert(trailer_id_test_classic("<< /Size 2 /Root 1 0 R >>") == "")
+    assert(trailer_id_test_stream("<< /Type /XRef /Size 8 /Root 1 0 R >>") == "")
+    assert(trailer_id_test_both("null", ""))
+
+    let classic = revision_test_file()
+    let previous = revision_previous(classic.view_of())?
+    assert(revision_ids(classic.view_of(), previous)?.is_empty())
+    let stream = xref_stream_test_file()
+    assert(revision_ids(stream.data.view_of(), stream.xref)?.is_empty())
+}
+
+test "trailer identifiers ignore text that imitates a trailer" {
+    let fake = "trailer << /ID [<BAD0> <BAD1>] >>"
+    let expected = " /ID [<01> <02>]"
+    let real = "/ID [<01> <02>]"
+    let head = "%PDF-1.7\n1 0 obj\n($fake)\nendobj\n2 0 obj\n<< /ID [<BAD0> <BAD1>] >>\nendobj\n"
+    let record = "0000000000 65535 f \n"
+    let table = "xref\n% $fake\n0 1\n${record}% $fake\n"
+    let dict = "<< /Note ($fake) /Extra << /ID [<BAD0> <BAD1>] >> % $fake\n$real >>"
+    assert(trailer_id_test_outcome(head, "${table}trailer % $fake\n$dict\n$fake\n") == expected)
+
+    let typed = "<< /Type /XRef /Note ($fake) /Extra << /ID [<BAD0> <BAD1>] >> $real >>"
+    assert(trailer_id_test_outcome(head, "7 0 obj % $fake\n$typed\nstream\n$fake\n") == expected)
+
+    // A fake that is visible only outside the newest trailer must not be used.
+    assert(trailer_id_test_outcome(head, "${table}trailer\n<< /Note ($fake) >>\n$fake\n") == "")
+}
+
+test "trailer identifiers follow several table subsections" {
+    let record = "0000000009 00000 n\r\n"
+    let table = "xref\r\n0 0\r\n3 2\r\n$record${record}9 1\r\n$record"
+    let trailer = "trailer<< /ID [<01> <02>] >>\r\n"
+    assert(trailer_id_test_outcome("%PDF-1.7\n", "$table$trailer") == " /ID [<01> <02>]")
+}
+
+test "trailer identifiers refuse malformed values" {
+    assert(trailer_id_test_both("[]", "trailer"))
+    assert(trailer_id_test_both("[<01>]", "trailer"))
+    assert(trailer_id_test_both("[<01> <02> <03>]", "trailer"))
+    assert(trailer_id_test_both("[<01> 2]", "trailer"))
+    assert(trailer_id_test_both("[/A <02>]", "trailer"))
+    assert(trailer_id_test_both("<01>", "trailer"))
+    assert(trailer_id_test_both("5 0 R", "unsupported"))
+    assert(trailer_id_test_both("[<01> 5 0 R]", "unsupported"))
+}
+
+test "trailer identifiers refuse duplicate entries" {
+    let data = std.bytes.of_str("xref\ntrailer\n<< /ID [<01> <02>] /ID [<03> <04>] >>\n")
+    let refused = match (try revision_ids(data.view_of(), 0)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert(refused)
+}
+
+test "trailer identifiers bound each string" {
+    let longest = trailer_id_test_repeated(TRAILER_ID_MAX_BYTES)
+    assert(trailer_id_test_both("[<$longest> <01>]", " /ID [<$longest> <01>]"))
+    assert(trailer_id_test_both("[<${longest}AB> <01>]", "limit"))
+    assert(trailer_id_test_both("[<01> <${longest}AB>]", "limit"))
+}
+
+test "trailer identifiers refuse malformed sections" {
+    let head = "%PDF-1.7\n"
+    let dict = "<< /ID [<01> <02>] >>\n"
+    let record = "0000000000 65535 f \n"
+    assert(trailer_id_test_outcome(head, "") == "xref")
+    assert(trailer_id_test_outcome(head, "xref") == "xref")
+    assert(trailer_id_test_outcome(head, "xrefs\ntrailer\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 1\n$record") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 2\n${record}trailer\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 9999999999\n${record}trailer\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 00000000001\n${record}trailer\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 1\n0000000000 65535 x \ntrailer\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 1\n${record}trailers\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "xref\n0 1\n${record}trailer\n[1 2]\n") == "trailer")
+
+    assert(trailer_id_test_outcome(head, "7 obj\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "7 0 object\n$dict") == "xref")
+    assert(trailer_id_test_outcome(head, "7 0 obj\n[1 2]\n") == "trailer")
+    assert(trailer_id_test_stream("<< /ID [<01> <02>] >>") == "xref")
+    assert(trailer_id_test_stream("<< /Type /ObjStm /ID [<01> <02>] >>") == "xref")
+}
+
+test "updated identifiers retain the permanent ID and track each revision" {
+    let data = std.bytes.of_str("%PDF-1.7\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /ID [<012F> <1111>] >>\n")
+    let first = revision_ids(data.view_of(), 9, std.bytes.of_str("first"))?
+    let second = revision_ids(data.view_of(), 9, std.bytes.of_str("second"))?
+    let a = std.text.from_utf8_slice(first.view_of()) ?? ""
+    let b = std.text.from_utf8_slice(second.view_of()) ?? ""
+    assert(a.starts_with(" /ID [<012F> <") && b.starts_with(" /ID [<012F> <"))
+    assert(a != b && a.len() == 48 && b.len() == 48)
+}

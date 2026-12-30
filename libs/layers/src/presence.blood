@@ -1,0 +1,90 @@
+namespace layers
+
+/// Most bytes searched and decoded for the object streams of a damaged file.
+priv const MAX_PRESENCE_BYTES: u64 = 67108864
+
+/// Farthest distance between a dictionary entry and the borders of its object.
+/// Every object stream costs at least this much of the budget.
+priv const MAX_PRESENCE_GAP: u64 = 4096
+
+/// Tells whether a file that cannot be parsed mentions layer settings. This
+/// searches the plain bytes and every object stream. One that cannot be read,
+/// such as an encrypted one, counts as a mention.
+priv fn mentions_layers(data: [u8]) -> bool {
+    if has_name(data, "OCProperties") { return true }
+    let encrypted = has_name(data, "Encrypt")
+    let remaining = MAX_PRESENCE_BYTES
+    let at: u64 = 0
+    while next_name(data, at, "ObjStm") is .Some(found) {
+        if encrypted || remaining < MAX_PRESENCE_GAP { return true }
+        remaining -= MAX_PRESENCE_GAP
+        match (try object_stream(data, found, mut remaining)) {
+            .Ok(decoded) => { if has_name(decoded.view_of(), "OCProperties") { return true } }
+            .Err(_) => { return true }
+        }
+        at = found + 1
+    }
+    return false
+}
+
+/// Decodes the object stream whose dictionary has its type name at `at`.
+priv fn object_stream(data: [u8], at: u64, mut remaining: u64) -> Vec<u8> fails { pdf.Error } {
+    let first = if at > MAX_PRESENCE_GAP { at - MAX_PRESENCE_GAP } else { 0 }
+    let .Some(header) = std.bytes.rfind(data[first..at], " obj") else { fail .InvalidStream { obj_num: 0 } }
+    let last = std.num.min<u64>(at + MAX_PRESENCE_GAP, data.len())
+    let keyword = std.bytes.find(data, at, last, "stream")
+    if keyword == last { fail .InvalidStream { obj_num: 0 } }
+    let start = keyword + 6
+    if start < data.len() && data[start] == '\r' { start += 1 }
+    if start < data.len() && data[start] == '\n' { start += 1 }
+
+    let end = start + std.num.min<u64>(remaining, data.len() - start)
+    end = std.bytes.find(data, start, end, "endstream")
+    remaining -= end - start
+    let arena = pdf.ObjArena.new()
+    let lex = pdf.Lexer.new(first + header + 4, keyword)
+    let dict = pdf.parse_value(data, [], .Main, mut lex, mut arena, 0)?
+    let decoded = pdf.decode_stream_with_dict(data, arena, [], dict, data[start..end], remaining)?
+    remaining -= std.num.min<u64>(remaining, decoded.len())
+    return decoded
+}
+
+priv fn has_name(data: [u8], name: str) -> bool {
+    return next_name(data, 0, name) is .Some(_)
+}
+
+/// Finds a name that starts at or after `start`, including one with escapes.
+priv fn next_name(data: [u8], start: u64, name: str) -> Option<u64> {
+    let at = start
+    while at < data.len() {
+        at = std.bytes.find_byte(data, at, data.len(), '/')
+        if at >= data.len() { return .None }
+        if spells(data, at + 1, name) { return .Some(at) }
+        at += 1
+    }
+    return .None
+}
+
+/// Compares decoded name bytes. Longer names with the same start also match.
+priv fn spells(data: [u8], start: u64, name: str) -> bool {
+    let at = start
+    for i in 0..name.len() {
+        if at >= data.len() { return false }
+        let byte = data[at]
+        at += 1
+        if byte == '#' && data.len() - at >= 2 {
+            byte = (hex_value(data[at]) * 16 + hex_value(data[at + 1])).to_u8()
+            at += 2
+        }
+        if byte != name.byte(i) { return false }
+    }
+    return true
+}
+
+/// Other bytes give zero, which no searched name contains.
+priv fn hex_value(byte: u8) -> u64 {
+    if byte >= '0' && byte <= '9' { return (byte - '0').to_u64() }
+    if byte >= 'A' && byte <= 'F' { return (byte - 'A').to_u64() + 10 }
+    if byte >= 'a' && byte <= 'f' { return (byte - 'a').to_u64() + 10 }
+    return 0
+}

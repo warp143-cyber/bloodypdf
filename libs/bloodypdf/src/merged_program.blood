@@ -1,0 +1,269 @@
+namespace bloodypdf
+
+/// Bytes of embedded font programs that may still be written.
+priv struct EmbeddedFontBudget {
+    priv left: u64,
+    /// Bound repeated input work independently of the distinct output bytes.
+    priv scan_left: u64 = 536870912,
+    priv programs: Map<str, u64> = Map.new(),
+    priv descriptors: Map<str, u64> = Map.new(),
+}
+
+/// Copies one embedded font program into a stream body with a fresh dictionary.
+/// `stream` is the resolved stream. `cff` selects a Type1C program, and otherwise
+/// the stream is read as the TrueType program of a FontFile2 entry.
+/// The encoded bytes are copied unchanged and are not decoded or validated.
+/// Returns `None`, with `budget` unchanged, when the stream is empty, unsupported
+/// or too large. Malformed objects and exceeded work limits fail.
+priv fn form_font_program(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    stream: pdf.ObjId,
+    cff: bool,
+    mut budget: EmbeddedFontBudget,
+) -> Option<Vec<u8>> fails { pdf.Error } {
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, stream) else {
+        return .None
+    }
+    if data_len == 0 || data_len > budget.left {
+        return .None
+    }
+    if !font_program_subtype_matches(data, mut doc, mut scan, dict, cff)? {
+        return .None
+    }
+    let .Some(filter) = font_program_filter(data, mut doc, mut scan, dict)? else { return .None }
+
+    let head = std.bytes.Bytes.new()
+    head.push_str("<< /Length ")
+    head.push_u64(data_len)
+    head.push_str(filter)
+    if cff {
+        head.push_str(" /Subtype /Type1C")
+    } else if font_program_length1(data, mut doc, mut scan, dict)? is .Some(decoded_len) {
+        // Without a filter the decoded length is known, so a wrong hint is dropped.
+        if !filter.is_empty() || decoded_len == data_len {
+            head.push_str(" /Length1 ")
+            head.push_u64(decoded_len)
+        }
+    }
+    head.push_str(" >>\nstream\n")
+
+    // Checked before the payload is copied, so refused programs stay cheap.
+    let tail = "\nendstream"
+    let total = head.len() + data_len + tail.len()
+    if total > budget.left {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(head.view_of())
+    let payload = pdf.ByteSpan { src: data_src, start: data_start, len: data_len }
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), payload)
+    out.push_str(tail)
+    budget.left -= total
+    return .Some(out.into_vec())
+}
+
+/// Type1C programs must declare their subtype. TrueType programs have none.
+priv fn font_program_subtype_matches(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    dict: pdf.ObjId,
+    cff: bool,
+) -> bool fails { pdf.Error } {
+    let .Some(subtype) = field_child(data, mut doc, mut scan, dict, "Subtype")? else { return !cff }
+    return cff && is_name(data, doc, subtype.id, "Type1C")
+}
+
+/// Returns the filter entry to write, which is empty for unfiltered data.
+/// Returns `None` for external data, decode parameters and other filters.
+priv fn font_program_filter(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    dict: pdf.ObjId,
+) -> Option<str> fails { pdf.Error } {
+    if field_child(data, mut doc, mut scan, dict, "F")?.is_some() {
+        return .None
+    }
+    if field_child(data, mut doc, mut scan, dict, "DecodeParms")?.is_some() {
+        return .None
+    }
+    let .Some(filter) = field_child(data, mut doc, mut scan, dict, "Filter")? else { return .Some("") }
+    let name = filter.id
+    if pdf.arena_get(doc.arena, filter.id) is .Array { start, len } {
+        if len == 0 {
+            return .Some("")
+        }
+        if len > 1 {
+            return .None
+        }
+        let item = doc.arena.items()[start.to_u64()]
+        let .Some(only) = field_load(data, mut doc, mut scan, item)? else { return .None }
+        name = only.id
+    }
+    if is_name(data, doc, name, "FlateDecode") {
+        return .Some(" /Filter /FlateDecode")
+    }
+    return .None
+}
+
+/// Reads the decoded length. Values that are not positive integers are absent.
+priv fn font_program_length1(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    dict: pdf.ObjId,
+) -> Option<u64> fails { pdf.Error } {
+    let .Some(value) = field_child(data, mut doc, mut scan, dict, "Length1")? else { return .None }
+    let .Int(length) = pdf.arena_get(doc.arena, value.id) else { return .None }
+    if length <= 0 {
+        return .None
+    }
+    return .Some(length.to_u64())
+}
+
+/// Copies object 4 of `data` as a font program.
+priv fn font_program_run(
+    data: [u8],
+    cff: bool,
+    steps: u64,
+    mut budget: EmbeddedFontBudget,
+) -> Option<Vec<u8>> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let scan = FieldScan {
+        steps: steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    let stream = pdf.get_obj(data, mut doc, 4)?
+    return form_font_program(data, mut doc, mut scan, stream, cff, mut budget)?
+}
+
+/// Returns the copied body, "none" when it was refused, or the kind of failure.
+priv fn font_program_outcome(extras: Vec<str>, cff: bool, steps: u64, mut budget: EmbeddedFontBudget) -> str {
+    let bytes = inventory_fixture("", "", extras, "")
+    return match (try font_program_run(bytes.view_of(), cff, steps, mut budget)) {
+        .Ok(body) => {
+            let .Some(program) = body else { return "none" }
+            std.text.from_utf8(program) ?? "invalid text"
+        }
+        .Err(error) => part_test_error(error),
+    }
+}
+
+/// Copies a three byte program whose dictionary has the given extra entries.
+priv fn font_program_copy(entries: str, cff: bool) -> str {
+    let budget = EmbeddedFontBudget { left: 1024 }
+    return font_program_outcome([font_program_source(entries)], cff, FIELD_STEPS, mut budget)
+}
+
+priv fn font_program_source(entries: str) -> str {
+    return "<< /Length 3 $entries >>\nstream\nabc\nendstream"
+}
+
+test "font program writes a fresh Type1C dictionary" {
+    let raw = font_program_copy("/Subtype /Type1C /Length1 3 /Other 1 0 R", true)
+    assert(raw == "<< /Length 3 /Subtype /Type1C >>\nstream\nabc\nendstream")
+    let flate = font_program_copy("/Subtype /Type1C /Filter /FlateDecode", true)
+    assert(flate == "<< /Length 3 /Filter /FlateDecode /Subtype /Type1C >>\nstream\nabc\nendstream")
+}
+
+test "font program writes a fresh TrueType dictionary" {
+    let raw = font_program_copy("/Length1 3 /Metadata 1 0 R", false)
+    assert(raw == "<< /Length 3 /Length1 3 >>\nstream\nabc\nendstream")
+    let flate = font_program_copy("/Filter [/FlateDecode] /Length1 9", false)
+    assert(flate == "<< /Length 3 /Filter /FlateDecode /Length1 9 >>\nstream\nabc\nendstream")
+}
+
+test "font program resolves indirect entries" {
+    let extras: Vec<str> = [
+        "<< /Length 3 /Filter [5 0 R] /Length1 6 0 R /DecodeParms 99 0 R >>\nstream\nabc\nendstream",
+        "/FlateDecode",
+        "9",
+    ]
+    let budget = EmbeddedFontBudget { left: 1024 }
+    let text = font_program_outcome(extras, false, FIELD_STEPS, mut budget)
+    assert(text == "<< /Length 3 /Filter /FlateDecode /Length1 9 >>\nstream\nabc\nendstream")
+}
+
+test "font program drops invalid decoded lengths" {
+    let plain = "<< /Length 3 >>\nstream\nabc\nendstream"
+    assert(font_program_copy("", false) == plain)
+    assert(font_program_copy("/Filter []", false) == plain)
+    assert(font_program_copy("/Length1 4", false) == plain)
+    assert(font_program_copy("/Length1 0", false) == plain)
+    assert(font_program_copy("/Length1 -3", false) == plain)
+    assert(font_program_copy("/Length1 /Three", false) == plain)
+}
+
+test "font program refuses other subtypes" {
+    assert(font_program_copy("", true) == "none")
+    assert(font_program_copy("/Subtype /OpenType", true) == "none")
+    assert(font_program_copy("/Subtype /CIDFontType0C", true) == "none")
+    assert(font_program_copy("/Subtype (Type1C)", true) == "none")
+    assert(font_program_copy("/Subtype /Type1C", false) == "none")
+    assert(font_program_copy("/Subtype /OpenType", false) == "none")
+}
+
+test "font program refuses other encodings and external data" {
+    assert(font_program_copy("/Filter /ASCIIHexDecode", false) == "none")
+    assert(font_program_copy("/Filter [/FlateDecode /FlateDecode]", false) == "none")
+    assert(font_program_copy("/Filter [null]", false) == "none")
+    assert(font_program_copy("/Filter 7", false) == "none")
+    assert(font_program_copy("/Filter /FlateDecode /DecodeParms << /Predictor 12 >>", false) == "none")
+    assert(font_program_copy("/F (font.ttf)", false) == "none")
+}
+
+test "font program refuses empty streams and other objects" {
+    let budget = EmbeddedFontBudget { left: 1024 }
+    assert(font_program_outcome(["<< /Length 0 >>\nstream\n\nendstream"], false, FIELD_STEPS, mut budget) == "none")
+    assert(font_program_outcome(["<< /Length 3 >>"], false, FIELD_STEPS, mut budget) == "none")
+    assert(budget.left == 1024)
+}
+
+test "font program copies binary data exactly" {
+    let bytes = part_test_file([1, 3, 4, 2], [
+        part_test_catalog(),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R >>"),
+        part_test_stream(),
+        part_test_root(),
+    ])?
+    let budget = EmbeddedFontBudget { left: 1024 }
+    let copied = font_program_run(bytes.view_of(), false, FIELD_STEPS, mut budget)?
+    assert(copied.is_some())
+    let .Some(program) = copied else { return }
+
+    // Only the dictionary spelling differs from the source object.
+    let source = part_test_stream()
+    let source_dict = "<< /Length 41>>"
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("<< /Length 41 >>")
+    expected.push_bytes(source.view_of()[source_dict.len()..source.len()])
+    assert(part_test_same(program.view_of(), expected.view_of()))
+}
+
+test "font program charges the shared budget" {
+    let body = "<< /Length 3 >>\nstream\nabc\nendstream"
+    let budget = EmbeddedFontBudget { left: body.len() * 2 - 1 }
+    assert(font_program_outcome([font_program_source("")], false, FIELD_STEPS, mut budget) == body)
+    assert(budget.left == body.len() - 1)
+    assert(font_program_outcome([font_program_source("")], false, FIELD_STEPS, mut budget) == "none")
+    assert(budget.left == body.len() - 1)
+
+    let exact = EmbeddedFontBudget { left: body.len() }
+    assert(font_program_outcome([font_program_source("")], false, FIELD_STEPS, mut exact) == body)
+    assert(exact.left == 0)
+    assert(font_program_outcome([font_program_source("")], false, FIELD_STEPS, mut exact) == "none")
+}
+
+test "font program stops when its work limit is spent" {
+    let budget = EmbeddedFontBudget { left: 1024 }
+    assert(font_program_outcome([font_program_source("")], false, 0, mut budget) == "limit")
+    assert(budget.left == 1024)
+}

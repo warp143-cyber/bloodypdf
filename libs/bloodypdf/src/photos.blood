@@ -1,0 +1,168 @@
+namespace bloodypdf
+
+priv const MAX_SOURCE_PIXELS: u64 = 40000000
+
+priv fn exceeds_photo_cap(data: [u8]) -> bool {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    match (try image.inspect(data, caps)) {
+        .Err(.PixelLimit { .. }) => true
+        _ => false
+    }
+}
+
+/// Builds a single-page PDF from a JPEG or PNG photo.
+/// Without `quality`, a JPEG that fits `max_edge` keeps its compressed bytes.
+/// PNG pixels and transparency stay lossless. Photos are never enlarged.
+/// Returns `.None` for unsupported or damaged photos and out-of-range options.
+pub fn photo_pdf(data: [u8], quality: Option<u32>, max_edge: Option<u32>) -> Option<Vec<u8>> {
+    if quality is .Some(q) {
+        if q == 0 || q > 100 { return .None }
+    }
+    if max_edge is .Some(edge) {
+        if edge == 0 { return .None }
+    }
+    let png = is_png(data)
+    if png == false && is_jpeg(data) == false { return .None }
+
+    // Decode even when the original stream is kept, so damaged input is rejected.
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let src = image.decode(data, caps) ?? return .None
+    if valid_pixels(src.w, src.h, src.pixels.len()) == false { return .None }
+
+    let long = if src.w > src.h { src.w } else { src.h }
+    let width = fitted_edge(src.w, long, max_edge)
+    let height = fitted_edge(src.h, long, max_edge)
+    if width == src.w && height == src.h {
+        if png { return .Some(rgba_page(src.pixels, src.w, src.h)) }
+        if quality is .None && has_embeddable_channels(data) {
+            return embed_jpeg(data, src.w, src.h, jpeg_orientation(data))
+        }
+        return encode_jpeg(src, quality, jpeg_orientation(data))
+    }
+
+    let small = image.resize(src, width, height) ?? return .None
+    if png { return .Some(rgba_page(small.pixels, small.w, small.h)) }
+    return encode_jpeg(small, quality, jpeg_orientation(data))
+}
+
+/// Encoding drops the metadata, so the source orientation goes to the page.
+priv fn encode_jpeg(photo: image.Image, quality: Option<u32>, orientation: u32) -> Option<Vec<u8>> {
+    let encoded = image.jpeg_encode_420(photo, quality ?? 100) ?? return .None
+    return embed_jpeg(encoded, photo.w, photo.h, orientation)
+}
+
+/// Takes the color space from the stream that is actually embedded.
+priv fn embed_jpeg(data: [u8], w: u32, h: u32, orientation: u32) -> Option<Vec<u8>> {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let header = image.probe(data, caps) ?? return .None
+    if header.channels != 1 && header.channels != 3 { return .None }
+    return .Some(jpeg_page(data, w, h, orientation, header.channels == 1))
+}
+
+/// The page writer describes gray and RGB only. Other streams are re-encoded.
+priv fn has_embeddable_channels(data: [u8]) -> bool {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let header = image.probe(data, caps) ?? return false
+    return header.channels == 1 || header.channels == 3
+}
+
+priv fn valid_pixels(w: u32, h: u32, byte_count: u64) -> bool {
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels == 0 || pixels > MAX_SOURCE_PIXELS { return false }
+    return byte_count == pixels * 4
+}
+
+/// Scales one edge so the long edge meets the cap, rounding half up.
+priv fn fitted_edge(edge: u32, long: u32, max_edge: Option<u32>) -> u32 {
+    let .Some(cap) = max_edge else { return edge }
+    if long <= cap { return edge }
+    let divisor = long.to_u64()
+    let scaled = (edge.to_u64() * cap.to_u64() + divisor / 2) / divisor
+    if scaled == 0 { return 1 }
+    return scaled.to_u32()
+}
+
+/// Reports whether a job treats these bytes as a photo and not as a PDF.
+pub fn is_photo(data: [u8]) -> bool {
+    return is_jpeg(data) || is_png(data)
+}
+
+priv fn is_jpeg(data: [u8]) -> bool {
+    return has_prefix(data, [0xFF, 0xD8, 0xFF])
+}
+
+priv fn is_png(data: [u8]) -> bool {
+    return has_prefix(data, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+}
+
+priv fn has_prefix(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    return true
+}
+
+priv fn sample_jpeg(w: u32, h: u32) -> Vec<u8> {
+    let count = w.to_u64() * h.to_u64() * 4
+    let photo = image.Image { w: w, h: h, pixels: Vec.filled<u8>(count, 255) }
+    return image.jpeg_encode_420(photo, 90) ?? []
+}
+
+test "fitted edge caps long side" {
+    assert(fitted_edge(1200, 1200, .Some(600)) == 600)
+    assert(fitted_edge(600, 1200, .Some(600)) == 300)
+}
+
+test "fitted edge never enlarges" {
+    assert(fitted_edge(300, 600, .None) == 300)
+    assert(fitted_edge(300, 600, .Some(600)) == 300)
+    assert(fitted_edge(300, 600, .Some(900)) == 300)
+}
+
+test "fitted edge rounds half up with minimum one" {
+    assert(fitted_edge(5, 10, .Some(5)) == 3)
+    assert(fitted_edge(4, 9, .Some(5)) == 2)
+    assert(fitted_edge(1, 1000, .Some(10)) == 1)
+}
+
+test "valid pixels checks limit and buffer" {
+    assert(valid_pixels(8000, 5000, 160000000))
+    assert(valid_pixels(8001, 5000, 160020000) == false)
+    assert(valid_pixels(0, 10, 0) == false)
+    assert(valid_pixels(2, 2, 15) == false)
+}
+
+test "photo pdf rejects short or unknown input" {
+    assert(photo_pdf([], .None, .None) is .None)
+    assert(photo_pdf([0xFF], .None, .None) is .None)
+    assert(photo_pdf([0xFF, 0xD8, 0xFF], .None, .None) is .None)
+    assert(photo_pdf([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], .None, .None) is .None)
+    assert(photo_pdf([0x47, 0x49, 0x46, 0x38, 0x39, 0x61], .None, .None) is .None)
+}
+
+test "photo pdf rejects invalid options" {
+    let jpeg = sample_jpeg(16, 8)
+    assert(photo_pdf(jpeg, .Some(0), .None) is .None)
+    assert(photo_pdf(jpeg, .Some(101), .None) is .None)
+    assert(photo_pdf(jpeg, .None, .Some(0)) is .None)
+}
+
+test "photo pdf keeps fitting jpeg stream" {
+    let jpeg = sample_jpeg(16, 8)
+    let .Some(actual) = photo_pdf(jpeg, .None, .Some(16)) else {
+        assert(false)
+        return
+    }
+    let .Some(expected) = embed_jpeg(jpeg, 16, 8, jpeg_orientation(jpeg)) else {
+        assert(false)
+        return
+    }
+    assert(actual == expected)
+}
+
+test "photo pdf accepts resize and recompression" {
+    let jpeg = sample_jpeg(16, 8)
+    assert(photo_pdf(jpeg, .None, .Some(8)).is_some())
+    assert(photo_pdf(jpeg, .Some(70), .None).is_some())
+}

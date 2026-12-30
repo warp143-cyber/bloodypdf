@@ -1,0 +1,704 @@
+namespace bloodypdf
+
+/// Bytes of rebuilt pages and annotations allowed for one merged document.
+priv const OWN_ANNOTS_BYTES: u64 = 33554432
+
+/// Objects claimed by earlier pages with the output still allowed.
+priv struct AnnotOwner {
+    /// Annotations and annotation lists already used by a page.
+    priv used: Set<u32>,
+    /// Catalog, page tree root and pages. These are never treated as fields.
+    priv structure: Set<u32>,
+    priv bytes_left: u64,
+}
+
+/// One entry of a page's annotation list.
+@derive(Copy)
+priv struct OwnedAnnot {
+    /// The entry as the source wrote it.
+    priv item: pdf.ObjId,
+    /// The dictionary to write. Absent for null entries and for an annotation
+    /// that the same page already listed.
+    priv dict: Option<pdf.ObjId>,
+    /// Object number in the output, or zero for direct and null entries.
+    priv num: u64,
+    priv cloned: bool,
+    priv changed: bool,
+}
+
+/// Gives every page its own annotations and returns the number of changed ones.
+/// The first page that lists an indirect annotation keeps it, and later pages get
+/// a clone. A page reference that is present but wrong is corrected in place.
+/// Cloned widgets also get cloned parent fields, which siblings on a page share.
+/// `data` must be writer output, where every object has generation zero.
+/// Fails on malformed annotations, pending edits and exceeded limits.
+priv fn own_annotations(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    return own_annotations_within(data, mut doc, pages, mut edits, FIELD_STEPS, OWN_ANNOTS_BYTES)?
+}
+
+priv fn own_annotations_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) -> u64 fails { pdf.Error } {
+    let structure = kids_structure(pages)
+    // The catalog and the page tree root are the two other members.
+    if structure.len() != pages.len() + 2 {
+        fail .InvalidPageTree { msg: "a page object is listed twice" }
+    }
+    // The form scan supplies bounded lookups. Its roots and font stay unused.
+    let scan = FieldScan {
+        steps: steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    let owner = AnnotOwner {
+        used: Set.new(),
+        structure: move structure,
+        bytes_left: bytes_left,
+    }
+    let changed: u64 = 0
+    for i in 0..pages.len() {
+        changed += own_annots_page(data, mut doc, mut scan, mut owner, i + 1, pages[i].obj_num, mut edits)?
+    }
+    return changed
+}
+
+priv fn own_annots_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut owner: AnnotOwner,
+    number: u64,
+    page_num: u32,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    field_spend(doc, mut scan, 1)?
+    let page = pdf.get_obj(data, mut doc, page_num)?
+    let .Some(annots) = field_child(data, mut doc, mut scan, page, "Annots")? else { return 0 }
+    let .Array { start, len } = pdf.arena_get(doc.arena, annots.id) else {
+        fail .InvalidPageTree { msg: "Annots on page $number is not an array" }
+    }
+    let shared_list = false
+    if annots.num is .Some(list_num) {
+        shared_list = !owner.used.insert(list_num)
+    }
+
+    // Every clone needs its number before any body can refer to it.
+    let numbers: Map<u32, u64> = Map.new()
+    let listed: Vec<OwnedAnnot> = []
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let loaded = field_load(data, mut doc, mut scan, item)?
+        if loaded is .Some(annotation) {
+            if !is_dict(doc, annotation.id) {
+                fail .InvalidPageTree { msg: "an annotation on page $number is not a dictionary" }
+            }
+            let wrong_page = own_annots_wrong_page(data, doc, mut scan, annotation.id, page_num)?
+            if annotation.num is .Some(num) {
+                listed.push(own_annots_claim(mut owner, mut numbers, item, annotation.id, num, wrong_page, mut edits)?)
+            } else {
+                let changed = wrong_page || shared_list
+                listed.push(OwnedAnnot { item: item, dict: .Some(annotation.id), num: 0, cloned: false, changed: changed })
+            }
+        } else {
+            listed.push(OwnedAnnot { item: item, dict: .None, num: 0, cloned: false, changed: false })
+        }
+    }
+
+    // Siblings share their parent clones, so all are known before any is written.
+    let family = merged_family_new()
+    let parents: Vec<u64> = []
+    for i in 0..listed.len() {
+        parents.push(own_annots_parent(data, mut doc, mut scan, owner, listed[i], mut family, mut edits)?)
+    }
+    own_annots_check_family(doc, listed, family)?
+    let written = merged_family_write(data, mut doc, mut scan, family, mut edits, owner.bytes_left)?
+    owner.bytes_left -= written
+
+    let changed: u64 = 0
+    let rewrite_page = false
+    for i in 0..listed.len() {
+        let entry = listed[i]
+        if entry.changed {
+            changed += 1
+            if entry.cloned || entry.num == 0 {
+                rewrite_page = true
+            }
+            if entry.num != 0 {
+                own_annots_write(data, doc, mut owner, entry, page_num, parents[i], numbers, mut edits)?
+            }
+        }
+    }
+    if rewrite_page {
+        let body = own_annots_page_body(data, doc, owner, page, page_num, listed, numbers)?
+        own_annots_store(mut owner, page_num.to_u64(), move body, mut edits)?
+    }
+    return changed
+}
+
+/// Assigns the output number of an indirect annotation. The first page keeps the
+/// source object. Repeated entries on one page share the same number.
+priv fn own_annots_claim(
+    mut owner: AnnotOwner,
+    mut numbers: Map<u32, u64>,
+    item: pdf.ObjId,
+    dict: pdf.ObjId,
+    num: u32,
+    wrong_page: bool,
+    mut edits: PartEdits,
+) -> OwnedAnnot fails { pdf.Error } {
+    if numbers.lookup(num) is .Some(known) {
+        return OwnedAnnot { item: item, dict: .None, num: known, cloned: false, changed: false }
+    }
+    let target = num.to_u64()
+    let cloned = !owner.used.insert(num)
+    if cloned {
+        // The body is written once all numbers on the page are known.
+        target = add_body(mut edits, std.bytes.of_str("null"))?
+    }
+    numbers.insert(num, target)
+    return OwnedAnnot { item: item, dict: .Some(dict), num: target, cloned: cloned, changed: cloned || wrong_page }
+}
+
+/// Reports whether a page reference is present and names another object.
+/// The entry is optional, so an absent one is not wrong.
+priv fn own_annots_wrong_page(
+    data: [u8],
+    doc: pdf.Doc,
+    mut scan: FieldScan,
+    annotation: pdf.ObjId,
+    page_num: u32,
+) -> bool fails { pdf.Error } {
+    let .Some(value) = own_annots_raw(data, doc, mut scan, annotation, "P")? else { return false }
+    return kids_reference(doc, value) != page_num
+}
+
+/// Finds the value of `key` without following a reference.
+priv fn own_annots_raw(
+    data: [u8],
+    doc: pdf.Doc,
+    mut scan: FieldScan,
+    dict: pdf.ObjId,
+    key: str,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let entries: u64 = match (pdf.arena_get(doc.arena, dict)) {
+        .Dict { len, .. } => len.to_u64(),
+        _ => 0,
+    }
+    // The search is linear, so oversized dictionaries cost more.
+    field_spend(doc, mut scan, 1 + entries / 32)?
+    if entries == 0 {
+        return .None
+    }
+    let name = std.bytes.of_str(key)
+    return pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, name.view_of())
+}
+
+/// Stores the body of a cloned or corrected indirect annotation.
+/// A nonzero `parent` is the number of its cloned parent field.
+priv fn own_annots_write(
+    data: [u8],
+    doc: pdf.Doc,
+    mut owner: AnnotOwner,
+    entry: OwnedAnnot,
+    page_num: u32,
+    parent: u64,
+    numbers: Map<u32, u64>,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    let .Some(dict) = entry.dict else { return }
+    let body = own_annots_body(data, doc, owner, dict, page_num, parent, numbers)?
+    own_annots_store(mut owner, entry.num, move body, mut edits)?
+}
+
+/// Adds the parent fields of a cloned widget to the clones of its page and returns
+/// the new parent number. Returns zero when there is no parent field to clone.
+/// Fails when the widget has kids of its own, which would keep the old parent.
+priv fn own_annots_parent(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    owner: AnnotOwner,
+    entry: OwnedAnnot,
+    mut family: ParentFamily,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    if !entry.cloned {
+        return 0
+    }
+    let .Some(widget) = entry.dict else { return 0 }
+    let .Some(subtype) = field_child(data, mut doc, mut scan, widget, "Subtype")? else { return 0 }
+    if !is_name(data, doc, subtype.id, "Widget") {
+        return 0
+    }
+    // The kids may be on other pages, where the family check cannot see them.
+    let owned = field_child(data, mut doc, mut scan, widget, "Kids")?
+    if owned is .Some(kids) {
+        if is_nonempty(doc, kids.id) {
+            fail .Unsupported { what: "repeated widget that owns other widgets" }
+        }
+    }
+    let .Some(raw) = own_annots_raw(data, doc, mut scan, widget, "Parent")? else { return 0 }
+    // A field that a sibling already added passed these checks before.
+    if merged_family_known(doc, family, raw).is_none() {
+        let .Some(parent) = field_load(data, mut doc, mut scan, raw)? else { return 0 }
+        if !is_dict(doc, parent.id) {
+            return 0
+        }
+        if parent.num is .Some(parent_num) {
+            // Cloning the page structure would duplicate pages.
+            if owner.structure.contains(parent_num) {
+                return 0
+            }
+        }
+    }
+    let source = kids_reference(doc, entry.item)
+    return merged_family_add(data, mut doc, mut scan, mut family, raw, source, entry.num, mut edits)?
+}
+
+/// Rejects a repeated widget that is also a parent field of another one. It would
+/// be cloned once as a widget and once as a field, which splits the field tree.
+priv fn own_annots_check_family(
+    doc: pdf.Doc,
+    listed: Vec<OwnedAnnot>,
+    family: ParentFamily,
+) fails { pdf.Error } {
+    for i in 0..listed.len() {
+        let entry = listed[i]
+        if entry.cloned && merged_family_known(doc, family, entry.item).is_some() {
+            fail .Unsupported { what: "repeated widget that is also a parent field" }
+        }
+    }
+}
+
+/// Copies an annotation with a reference to its page.
+/// A nonzero `parent` replaces the Parent entry.
+priv fn own_annots_body(
+    data: [u8],
+    doc: pdf.Doc,
+    owner: AnnotOwner,
+    annotation: pdf.ObjId,
+    page_num: u32,
+    parent: u64,
+    numbers: Map<u32, u64>,
+) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, annotation) else {
+        fail .InvalidPageTree { msg: "an annotation is not a dictionary" }
+    }
+    let page_key = std.bytes.of_str("P")
+    let parent_key = std.bytes.of_str("Parent")
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        let is_page = kids_entry_is(data, doc, at, page_key.view_of())
+        let is_replaced = parent != 0 && kids_entry_is(data, doc, at, parent_key.view_of())
+        if !is_page && !is_replaced {
+            out.push_str(" ")
+            copy_key(mut out, data, doc, doc.arena.entries()[at].key)?
+            out.push_str(" ")
+            let related = own_annots_related(data, doc, at, numbers)
+            if related != 0 {
+                own_annots_push_ref(mut out, related)
+            } else {
+                copy_value(mut out, data, doc, doc.arena.entries()[at].val)?
+            }
+            own_annots_check_size(owner, out.len())?
+        }
+    }
+    if parent != 0 {
+        out.push_str(" /Parent ")
+        own_annots_push_ref(mut out, parent)
+    }
+    out.push_str(" /P ")
+    own_annots_push_ref(mut out, page_num.to_u64())
+    out.push_str(" >>")
+    own_annots_check_size(owner, out.len())?
+    return out.into_vec()
+}
+
+/// Returns the output number for an entry that refers to another annotation on
+/// the same page, such as a note and its popup. Returns zero for other entries.
+priv fn own_annots_related(data: [u8], doc: pdf.Doc, at: u64, numbers: Map<u32, u64>) -> u64 {
+    let target = kids_reference(doc, doc.arena.entries()[at].val)
+    if target == 0 {
+        return 0
+    }
+    let popup = std.bytes.of_str("Popup")
+    let reply = std.bytes.of_str("IRT")
+    let parent = std.bytes.of_str("Parent")
+    let is_markup_link = kids_entry_is(data, doc, at, popup.view_of()) || kids_entry_is(data, doc, at, reply.view_of())
+    if !is_markup_link && !kids_entry_is(data, doc, at, parent.view_of()) {
+        return 0
+    }
+    return numbers.lookup(target) ?? 0
+}
+
+/// Copies the page dictionary with an inline Annots array. Other entries,
+/// including the reference to the page contents, stay as they are.
+priv fn own_annots_page_body(
+    data: [u8],
+    doc: pdf.Doc,
+    owner: AnnotOwner,
+    page: pdf.ObjId,
+    page_num: u32,
+    listed: Vec<OwnedAnnot>,
+    numbers: Map<u32, u64>,
+) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, page) else {
+        fail .InvalidPageTree { msg: "a generated page is not a dictionary" }
+    }
+    let annots_key = std.bytes.of_str("Annots")
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        if !kids_entry_is(data, doc, at, annots_key.view_of()) {
+            out.push_str(" ")
+            copy_key(mut out, data, doc, doc.arena.entries()[at].key)?
+            out.push_str(" ")
+            copy_value(mut out, data, doc, doc.arena.entries()[at].val)?
+            own_annots_check_size(owner, out.len())?
+        }
+    }
+    out.push_str(" /Annots [")
+    for i in 0..listed.len() {
+        if i > 0 {
+            out.push_str(" ")
+        }
+        let entry = listed[i]
+        if entry.num != 0 {
+            own_annots_push_ref(mut out, entry.num)
+        } else if entry.dict is .Some(dict) {
+            let body = own_annots_body(data, doc, owner, dict, page_num, 0, numbers)?
+            out.push_bytes(body.view_of())
+        } else {
+            copy_value(mut out, data, doc, entry.item)?
+        }
+        own_annots_check_size(owner, out.len())?
+    }
+    out.push_str("] >>")
+    own_annots_check_size(owner, out.len())?
+    return out.into_vec()
+}
+
+priv fn own_annots_push_ref(mut out: std.bytes.Bytes, num: u64) {
+    out.push_u64(num)
+    out.push_str(" 0 R")
+}
+
+/// Charges and stores a finished body. Bodies are copied from `data`, which would
+/// undo an earlier edit, so an object with a pending edit is refused.
+priv fn own_annots_store(
+    mut owner: AnnotOwner,
+    num: u64,
+    move body: Vec<u8>,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    if edits.replacements.contains(num) {
+        fail .Unsupported { what: "page or annotation with a pending edit" }
+    }
+    own_annots_check_size(owner, body.len())?
+    owner.bytes_left -= body.len()
+    put_body(mut edits, num, move body)?
+}
+
+priv fn own_annots_check_size(owner: AnnotOwner, size: u64) fails { pdf.Error } {
+    if size > owner.bytes_left {
+        fail .LimitExceeded { what: "merged annotation output" }
+    }
+}
+
+priv fn own_annots_test_run(
+    data: [u8],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) -> u64 fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    return own_annotations_within(data, mut doc, pages.view_of(), mut edits, steps, bytes_left)?
+}
+
+/// Returns the number of changed annotations or the kind of failure.
+priv fn own_annots_test_outcome(data: [u8], mut edits: PartEdits, steps: u64, bytes_left: u64) -> str {
+    return match (try own_annots_test_run(data, mut edits, steps, bytes_left)) {
+        .Ok(changed) => "$changed",
+        .Err(error) => match (error) {
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageTree { .. } => "malformed",
+            .Unsupported { .. } => "unsupported",
+            _ => "other",
+        },
+    }
+}
+
+/// Runs a sample with the default limits. New objects start at 100.
+priv fn own_annots_test_pages(pages: Vec<str>, extras: Vec<str>, mut edits: PartEdits) -> str {
+    let bytes = annotation_sample_pdf(pages, extras)
+    return own_annots_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, OWN_ANNOTS_BYTES)
+}
+
+/// The body of a sample page with the given annotation list.
+priv fn own_annots_test_page(annots: str) -> str {
+    return "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Annots [${annots}] >>"
+}
+
+test "own annotations clones notes and links of a repeated page" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Text /P 3 0 R /Contents (A) >>",
+        "<< /Subtype /Link /Dest [3 0 R /Fit] >>",
+    ]
+    let bytes = annotation_sample_pdf(["/Annots [5 0 R 6 0 R]", "/Annots [5 0 R 6 0 R]"], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let pages = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let edits = link_test_edits(doc.declared_size)
+    assert(own_annotations(bytes.view_of(), mut doc, pages.view_of(), mut edits)? == 2)
+    // The first page and its annotations stay as they are.
+    assert(edits.replacements.len() == 3)
+    assert(edits.extra.len() == 2)
+    assert(link_test_body(edits, 7) == "<< /Subtype /Text /Contents <41> /P 4 0 R >>")
+    assert(link_test_body(edits, 8) == "<< /Subtype /Link /Dest [3 0 R /Fit] /P 4 0 R >>")
+    assert(link_test_body(edits, 4) == own_annots_test_page("7 0 R 8 0 R"))
+}
+
+test "own annotations gives each further copy its own clone" {
+    let pages: Vec<str> = ["/Annots 6 0 R", "/Annots 6 0 R", "/Annots 6 0 R"]
+    let edits = link_test_edits(100)
+    assert(own_annots_test_pages(pages, ["[7 0 R]", "<< /Subtype /Text >>"], mut edits) == "2")
+    assert(link_test_body(edits, 4) == own_annots_test_page("100 0 R"))
+    assert(link_test_body(edits, 5) == own_annots_test_page("101 0 R"))
+    assert(link_test_body(edits, 100) == "<< /Subtype /Text /P 4 0 R >>")
+    assert(link_test_body(edits, 101) == "<< /Subtype /Text /P 5 0 R >>")
+}
+
+test "own annotations leaves distinct annotations untouched" {
+    let pages: Vec<str> = ["/Annots [6 0 R 6 0 R null 99 0 R]", "/Annots [7 0 R null 99 0 R << /Subtype /Link >>]", ""]
+    let edits = link_test_edits(100)
+    let extras: Vec<str> = ["<< /Subtype /Text /P 3 0 R >>", "<< /Subtype /Text >>"]
+    assert(own_annots_test_pages(pages, extras, mut edits) == "0")
+    assert(edits.replacements.len() == 0)
+    assert(edits.extra.is_empty())
+}
+
+test "own annotations corrects a wrong page reference in place" {
+    let edits = link_test_edits(100)
+    let extras: Vec<str> = ["<< /Subtype /Text /P null >>", "<< /P 2 0 R /Subtype /Link >>"]
+    assert(own_annots_test_pages(["/Annots [4 0 R 5 0 R]"], extras, mut edits) == "2")
+    assert(edits.replacements.len() == 2)
+    assert(edits.extra.is_empty())
+    assert(link_test_body(edits, 4) == "<< /Subtype /Text /P 3 0 R >>")
+    assert(link_test_body(edits, 5) == "<< /Subtype /Link /P 3 0 R >>")
+}
+
+test "own annotations handles direct annotations" {
+    let edits = link_test_edits(100)
+    let direct = "/Annots [null << /Subtype /Text /P 3 0 R >>]"
+    assert(own_annots_test_pages([direct.clone(), direct], [], mut edits) == "1")
+    assert(edits.replacements.len() == 1)
+    assert(link_test_body(edits, 4) == own_annots_test_page("null << /Subtype /Text /P 4 0 R >>"))
+
+    // A list shared by two pages is written into the second one.
+    let shared = link_test_edits(100)
+    assert(own_annots_test_pages(["/Annots 5 0 R", "/Annots 5 0 R"], ["[<< /Subtype /Text >>]"], mut shared) == "1")
+    assert(shared.replacements.len() == 1)
+    assert(link_test_body(shared, 4) == own_annots_test_page("<< /Subtype /Text /P 4 0 R >>"))
+}
+
+test "own annotations connects cloned notes popups and replies" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Text /Popup 6 0 R >>",
+        "<< /Subtype /Popup /Parent 5 0 R >>",
+        "<< /Subtype /Text /IRT 5 0 R >>",
+    ]
+    let list = "/Annots [5 0 R 6 0 R 7 0 R]"
+    let edits = link_test_edits(100)
+    assert(own_annots_test_pages([list.clone(), list], extras, mut edits) == "3")
+    assert(link_test_body(edits, 100) == "<< /Subtype /Text /Popup 101 0 R /P 4 0 R >>")
+    assert(link_test_body(edits, 101) == "<< /Subtype /Popup /Parent 100 0 R /P 4 0 R >>")
+    assert(link_test_body(edits, 102) == "<< /Subtype /Text /IRT 100 0 R /P 4 0 R >>")
+}
+
+test "own annotations clones a text widget without a parent field" {
+    let edits = link_test_edits(100)
+    let extras: Vec<str> = ["<< /Subtype /Widget /FT /Tx /T (a) >>", "<< /Subtype /Widget /Parent 2 0 R >>"]
+    assert(own_annots_test_pages(["/Annots [5 0 R 6 0 R]", "/Annots [5 0 R 6 0 R]"], extras, mut edits) == "2")
+    assert(edits.extra.len() == 2)
+    assert(link_test_body(edits, 100) == "<< /Subtype /Widget /FT /Tx /T <61> /P 4 0 R >>")
+    // The page tree is not a form field.
+    assert(link_test_body(edits, 101) == "<< /Subtype /Widget /Parent 2 0 R /P 4 0 R >>")
+}
+
+test "own annotations clones the parent field of a text widget" {
+    let extras: Vec<str> = ["<< /Subtype /Widget /Parent 6 0 R >>", "<< /FT /Tx /T (a) /Kids [5 0 R] >>"]
+    let bytes = annotation_sample_pdf(["/Annots [5 0 R]", "/Annots [5 0 R]"], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let pages = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let edits = link_test_edits(doc.declared_size)
+    assert(own_annotations(bytes.view_of(), mut doc, pages.view_of(), mut edits)? == 1)
+    // The widget is reserved first, so its only new parent follows it.
+    assert(edits.extra.len() == 2)
+    assert(link_test_body(edits, 7) == "<< /Subtype /Widget /Parent 8 0 R /P 4 0 R >>")
+    assert(link_test_body(edits, 4) == own_annots_test_page("7 0 R"))
+    assert(link_test_body(edits, 5) == "missing")
+}
+
+/// Repeats a page with widgets 5 and 6. The fields start at object 7.
+priv fn own_annots_test_siblings(parents: Vec<str>, fields: Vec<str>, mut edits: PartEdits) -> str {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget ${parents[0]} >>",
+        "<< /Subtype /Widget ${parents[1]} >>",
+    ]
+    for i in 0..fields.len() {
+        extras.push(fields[i].clone())
+    }
+    return own_annots_test_pages(["/Annots [5 0 R 6 0 R]", "/Annots [5 0 R 6 0 R]"], extras, mut edits)
+}
+
+test "own annotations keeps radio siblings together on every repeated page" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /AS /A /Parent 8 0 R >>",
+        "<< /Subtype /Widget /AS /Off /Parent 8 0 R >>",
+        "<< /FT /Btn /T (r) /Ff 32768 /V /A /Kids [7 0 R 9 0 R 6 0 R] >>",
+        "<< /Subtype /Widget /Parent 8 0 R >>",
+    ]
+    let list = "/Annots [6 0 R 7 0 R]"
+    let edits = link_test_edits(100)
+    assert(own_annots_test_pages([list.clone(), list.clone(), list], extras, mut edits) == "4")
+    assert(edits.extra.len() == 6)
+    assert(link_test_body(edits, 100) == "<< /Subtype /Widget /AS /A /Parent 102 0 R /P 4 0 R >>")
+    assert(link_test_body(edits, 101) == "<< /Subtype /Widget /AS /Off /Parent 102 0 R /P 4 0 R >>")
+    // Kids keep the source order, and the widget outside the page is left out.
+    assert(link_test_body(edits, 102) == "<< /FT /Btn /T <72> /Ff 32768 /V /A /Kids [101 0 R 100 0 R] >>")
+    assert(link_test_body(edits, 103) == "<< /Subtype /Widget /AS /A /Parent 105 0 R /P 5 0 R >>")
+    assert(link_test_body(edits, 105) == "<< /FT /Btn /T <72> /Ff 32768 /V /A /Kids [104 0 R 103 0 R] >>")
+    assert(link_test_body(edits, 8) == "missing")
+}
+
+test "own annotations shares the ancestor of text fields" {
+    let fields: Vec<str> = [
+        "<< /T (a) /Parent 9 0 R /Kids [5 0 R] >>",
+        "<< /T (b) /Parent 9 0 R /Kids [6 0 R] >>",
+        "<< /T (form) /FT /Tx /Kids [7 0 R 10 0 R 8 0 R] >>",
+        "<< /T (other) /Parent 9 0 R >>",
+    ]
+    let edits = link_test_edits(100)
+    assert(own_annots_test_siblings(["/Parent 7 0 R", "/Parent 8 0 R"], fields, mut edits) == "2")
+    assert(edits.extra.len() == 5)
+    assert(link_test_body(edits, 100) == "<< /Subtype /Widget /Parent 102 0 R /P 4 0 R >>")
+    assert(link_test_body(edits, 101) == "<< /Subtype /Widget /Parent 104 0 R /P 4 0 R >>")
+    assert(link_test_body(edits, 102) == "<< /T <61> /Parent 103 0 R /Kids [100 0 R] >>")
+    assert(link_test_body(edits, 103) == "<< /T <666F726D> /FT /Tx /Kids [102 0 R 104 0 R] >>")
+    assert(link_test_body(edits, 104) == "<< /T <62> /Parent 103 0 R /Kids [101 0 R] >>")
+}
+
+test "own annotations rejects inconsistent parents of siblings" {
+    let parents: Vec<str> = ["/Parent 7 0 R", "/Parent 7 0 R"]
+    let edits = link_test_edits(100)
+    assert(own_annots_test_siblings(parents, ["<< /FT /Tx /Kids [5 0 R] >>"], mut edits) == "malformed")
+    let no_kids = link_test_edits(100)
+    assert(own_annots_test_siblings(parents, ["<< /FT /Tx >>"], mut no_kids) == "malformed")
+    let odd_kids = link_test_edits(100)
+    assert(own_annots_test_siblings(parents, ["<< /FT /Tx /Kids 7 >>"], mut odd_kids) == "malformed")
+    // Widget 5 is also the parent of widget 6.
+    let nested = link_test_edits(100)
+    assert(own_annots_test_siblings(["/T (a) /Kids [6 0 R]", "/Parent 5 0 R"], [], mut nested) == "unsupported")
+    // Without a Kids entry only the family check finds the conflict.
+    let unlisted = link_test_edits(100)
+    assert(own_annots_test_siblings(["/T (a)", "/Parent 5 0 R"], [], mut unlisted) == "unsupported")
+    // A kid that is listed twice still has a clear position.
+    let twice = link_test_edits(100)
+    assert(own_annots_test_siblings(parents, ["<< /Kids [6 0 R 5 0 R 6 0 R] >>"], mut twice) == "2")
+    assert(link_test_body(twice, 102) == "<< /Kids [101 0 R 100 0 R] >>")
+}
+
+test "own annotations rejects a repeated widget with kids on another page" {
+    let pages: Vec<str> = ["/Annots [7 0 R]", "/Annots [8 0 R]", "/Annots [7 0 R]", "/Annots [8 0 R]"]
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /FT /Tx /T (a) /Kids [8 0 R] >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+    ]
+    let edits = link_test_edits(100)
+    assert(own_annots_test_pages(pages, extras, mut edits) == "unsupported")
+}
+
+test "own annotations accepts widgets whose kids need no clone" {
+    // The widget with kids is listed only once.
+    let owner: Vec<str> = ["<< /Subtype /Widget /T (a) /Kids [6 0 R] >>", "<< /Subtype /Widget /Parent 5 0 R >>"]
+    let single = link_test_edits(100)
+    assert(own_annots_test_pages(["/Annots [5 0 R]", "/Annots [6 0 R]"], owner, mut single) == "0")
+    // An empty Kids array owns nothing.
+    let empty = link_test_edits(100)
+    let childless: Vec<str> = ["<< /Subtype /Widget /T (a) /Kids [] >>"]
+    assert(own_annots_test_pages(["/Annots [5 0 R]", "/Annots [5 0 R]"], childless, mut empty) == "1")
+    assert(link_test_body(empty, 100) == "<< /Subtype /Widget /T <61> /Kids [] /P 4 0 R >>")
+}
+
+test "own annotations rejects button options of siblings" {
+    let edits = link_test_edits(100)
+    let button: Vec<str> = ["<< /FT /Btn /Opt [(a) (b)] /Kids [5 0 R 6 0 R] >>"]
+    assert(own_annots_test_siblings(["/Parent 7 0 R", "/Parent 7 0 R"], button, mut edits) == "unsupported")
+    // Field 7 is a choice, but widget 6 inherits the options without a type.
+    let mixed: Vec<str> = ["<< /FT /Ch /Parent 8 0 R /Kids [5 0 R] >>", "<< /Opt [(a)] /Kids [7 0 R 6 0 R] >>"]
+    let inherited = link_test_edits(100)
+    assert(own_annots_test_siblings(["/Parent 7 0 R", "/Parent 8 0 R"], mixed, mut inherited) == "unsupported")
+}
+
+test "own annotations charges shared parents to the output limit" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /FT /Tx /Kids [5 0 R 6 0 R] >>",
+    ]
+    let bytes = annotation_sample_pdf(["/Annots [5 0 R 6 0 R]", "/Annots [5 0 R 6 0 R]"], extras)
+    let edits = link_test_edits(100)
+    assert(own_annots_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, OWN_ANNOTS_BYTES) == "2")
+    let size = link_test_body(edits, 4).len()
+    for num in 100..103 {
+        size += link_test_body(edits, num).len()
+    }
+    let exact = link_test_edits(100)
+    assert(own_annots_test_outcome(bytes.view_of(), mut exact, FIELD_STEPS, size) == "2")
+    let small = link_test_edits(100)
+    assert(own_annots_test_outcome(bytes.view_of(), mut small, FIELD_STEPS, size - 1) == "limit")
+}
+
+test "own annotations rejects malformed lists and pending edits" {
+    let edits = link_test_edits(100)
+    assert(own_annots_test_pages(["/Annots 7"], [], mut edits) == "malformed")
+    assert(own_annots_test_pages(["/Annots [7]"], [], mut edits) == "malformed")
+    assert(edits.replacements.len() == 0)
+    put_body(mut edits, 4, std.bytes.of_str("null"))?
+    assert(own_annots_test_pages(["/Annots [4 0 R]"], ["<< /Subtype /Text /P null >>"], mut edits) == "unsupported")
+    assert(link_test_body(edits, 4) == "null")
+}
+
+test "own annotations bounds work and output" {
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R]"], ["<< /Subtype /Text /P null >>"])
+    let expected = "<< /Subtype /Text /P 3 0 R >>"
+    let edits = link_test_edits(100)
+    assert(own_annots_test_outcome(bytes.view_of(), mut edits, 2, OWN_ANNOTS_BYTES) == "limit")
+    assert(own_annots_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, expected.len() - 1) == "limit")
+    assert(edits.replacements.len() == 0)
+    assert(own_annots_test_outcome(bytes.view_of(), mut edits, FIELD_STEPS, expected.len()) == "1")
+    assert(link_test_body(edits, 4) == expected)
+
+    // Unchanged pages need no output.
+    let plain = annotation_sample_pdf(["/Annots [4 0 R]"], ["<< /Subtype /Text >>"])
+    let untouched = link_test_edits(100)
+    assert(own_annots_test_outcome(plain.view_of(), mut untouched, FIELD_STEPS, 0) == "0")
+}

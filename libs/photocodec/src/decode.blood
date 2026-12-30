@@ -1,0 +1,212 @@
+namespace photocodec
+
+priv const MAX_INPUT_BYTES: u64 = 536870912
+priv const MAX_PIXELS: u64 = 40000000
+priv const HIGH_WORD: u64 = 4294967296
+
+// Four-character codes, read as big-endian numbers.
+priv const RIFF: u64 = 0x52494646
+priv const WEBP: u64 = 0x57454250
+priv const FTYP: u64 = 0x66747970
+priv const HEIC: u64 = 0x68656963
+priv const HEIX: u64 = 0x68656978
+priv const HEIM: u64 = 0x6865696D
+priv const HEIS: u64 = 0x68656973
+priv const MIF1: u64 = 0x6D696631
+
+/// Native photo decoders. Slices cross as pointer plus size_t and are
+/// valid only during the call.
+/// Size holds width in the high 32 bits and height in the low 32 bits.
+/// The sentinel u64.MAX means over budget and 0 means invalid. Decode fills exactly width * height * 4 bytes of straight RGBA,
+/// top row first, and returns 1 on success.
+pub extern service PhotoDecoder {
+    fn heif_size(data: [u8]) -> u64 = "bp_heif_size"
+    fn heif_decode(data: [u8], mut out: [u8]) -> i32 = "bp_heif_decode"
+    fn webp_size(data: [u8]) -> u64 = "bp_webp_size"
+    fn webp_decode(data: [u8], mut out: [u8]) -> i32 = "bp_webp_decode"
+}
+
+/// Recognizes WebP and HEIF photos by signature only.
+/// A damaged photo can be recognized here and still fail to decode.
+pub fn supports(data: [u8]) -> bool {
+    return is_webp(data) || is_heif(data)
+}
+
+priv fn decode(data: [u8], webp: bool, size: u64) -> Option<image.Image> needs { PhotoDecoder } {
+    let count = rgba_bytes(size)
+    if count == 0 { return .None }
+
+    let raw = std.bytes.Bytes.zeroed(count)
+    let status = if webp {
+        PhotoDecoder.webp_decode(data, mut raw.slice_mut(0, count))
+    } else {
+        PhotoDecoder.heif_decode(data, mut raw.slice_mut(0, count))
+    }
+    if status != 1 { return .None }
+
+    let w = (size / HIGH_WORD).to_u32()
+    let h = (size % HIGH_WORD).to_u32()
+    return .Some(image.Image { w: w, h: h, pixels: std.bytes.Bytes.into_vec(move raw) })
+}
+
+/// Buffer size for a packed width and height, or 0 when out of range.
+priv fn rgba_bytes(size: u64) -> u64 {
+    // Two 32-bit factors cannot overflow the 64-bit product.
+    let pixels = (size / HIGH_WORD) * (size % HIGH_WORD)
+    if pixels > MAX_PIXELS { return 0 }
+    return pixels * 4
+}
+
+priv fn is_webp(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    return code_at(data, 0) == RIFF && code_at(data, 8) == WEBP
+}
+
+/// Accepts a HEVC still brand anywhere in the file type box.
+/// The generic brand counts only as the major brand, because AVIF lists it too.
+priv fn is_heif(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    let box_size = code_at(data, 0)
+    if box_size < 16 || code_at(data, 4) != FTYP { return false }
+    let major = code_at(data, 8)
+    if major == MIF1 || is_hevc_still(major) { return true }
+
+    // Compatible brands follow the major brand and its minor version.
+    let end = if box_size < data.len() { box_size } else { data.len() }
+    let at: u64 = 16
+    while at + 4 <= end {
+        let brand = code_at(data, at)
+        if is_hevc_still(brand) { return true }
+        at += 4
+    }
+    return false
+}
+
+priv fn is_hevc_still(brand: u64) -> bool {
+    return brand == HEIC || brand == HEIX || brand == HEIM || brand == HEIS
+}
+
+/// The caller must check that four bytes are available.
+priv fn code_at(data: [u8], at: u64) -> u64 {
+    let high = data[at].to_u64() * 256 + data[at + 1].to_u64()
+    let low = data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
+    return high * 65536 + low
+}
+
+/// Builds a file type box with one compatible brand.
+priv fn sample_ftyp(major: str, compatible: str) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_be(20)
+    raw.push_str("ftyp")
+    raw.push_str(major)
+    raw.push_u32_be(0)
+    raw.push_str(compatible)
+    return std.bytes.Bytes.into_vec(move raw)
+}
+
+test "supports recognizes webp" {
+    assert(supports(std.bytes.of_str("RIFF0000WEBP")))
+}
+
+test "supports rejects other riff files and short webp" {
+    assert(supports(std.bytes.of_str("RIFF0000WAVE")) == false)
+    assert(supports(std.bytes.of_str("RIFF0000WEB")) == false)
+}
+
+test "supports recognizes heif major brands" {
+    assert(supports(sample_ftyp("heic", "mif1")))
+    assert(supports(sample_ftyp("heix", "mif1")))
+    assert(supports(sample_ftyp("heim", "mif1")))
+    assert(supports(sample_ftyp("heis", "mif1")))
+    assert(supports(sample_ftyp("mif1", "miaf")))
+}
+
+test "supports recognizes heif compatible brand" {
+    assert(supports(sample_ftyp("msf1", "heic")))
+}
+
+test "supports rejects avif and video brands" {
+    assert(supports(sample_ftyp("avif", "mif1")) == false)
+    assert(supports(sample_ftyp("isom", "mp42")) == false)
+}
+
+test "supports ignores brands outside the box" {
+    let data = sample_ftyp("isom", "heic")
+    assert(supports(data))
+    data[3] = 16
+    assert(supports(data) == false)
+}
+
+test "supports rejects malformed or unknown input" {
+    assert(supports([]) == false)
+    assert(supports([0xFF, 0xD8, 0xFF]) == false)
+    assert(supports(std.bytes.of_str("ftypheicmif1")) == false)
+    let data = sample_ftyp("heic", "mif1")
+    data[3] = 8
+    assert(supports(data) == false)
+}
+
+test "rgba bytes refuses zero dimensions" {
+    assert(rgba_bytes(0) == 0)
+    assert(rgba_bytes(10) == 0)
+    assert(rgba_bytes(10 * HIGH_WORD) == 0)
+}
+
+test "rgba bytes enforces pixel limit" {
+    assert(rgba_bytes(3 * HIGH_WORD + 2) == 24)
+    assert(rgba_bytes(8000 * HIGH_WORD + 5000) == 160000000)
+    assert(rgba_bytes(8001 * HIGH_WORD + 5000) == 0)
+    assert(rgba_bytes(std.u64.MAX) == 0)
+}
+
+/// Limit input files and normalized buffers independently. Never count the
+/// same image twice against a single allowance.
+@derive(Copy)
+pub struct Budget {
+    pub remaining: u64 = MAX_INPUT_BYTES
+    priv storage: u64 = MAX_INPUT_BYTES
+}
+
+pub fn new_budget() -> Budget { Budget {} }
+
+pub enum Import {
+    Ready { bytes: Vec<u8>, converted_photo: bool }
+    Rejected { reason: str }
+}
+
+/// Count one original once even if several pages still refer to it.
+pub fn charge(mut budget: Budget, length: u64, stored: u64) -> bool {
+    if length > budget.remaining || stored > budget.storage { return false }
+    budget.remaining -= length
+    budget.storage -= stored
+    true
+}
+
+priv fn retain(mut budget: Budget, length: u64, move bytes: Vec<u8>, converted_photo: bool) -> Import {
+    if !charge(mut budget, length, bytes.len()) { return .Rejected { reason: "input_too_large" } }
+    .Ready { bytes, converted_photo }
+}
+
+/// Preserve core formats and convert recognized photos to upright, lossless PNG.
+pub fn normalize(mut budget: Budget, move bytes: Vec<u8>) -> Import needs { PhotoDecoder } {
+    let length = bytes.len()
+    if length > budget.remaining { return .Rejected { reason: "input_too_large" } }
+    let webp = is_webp(bytes.view_of())
+    if !webp && !is_heif(bytes.view_of()) { return retain(mut budget, length, move bytes, false) }
+    let size = if webp { PhotoDecoder.webp_size(bytes.view_of()) } else { PhotoDecoder.heif_size(bytes.view_of()) }
+    if size == std.u64.MAX { return .Rejected { reason: "input_too_large" } }
+    let decoded = decode(bytes.view_of(), webp, size) ?? return .Rejected { reason: "decode_failed" }
+    let png = image.png_encode(decoded) ?? return .Rejected { reason: "decode_failed" }
+    retain(mut budget, length, move png, true)
+}
+
+test "storage and input budgets are independent and atomic" {
+    let budget = Budget { remaining: 6, storage: 5 }
+    assert(retain(mut budget, 1, [1, 2, 3, 4], true) is .Ready { .. })
+    assert(budget.remaining == 5 && budget.storage == 1)
+    assert(retain(mut budget, 2, [1, 2], true) is .Rejected { .. })
+    assert(retain(mut budget, 6, [1], true) is .Rejected { .. })
+    assert(budget.remaining == 5 && budget.storage == 1)
+    assert(retain(mut budget, 5, [1], true) is .Ready { .. })
+    assert(budget.remaining == 0 && budget.storage == 0)
+}

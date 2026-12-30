@@ -1,0 +1,262 @@
+namespace bloodypdf
+
+/// Most objects that one reachability walk loads.
+priv const PART_UNUSED_MAX_LOADS: u64 = 1000000
+
+/// Most arena nodes that one walk may add to the parsed document.
+priv const PART_UNUSED_MAX_NODES: u64 = 8000000
+
+/// Objects found so far. Each number enters `pending` once, when it is first seen.
+priv struct UnusedWalk {
+    priv total: u64,
+    priv seen: Set<u64>,
+    priv pending: Vec<u32>,
+}
+
+/// Replaces every object that the catalog cannot reach with null and returns their count.
+/// `doc` is the parsed form of `data`, a restored part with catalog object 1.
+/// `edits` must be empty and sized for that part. It stays empty when the walk fails.
+/// Loads at most `PART_UNUSED_MAX_LOADS` objects and never reads stream contents.
+priv fn remove_unused(data: [u8], mut doc: pdf.Doc, mut edits: PartEdits) -> u64 fails { pdf.Error } {
+    return remove_unused_within(data, mut doc, mut edits, PART_UNUSED_MAX_LOADS)?
+}
+
+priv fn remove_unused_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut edits: PartEdits,
+    max_loads: u64,
+) -> u64 fails { pdf.Error } {
+    unused_check_input(data, doc, edits)?
+    let total = edits.total
+    let seen = unused_reachable(data, mut doc, total, max_loads)?
+    let removed: u64 = 0
+    for num in 1..total {
+        if !seen.contains(num) {
+            put_body(mut edits, num, std.bytes.of_str("null"))?
+            removed += 1
+        }
+    }
+    return removed
+}
+
+priv fn unused_check_input(data: [u8], doc: pdf.Doc, edits: PartEdits) fails { pdf.Error } {
+    let .Some((root_num, root_gen)) = doc.root_ref else { fail .InvalidTrailer }
+    // Cross-reference streams could use objects that the catalog never mentions.
+    if root_num != 1 || root_gen != 0 || doc.has_xref_stream {
+        fail .InvalidTrailer
+    }
+    // Every object takes more than one byte, so a larger size cannot be genuine.
+    if edits.total != doc.declared_size || edits.total < 2 || edits.total > data.len() {
+        fail .InvalidTrailer
+    }
+    if edits.replacements.len() > 0 || !edits.extra.is_empty() {
+        fail .Unsupported { what: "removing unused objects from an edited part" }
+    }
+}
+
+/// Follows references iteratively from object 1, so cycles and long chains are safe.
+priv fn unused_reachable(
+    data: [u8],
+    mut doc: pdf.Doc,
+    total: u64,
+    max_loads: u64,
+) -> Set<u64> fails { pdf.Error } {
+    let max_nodes = arena_nodes(doc) + PART_UNUSED_MAX_NODES
+    let walk = UnusedWalk { total: total, seen: Set.new(), pending: [] }
+    unused_mark(mut walk, 1)
+    let loaded: u64 = 0
+    while loaded < walk.pending.len() {
+        if loaded >= max_loads || arena_nodes(doc) > max_nodes {
+            fail .LimitExceeded { what: "unused object scan" }
+        }
+        let id = pdf.get_obj(data, mut doc, walk.pending[loaded])?
+        loaded += 1
+        unused_scan(mut walk, doc, id, 0)?
+    }
+    return walk.seen
+}
+
+/// Queues a number once. References outside the file mean null and need no visit.
+priv fn unused_mark(mut walk: UnusedWalk, num: u32) {
+    let key = num.to_u64()
+    if key == 0 || key >= walk.total || walk.seen.contains(key) {
+        return
+    }
+    let _ = walk.seen.insert(key)
+    walk.pending.push(num)
+}
+
+/// Marks the references in one direct value. `depth` counts the enclosing containers.
+/// The generation is ignored, so an unusual reference still keeps its object.
+priv fn unused_scan(mut walk: UnusedWalk, doc: pdf.Doc, id: pdf.ObjId, depth: u64) fails { pdf.Error } {
+    match (pdf.arena_get(doc.arena, id)) {
+        .Ref { num, .. } => { unused_mark(mut walk, num) }
+        .Array { start, len } => {
+            part_value_check_depth(depth)?
+            let items = doc.arena.items()
+            for i in 0..len.to_u64() {
+                unused_scan(mut walk, doc, items[start.to_u64() + i], depth + 1)?
+            }
+        }
+        .Dict { start, len } => {
+            part_value_check_depth(depth)?
+            let entries = doc.arena.entries()
+            for i in 0..len.to_u64() {
+                unused_scan(mut walk, doc, entries[start.to_u64() + i].val, depth + 1)?
+            }
+        }
+        .Stream { dict, .. } => {
+            part_value_check_depth(depth)?
+            unused_scan(mut walk, doc, dict, depth + 1)?
+        }
+        _ => { return }
+    }
+}
+
+/// Builds a one-page part. Object 3 is the page and `extras` start at object 4.
+priv fn unused_test_part(page: str, extras: Vec<Vec<u8>>) -> Vec<u8> fails { pdf.Error } {
+    let nums: Vec<u64> = [1, 3]
+    let bodies: Vec<Vec<u8>> = [
+        part_test_catalog(),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> $page >>"),
+    ]
+    for i in 0..extras.len() {
+        nums.push(i + 4)
+        bodies.push(extras[i].clone())
+    }
+    nums.push(2)
+    bodies.push(part_test_root())
+    return part_test_file(nums, bodies)?
+}
+
+/// Lists the objects that were replaced with null, in number order.
+priv fn unused_test_removed(data: [u8], max_loads: u64) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let edits = part_test_edits(doc.declared_size)
+    let count = remove_unused_within(data, mut doc, mut edits, max_loads)?
+    let expected = std.bytes.of_str("null")
+    let removed: Vec<str> = []
+    for num in 1..edits.total {
+        if edits.replacements.get_view(num) is .Some(body) {
+            if !part_test_same(body.view_of(), expected.view_of()) {
+                return "unexpected body"
+            }
+            removed.push("$num")
+        }
+    }
+    if count != removed.len() {
+        return "unexpected count"
+    }
+    return std.text.join(removed, " ")
+}
+
+priv fn unused_test_outcome(data: [u8], max_loads: u64) -> str {
+    return match (try unused_test_removed(data, max_loads)) {
+        .Ok(removed) => removed,
+        .Err(error) => part_value_error(error),
+    }
+}
+
+priv fn unused_test_depth(data: [u8], depth: u64) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let page = pdf.get_obj(data, mut doc, 3)?
+    let walk = UnusedWalk { total: doc.declared_size, seen: Set.new(), pending: [] }
+    return match (try unused_scan(mut walk, doc, page, depth)) {
+        .Ok(_) => "scanned",
+        .Err(error) => part_value_error(error),
+    }
+}
+
+test "remove unused drops abandoned actions and arrays" {
+    let data = unused_test_part("/Annots [4 0 R]", [
+        std.bytes.of_str("<< /Subtype /Link /Rect [0 0 1 1] >>"),
+        std.bytes.of_str("<< /S /GoTo /D 6 0 R >>"),
+        std.bytes.of_str("[7 0 R /Fit]"),
+        std.bytes.of_str("<< /Secret (text) >>"),
+    ])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    assert(remove_unused(data.view_of(), mut doc, mut edits)? == 3)
+    assert(!edits.replacements.contains(4))
+
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    let found = inventory(rebuilt.view_of())?
+    assert(found.links)
+    assert(unused_test_outcome(data.view_of(), 100) == "5 6 7")
+}
+
+test "remove unused keeps shared and cyclic references" {
+    let data = unused_test_part("/First 4 0 R /Second << /Nested [5 0 R 99 0 R] >>", [
+        std.bytes.of_str("<< /Next 5 0 R /Shared 6 0 R >>"),
+        std.bytes.of_str("<< /Prev 4 0 R /Shared 6 0 R >>"),
+        std.bytes.of_str("[(shared)]"),
+        // An abandoned cycle that points at a retained object.
+        std.bytes.of_str("<< /Next 8 0 R /Shared 6 0 R >>"),
+        std.bytes.of_str("[7 0 R]"),
+    ])?
+    assert(unused_test_outcome(data.view_of(), 100) == "7 8")
+}
+
+test "remove unused changes nothing when every object is reachable" {
+    let data = unused_test_part("/Extra 4 0 R", [std.bytes.of_str("(kept)")])?
+    assert(unused_test_outcome(data.view_of(), 100) == "")
+}
+
+test "remove unused reads stream dictionaries but not payloads" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0)
+    payload.push_byte(255)
+    payload.push_str(" << /Fake 5 0 R >> [5 0 R] ")
+    let stream = std.bytes.Bytes.new()
+    stream.push_str("<< /Length ${payload.len()} /Extra [6 0 R] >>\nstream\n")
+    stream.push_bytes(payload.view_of())
+    stream.push_str("\nendstream")
+    let data = unused_test_part("/Contents 4 0 R", [
+        stream.into_vec(),
+        std.bytes.of_str("(only named in the payload)"),
+        std.bytes.of_str("(named in the dictionary)"),
+    ])?
+    assert(unused_test_outcome(data.view_of(), 100) == "5")
+}
+
+test "remove unused stops at its load limit without edits" {
+    let data = unused_test_part("", [std.bytes.of_str("(unused)")])?
+    assert(unused_test_outcome(data.view_of(), 3) == "4")
+    assert(unused_test_outcome(data.view_of(), 2) == "limit")
+
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    let stopped = match (try remove_unused_within(data.view_of(), mut doc, mut edits, 2)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert(stopped)
+    assert(edits.replacements.len() == 0)
+}
+
+test "remove unused bounds direct nesting" {
+    let data = unused_test_part("", [])?
+    // The page holds a MediaBox array, which is one level below the page.
+    assert(unused_test_depth(data.view_of(), PART_VALUE_MAX_DEPTH - 2)? == "scanned")
+    assert(unused_test_depth(data.view_of(), PART_VALUE_MAX_DEPTH - 1)? == "depth")
+}
+
+test "remove unused rejects edits that do not match" {
+    let data = unused_test_part("", [])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let wrong_size = part_test_edits(doc.declared_size + 1)
+    let size_result = match (try remove_unused(data.view_of(), mut doc, mut wrong_size)) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(size_result == "trailer")
+
+    let used = part_test_edits(doc.declared_size)
+    put_body(mut used, 3, std.bytes.of_str("null"))?
+    let used_result = match (try remove_unused(data.view_of(), mut doc, mut used)) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(used_result == "unsupported")
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bloodypdf"
+    caps: []
+    deps: [
+        Dep { name: "pdf", source: .Blood, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+}

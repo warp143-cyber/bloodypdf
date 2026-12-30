@@ -1,0 +1,372 @@
+namespace bloodypdf
+
+/// Lookups allowed while cleaning one generated chapter.
+priv const MAX_LINK_STEPS: u64 = 1000000
+
+/// Bytes of rebuilt page dictionaries allowed for one chapter.
+priv const MAX_LINK_BYTES: u64 = 8388608
+
+/// Arena growth allowed beyond the parsed page tree.
+priv const MAX_LINK_NODES: u64 = 1000000
+priv const MAX_LINK_POOL: u64 = 8388608
+
+/// The local link targets with the work still allowed.
+priv struct LinkCleaner {
+    /// Object numbers of the pages in this chapter.
+    priv targets: Set<u64>,
+    /// Link objects already replaced with null.
+    priv nulled: Set<u64>,
+    priv steps: u64,
+    priv bytes_left: u64,
+    priv max_nodes: u64,
+    priv max_pool: u64,
+}
+
+/// Removes links whose local destination is not a page of the generated
+/// chapter and returns the number of removed annotation list entries.
+/// The generated catalog has no destination names, so named destinations are
+/// unresolved. Pages without broken links are left untouched.
+priv fn clean_links(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    return clean_links_within(data, mut doc, pages, mut edits, MAX_LINK_STEPS, MAX_LINK_BYTES)?
+}
+
+priv fn clean_links_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) -> u64 fails { pdf.Error } {
+    let targets: Set<u64> = Set.new()
+    for i in 0..pages.len() {
+        let num = pages[i].obj_num.to_u64()
+        if !targets.insert(num) {
+            fail .InvalidPageTree { msg: "page object $num is listed twice" }
+        }
+    }
+    let nulled: Set<u64> = Set.new()
+    let max_nodes = arena_nodes(doc) + MAX_LINK_NODES
+    let max_pool = pdf.arena_mark(doc.arena).pool + MAX_LINK_POOL
+    let cleaner = LinkCleaner {
+        targets: move targets,
+        nulled: move nulled,
+        steps: steps,
+        bytes_left: bytes_left,
+        max_nodes: max_nodes,
+        max_pool: max_pool,
+    }
+    let removed: u64 = 0
+    for i in 0..pages.len() {
+        removed += link_clean_page(data, mut doc, mut cleaner, pages[i].obj_num, mut edits)?
+    }
+    return removed
+}
+
+priv fn link_clean_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    page_num: u32,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    link_spend(doc, mut cleaner, 1)?
+    let page = pdf.get_obj(data, mut doc, page_num)?
+    let annots = link_lookup(data, mut doc, mut cleaner, page, "Annots")?
+    let .Some(list) = annots else { return 0 }
+    // A malformed Annots value holds no links, so the page stays as it is.
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else { return 0 }
+
+    // Slots of the arena's shared array storage that stay in the list.
+    let kept: Vec<u64> = []
+    for i in 0..len.to_u64() {
+        let slot = start.to_u64() + i
+        if link_is_broken(data, mut doc, mut cleaner, slot)? {
+            link_null_object(doc, mut cleaner, slot, mut edits)?
+        } else {
+            kept.push(slot)
+        }
+    }
+    let removed = len.to_u64() - kept.len()
+    if removed > 0 {
+        let body = link_page_body(data, doc, mut cleaner, page, kept)?
+        put_body(mut edits, page_num.to_u64(), move body)?
+    }
+    return removed
+}
+
+/// Tells whether an annotation is a link that only has unusable local targets.
+/// Actions other than GoTo, such as URI and GoToR, always keep the link.
+priv fn link_is_broken(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    slot: u64,
+) -> bool fails { pdf.Error } {
+    // A dangling or null entry resolves to nothing and has no subtype.
+    let annotation = doc.arena.items()[slot]
+    let subtype = link_lookup(data, mut doc, mut cleaner, annotation, "Subtype")?
+    let .Some(kind) = subtype else { return false }
+    if !is_name(data, doc, kind, "Link") {
+        return false
+    }
+
+    let broken = false
+    let dest = link_lookup(data, mut doc, mut cleaner, annotation, "Dest")?
+    if dest is .Some(target) {
+        if link_reaches_page(doc, cleaner, target) {
+            return false
+        }
+        broken = true
+    }
+
+    let action = link_lookup(data, mut doc, mut cleaner, annotation, "A")?
+    let .Some(action_id) = action else { return broken }
+    let action_type = link_lookup(data, mut doc, mut cleaner, action_id, "S")?
+    let .Some(type_id) = action_type else { return broken }
+    if !is_name(data, doc, type_id, "GoTo") {
+        return false
+    }
+    let action_dest = link_lookup(data, mut doc, mut cleaner, action_id, "D")?
+    let .Some(target) = action_dest else { return true }
+    return !link_reaches_page(doc, cleaner, target)
+}
+
+/// Checks that an explicit destination starts with a reference to a chapter page.
+/// Names, strings, null pages and page indexes do not reach one.
+priv fn link_reaches_page(doc: pdf.Doc, cleaner: LinkCleaner, dest: pdf.ObjId) -> bool {
+    let .Array { start, len } = pdf.arena_get(doc.arena, dest) else { return false }
+    if len == 0 {
+        return false
+    }
+    let first = doc.arena.items()[start.to_u64()]
+    return match (pdf.arena_get(doc.arena, first)) {
+        .Ref { num, gen } => gen == 0 && cleaner.targets.contains(num.to_u64()),
+        _ => false,
+    }
+}
+
+/// Replaces an indirect link object with null. Direct links have no object, and
+/// a link shared by several lists is replaced once.
+priv fn link_null_object(
+    doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    slot: u64,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    let .Ref { num, .. } = pdf.arena_get(doc.arena, doc.arena.items()[slot]) else { return }
+    if cleaner.nulled.insert(num.to_u64()) {
+        let body = std.bytes.of_str("null")
+        put_body(mut edits, num.to_u64(), move body)?
+    }
+}
+
+/// Copies the page dictionary with an inline Annots array of the kept slots.
+priv fn link_page_body(
+    data: [u8],
+    doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    page: pdf.ObjId,
+    kept: Vec<u64>,
+) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, page) else {
+        fail .InvalidPageTree { msg: "a generated page is not a dictionary" }
+    }
+    let annots_key = std.bytes.of_str("Annots")
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        let is_annots = pdf.span_eq(
+            data,
+            doc.arena.pool(),
+            doc.objstm_pool.view_of(),
+            doc.arena.entries()[at].key,
+            annots_key.view_of(),
+        )
+        if !is_annots {
+            out.push_str(" ")
+            copy_key(mut out, data, doc, doc.arena.entries()[at].key)?
+            out.push_str(" ")
+            copy_value(mut out, data, doc, doc.arena.entries()[at].val)?
+            link_check_size(cleaner, out.len())?
+        }
+    }
+    out.push_str(" /Annots [")
+    for i in 0..kept.len() {
+        if i > 0 {
+            out.push_str(" ")
+        }
+        copy_value(mut out, data, doc, doc.arena.items()[kept[i]])?
+        link_check_size(cleaner, out.len())?
+    }
+    out.push_str("] >>")
+    link_check_size(cleaner, out.len())?
+    cleaner.bytes_left -= out.len()
+    return out.into_vec()
+}
+
+/// Resolves `key` on `dict`. Null values and references to missing objects are absent.
+priv fn link_lookup(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut cleaner: LinkCleaner,
+    dict: pdf.ObjId,
+    key: str,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    link_spend(doc, mut cleaner, 1)?
+    let resolved: Option<pdf.ObjId> = match (try pdf.resolve_obj(data, mut doc, dict)) {
+        .Ok(id) => .Some(id),
+        .Err(error) => null_if_missing(move error)?,
+    }
+    let .Some(owner) = resolved else { return .None }
+    let entries: u64 = match (pdf.arena_get(doc.arena, owner)) {
+        .Dict { len, .. } => len.to_u64(),
+        _ => 0,
+    }
+    if entries == 0 {
+        return .None
+    }
+    // The search is linear, so oversized dictionaries cost more.
+    link_spend(doc, mut cleaner, entries / 32)?
+    return match (try property_id(data, mut doc, owner, key)) {
+        .Ok(id) => id,
+        .Err(error) => null_if_missing(move error)?,
+    }
+}
+
+/// Charges `cost` steps. The arena caps also bound repeated parsing of large objects.
+priv fn link_spend(doc: pdf.Doc, mut cleaner: LinkCleaner, cost: u64) fails { pdf.Error } {
+    let pool = pdf.arena_mark(doc.arena).pool
+    if cost > cleaner.steps || arena_nodes(doc) > cleaner.max_nodes || pool > cleaner.max_pool {
+        fail .LimitExceeded { what: "chapter link work" }
+    }
+    cleaner.steps -= cost
+}
+
+priv fn link_check_size(cleaner: LinkCleaner, size: u64) fails { pdf.Error } {
+    if size > cleaner.bytes_left {
+        fail .LimitExceeded { what: "chapter link output" }
+    }
+}
+
+priv fn link_test_edits(total: u64) -> PartEdits {
+    return PartEdits { total: total, replacements: Map.new(), extra: [] }
+}
+
+priv fn link_test_clean(
+    data: [u8],
+    mut edits: PartEdits,
+    steps: u64,
+    bytes_left: u64,
+) -> u64 fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    return clean_links_within(data, mut doc, pages, mut edits, steps, bytes_left)?
+}
+
+priv fn link_test_body(edits: PartEdits, num: u64) -> str {
+    let .Some(body) = edits.replacements.lookup(num) else { return "missing" }
+    return match (try std.text.from_utf8_slice(body.view_of())) {
+        .Ok(text) => text,
+        .Err(_) => "malformed",
+    }
+}
+
+priv fn link_test_outcome(data: [u8], steps: u64, bytes_left: u64) -> str {
+    let edits = link_test_edits(100)
+    return match (try link_test_clean(data, mut edits, steps, bytes_left)) {
+        .Ok(_) => "cleaned",
+        .Err(error) => match (error) {
+            .LimitExceeded { .. } => "limit",
+            _ => "other",
+        },
+    }
+}
+
+test "clean links drops null destinations and keeps the rest of the page" {
+    let pages: Vec<str> = ["/Annots [5 0 R 6 0 R << /Subtype /Link /Dest [null /Fit] >> 7 0 R]", ""]
+    let extras: Vec<str> = [
+        "<< /Subtype /Link /Dest [4 0 R /Fit] >>",
+        "<< /Subtype /Link /A << /S /GoTo /D [null /Fit] >> >>",
+        "<< /Subtype /Text /Contents (Note) >>",
+    ]
+    let bytes = annotation_sample_pdf(pages, extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let infos = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let edits = link_test_edits(doc.declared_size)
+    let removed = clean_links(bytes.view_of(), mut doc, infos, mut edits)?
+    assert(removed == 2)
+    assert(edits.replacements.len() == 2)
+    assert(edits.extra.is_empty())
+    assert(link_test_body(edits, 6) == "null")
+    let page = link_test_body(edits, 3)
+    assert(page.contains("/Annots [5 0 R 7 0 R]"))
+    assert(page.contains("/MediaBox"))
+    assert(page.contains("/Parent 2 0 R"))
+}
+
+test "clean links leaves usable annotations untouched" {
+    let page = "/Annots [5 0 R null 99 0 R << /Subtype /Link /A << /S /GoTo /D [3 0 R /Fit] >> >> << /Subtype /Link /A << /S /GoToR /F (other.pdf) /D [0 /Fit] >> >> << /Subtype /Widget /Dest [null /Fit] >> << /Subtype /Link >>]"
+    let pages: Vec<str> = [page, "/Annots [<< /Subtype /Link /Dest 6 0 R >>]"]
+    let extras: Vec<str> = [
+        "<< /Subtype /Link /A << /S /URI /URI (https://example.com) >> >>",
+        "[3 0 R /Fit]",
+    ]
+    let bytes = annotation_sample_pdf(pages, extras)
+    let edits = link_test_edits(100)
+    let removed = link_test_clean(bytes.view_of(), mut edits, MAX_LINK_STEPS, MAX_LINK_BYTES)?
+    assert(removed == 0)
+    assert(edits.replacements.len() == 0)
+    assert(edits.extra.is_empty())
+}
+
+test "clean links drops names and references to other objects" {
+    let page = "/Annots [<< /Subtype /Link /Dest (chapter) >> << /Subtype /Link /Dest /chapter >> << /Subtype /Link /A << /S /GoTo /D (chapter) >> >> << /Subtype /Link /Dest [2 0 R /Fit] >> << /Subtype /Link /Dest [99 0 R /Fit] >> << /Subtype /Link /Dest [0 /Fit] >> << /Subtype /Link /Dest [] >> << /Subtype /Link /A << /S /GoTo >> >>]"
+    let bytes = annotation_sample_pdf([page], [])
+    let edits = link_test_edits(100)
+    let removed = link_test_clean(bytes.view_of(), mut edits, MAX_LINK_STEPS, MAX_LINK_BYTES)?
+    assert(removed == 8)
+    assert(edits.replacements.len() == 1)
+    assert(link_test_body(edits, 3).contains("/Annots []"))
+}
+
+test "clean links keeps a link with one usable target" {
+    let page = "/Annots [<< /Subtype /Link /Dest [null /Fit] /A << /S /URI /URI (https://example.com) >> >> << /Subtype /Link /Dest [3 0 R /Fit] /A << /S /GoTo /D [null /Fit] >> >>]"
+    let bytes = annotation_sample_pdf([page], [])
+    let edits = link_test_edits(100)
+    let removed = link_test_clean(bytes.view_of(), mut edits, MAX_LINK_STEPS, MAX_LINK_BYTES)?
+    assert(removed == 0)
+    assert(edits.replacements.len() == 0)
+}
+
+test "clean links handles an annotation list shared by pages" {
+    let extras: Vec<str> = [
+        "[6 0 R 7 0 R]",
+        "<< /Subtype /Link /Dest [null /Fit] >>",
+        "<< /Subtype /Link /Dest [3 0 R /Fit] >>",
+    ]
+    let bytes = annotation_sample_pdf(["/Annots 5 0 R", "/Annots 5 0 R"], extras)
+    let edits = link_test_edits(100)
+    let removed = link_test_clean(bytes.view_of(), mut edits, MAX_LINK_STEPS, MAX_LINK_BYTES)?
+    assert(removed == 2)
+    assert(edits.replacements.len() == 3)
+    assert(link_test_body(edits, 6) == "null")
+    assert(link_test_body(edits, 3).contains("/Annots [7 0 R]"))
+    assert(link_test_body(edits, 4).contains("/Annots [7 0 R]"))
+}
+
+test "clean links bounds work and output" {
+    let broken = annotation_sample_pdf(["/Annots [<< /Subtype /Link /Dest [null /Fit] >>]"], [])
+    assert(link_test_outcome(broken.view_of(), 1000, 1000) == "cleaned")
+    assert(link_test_outcome(broken.view_of(), 1, 1000) == "limit")
+    assert(link_test_outcome(broken.view_of(), 1000, 10) == "limit")
+    // Pages without broken links are not rebuilt, so they need no output.
+    let plain = annotation_sample_pdf(["/Annots [<< /Subtype /Text >>]"], [])
+    assert(link_test_outcome(plain.view_of(), 1000, 0) == "cleaned")
+}

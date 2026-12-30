@@ -1,0 +1,50 @@
+1
+00:00:00,000 --> 00:00:01,500
+Three photos and a five-page report.
+
+2
+00:00:01,500 --> 00:00:04,375
+Remove report pages 4, 3 and 1.
+Keep the plan and notes.
+
+3
+00:00:04,375 --> 00:00:05,875
+Select the brickwork photo.
+
+4
+00:00:05,875 --> 00:00:08,042
+Move it left once, between the plan and notes.
+
+5
+00:00:08,042 --> 00:00:10,875
+Select the courtyard, enter 2 MB and click Apply.
+
+6
+00:00:10,875 --> 00:00:12,875
+Compare the photos and save a copy.
+
+7
+00:00:12,875 --> 00:00:14,292
+Saved at 1,761,770 bytes.
+
+8
+00:00:14,292 --> 00:00:16,750
+Try saving again with a 1 KB limit.
+
+9
+00:00:16,750 --> 00:00:18,042
+Too small. No new file.
+
+10
+00:00:18,042 --> 00:00:20,042
+Reopen the saved PDF.
+The plan is on page 2.
+
+11
+00:00:20,042 --> 00:00:21,750
+Find RS-05 on page 4.
+
+12
+00:00:21,750 --> 00:00:24,000
+Five pages under 2 MB.
+BloodyPDF v0.3.0

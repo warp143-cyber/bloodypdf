@@ -1,0 +1,325 @@
+namespace pdfium_text
+
+// 192 MiB. The reader takes files of up to 128 MiB. Marking the hidden layers then adds an
+// update in memory, which needs the rest.
+priv const MAX_INPUT_BYTES: u64 = 201326592
+priv const MAX_PAGES: u64 = 10000
+priv const MAX_GLYPHS: u64 = 1000000
+priv const MAX_IMAGES: u64 = 100000
+priv const MAX_RULES: u64 = 100000
+priv const MAX_THOUSANDTHS: u64 = 100000000
+
+// Word counts of the flat records.
+priv const PAGE_WORDS: u64 = 8
+priv const GLYPH_WORDS: u64 = 11
+priv const IMAGE_WORDS: u64 = 5
+priv const RULE_WORDS: u64 = 4
+
+// Holds about 11,000 glyphs, so most documents are read once.
+priv const INITIAL_WORDS: u64 = 131072
+// The page count plus every record at its limit.
+priv const MAX_WORDS: u64 = 11980001
+
+/// Native page reader. Slices cross as pointer plus element count and are
+/// valid only during the call.
+/// Returns the required word count even when the output does not fit.
+/// Negative results are -1 for a missing runtime, -2 for an invalid document,
+/// -3 for an exceeded limit and -4 for an extraction error.
+pub extern service Reader {
+    fn facts(data: [u8], hidden: [u8], mut out: [i64]) -> i64 = "bp_read_facts"
+}
+
+pub enum Extraction {
+    Ready(Vec<reading.PageFacts>)
+    Failed(str)
+}
+
+/// Reads all page facts, or reports a stable failure reason.
+/// A response larger than the initial buffer is requested once more at its exact size.
+/// Content on layers named `hidden` is left out. An empty name hides nothing.
+pub fn extract(data: [u8], hidden: str) -> Extraction needs { Reader } {
+    if data.len() == 0 { return .Failed("invalid_document") }
+    if data.len() > MAX_INPUT_BYTES { return .Failed("limit_exceeded") }
+
+    let name = std.bytes.of_str(hidden)
+    let buffer: Vec<i64> = Vec.filled(INITIAL_WORDS, 0)
+    let count = Reader.facts(data, name.view_of(), mut buffer.items.slice_mut(0, INITIAL_WORDS))
+    if count < 0 { return .Failed(failure_reason(count)) }
+
+    let needed = count.to_u64()
+    if needed > MAX_WORDS { return .Failed("malformed_facts") }
+    if needed > INITIAL_WORDS {
+        buffer = Vec.filled(needed, 0)
+        let repeated = Reader.facts(data, name.view_of(), mut buffer.items.slice_mut(0, needed))
+        if repeated < 0 { return .Failed(failure_reason(repeated)) }
+        if repeated != count { return .Failed("malformed_facts") }
+    }
+
+    let pages = decode_facts(buffer.view_of(), needed) ?? return .Failed("malformed_facts")
+    .Ready(pages)
+}
+
+priv fn failure_reason(status: i64) -> str {
+    if status == -1 { return "runtime_missing" }
+    if status == -2 { return "invalid_document" }
+    if status == -3 { return "limit_exceeded" }
+    return "extraction_failed"
+}
+
+/// Decodes exactly count words. Missing and trailing words are both rejected.
+priv fn decode_facts(words: [i64], count: u64) -> Option<Vec<reading.PageFacts>> {
+    if count == 0 || count > words.len() { return .None }
+    let page_count = bounded(words[0], MAX_PAGES) ?? return .None
+    if page_count == 0 { return .None }
+
+    let pages: Vec<reading.PageFacts> = Vec.with_capacity(page_count)
+    let glyphs_left: u64 = MAX_GLYPHS
+    let images_left: u64 = MAX_IMAGES
+    let rules_left: u64 = MAX_RULES
+    let at: u64 = 1
+    for _ in 0..page_count {
+        let page = decode_page(words, at, count, glyphs_left, images_left, rules_left) ?? return .None
+        let glyph_count = page.glyphs.len()
+        let image_count = page.images.len()
+        let rule_count = page.rules.len()
+        glyphs_left -= glyph_count
+        images_left -= image_count
+        rules_left -= rule_count
+        at += PAGE_WORDS + glyph_count * GLYPH_WORDS + image_count * IMAGE_WORDS + rule_count * RULE_WORDS
+        pages.push(move page)
+    }
+    if at != count { return .None }
+    .Some(pages)
+}
+
+/// Decodes the page record at a position no greater than end.
+/// The caller must check that end does not exceed the slice length.
+priv fn decode_page(words: [i64], at: u64, end: u64, max_glyphs: u64, max_images: u64, max_rules: u64) -> Option<reading.PageFacts> {
+    if end - at < PAGE_WORDS { return .None }
+    let width = bounded(words[at], MAX_THOUSANDTHS) ?? return .None
+    let height = bounded(words[at + 1], MAX_THOUSANDTHS) ?? return .None
+    let painted = bounded(words[at + 2], 1) ?? return .None
+    let annotations = bounded(words[at + 3], std.u64.MAX) ?? return .None
+    let glyph_count = bounded(words[at + 4], max_glyphs) ?? return .None
+    let image_count = bounded(words[at + 5], max_images) ?? return .None
+    let rule_count = bounded(words[at + 6], max_rules) ?? return .None
+    let unread_scan = bounded(words[at + 7], 1) ?? return .None
+
+    // Prove that all records are present before allocating space for them.
+    let glyph_start = at + PAGE_WORDS
+    let image_start = glyph_start + glyph_count * GLYPH_WORDS
+    let rule_start = image_start + image_count * IMAGE_WORDS
+    if rule_start + rule_count * RULE_WORDS > end { return .None }
+
+    let glyphs: Vec<reading.Glyph> = Vec.with_capacity(glyph_count)
+    for i in 0..glyph_count {
+        let start = glyph_start + i * GLYPH_WORDS
+        let scalar = scalar_value(words[start]) ?? return .None
+        let bounds = page_rect(words, start + 1, words[at], words[at + 1]) ?? return .None
+        let size = bounded(words[start + 5], MAX_THOUSANDTHS) ?? return .None
+        let turn = bounded(words[start + 6], 3) ?? return .None
+        let advance = page_rect(words, start + 7, words[at], words[at + 1]) ?? return .None
+        glyphs.push(reading.Glyph { scalar: scalar, bounds: bounds, size: size, turn: turn, advance: advance })
+    }
+
+    let images: Vec<reading.Placement> = Vec.with_capacity(image_count)
+    for i in 0..image_count {
+        let start = image_start + i * IMAGE_WORDS
+        // Ordinals number the visible images of a page without gaps.
+        let ordinal = bounded(words[start], MAX_IMAGES) ?? return .None
+        if ordinal != i + 1 { return .None }
+        let bounds = page_rect(words, start + 1, words[at], words[at + 1]) ?? return .None
+        images.push(reading.Placement { bounds: bounds, ordinal: ordinal })
+    }
+
+    let rules: Vec<reading.Rect> = Vec.with_capacity(rule_count)
+    for i in 0..rule_count {
+        let rule = page_rect(words, rule_start + i * RULE_WORDS, words[at], words[at + 1]) ?? return .None
+        // Every line covers some of the page.
+        if rule.left == rule.right || rule.top == rule.bottom { return .None }
+        rules.push(rule)
+    }
+
+    return .Some(reading.PageFacts {
+        width: width,
+        height: height,
+        glyphs: glyphs,
+        images: images,
+        rules: rules,
+        painted: painted == 1,
+        annotations: annotations,
+        unread_scan: unread_scan == 1,
+    })
+}
+
+/// Converts a nonnegative word that does not exceed the limit.
+priv fn bounded(value: i64, limit: u64) -> Option<u64> {
+    if value < 0 { return .None }
+    let number = value.to_u64()
+    if number > limit { return .None }
+    .Some(number)
+}
+
+/// Accepts Unicode scalar values, which exclude surrogates.
+priv fn scalar_value(value: i64) -> Option<u32> {
+    let number = bounded(value, 0x10FFFF) ?? return .None
+    if number >= 0xD800 && number <= 0xDFFF { return .None }
+    .Some(number.to_u32())
+}
+
+/// Reads four sorted sides inside the page. Empty bounds are valid because
+/// generated whitespace has no area.
+priv fn page_rect(words: [i64], at: u64, width: i64, height: i64) -> Option<reading.Rect> {
+    let left = words[at]
+    let top = words[at + 1]
+    let right = words[at + 2]
+    let bottom = words[at + 3]
+    if left < 0 || left > right || right > width { return .None }
+    if top < 0 || top > bottom || bottom > height { return .None }
+    .Some(reading.Rect { left: left, top: top, right: right, bottom: bottom })
+}
+
+/// One page with a letter on its side, an empty generated space, one image and one line.
+priv fn sample_words() -> Vec<i64> {
+    return [
+        1,
+        612000, 792000, 1, 2, 2, 1, 1, 1,
+        65, 1000, 2000, 3000, 4000, 12000, 3, 900, 1900, 3100, 4100,
+        32, 3000, 4000, 3000, 4000, 12000, 0, 0, 0, 0, 0,
+        1, 0, 0, 500, 600,
+        100, 700, 611000, 1200,
+    ]
+}
+
+/// Replaces one sample word and reports whether decoding refuses the result.
+priv fn rejects(at: u64, value: i64) -> bool {
+    let words = sample_words()
+    words[at] = value
+    return decode_facts(words, words.len()) is .None
+}
+
+test "decode reads every page fact" {
+    let words = sample_words()
+    let pages = decode_facts(words, words.len()) ?? []
+    assert(pages.len() == 1)
+    assert(pages[0].width == 612000 && pages[0].height == 792000)
+    assert(pages[0].painted && pages[0].annotations == 2 && pages[0].unread_scan)
+    assert(pages[0].glyphs.len() == 2 && pages[0].images.len() == 1)
+
+    let letter = pages[0].glyphs[0]
+    assert(letter.scalar == 65 && letter.size == 12000)
+    assert(letter.bounds == reading.Rect { left: 1000, top: 2000, right: 3000, bottom: 4000 })
+    assert(letter.turn == 3)
+    assert(letter.advance == reading.Rect { left: 900, top: 1900, right: 3100, bottom: 4100 })
+    let space = pages[0].glyphs[1]
+    assert(space.scalar == 32)
+    assert(space.bounds == reading.Rect { left: 3000, top: 4000, right: 3000, bottom: 4000 })
+    let placement = pages[0].images[0]
+    assert(placement.ordinal == 1)
+    assert(placement.bounds == reading.Rect { left: 0, top: 0, right: 500, bottom: 600 })
+    assert(pages[0].rules.len() == 1)
+    assert(pages[0].rules[0] == reading.Rect { left: 100, top: 700, right: 611000, bottom: 1200 })
+}
+
+test "decode reads consecutive pages and ignores unused capacity" {
+    let words: Vec<i64> = [2, 100, 200, 0, 0, 0, 0, 0, 0, 300, 400, 1, 3, 0, 0, 0, 0, 99, 99]
+    let pages = decode_facts(words, 17) ?? []
+    assert(pages.len() == 2)
+    assert(pages[0].width == 100 && !pages[0].painted)
+    assert(pages[1].width == 300 && pages[1].painted && pages[1].annotations == 3)
+}
+
+test "decode rejects every truncated response" {
+    let words = sample_words()
+    for count in 0..words.len() {
+        assert(decode_facts(words, count) is .None)
+    }
+}
+
+test "decode rejects a count beyond the buffer and trailing words" {
+    let words = sample_words()
+    assert(decode_facts(words, words.len() + 1) is .None)
+    words.push(0)
+    assert(decode_facts(words, words.len()) is .None)
+}
+
+test "decode rejects invalid page counts" {
+    assert(rejects(0, 0))
+    assert(rejects(0, -1))
+    assert(rejects(0, 2))
+    assert(rejects(0, 10001))
+}
+
+test "decode rejects invalid page headers" {
+    assert(rejects(1, -1))
+    assert(rejects(1, 100000001))
+    assert(rejects(2, 100000001))
+    assert(rejects(3, 2))
+    assert(rejects(4, -1))
+    assert(rejects(5, -1))
+    assert(rejects(5, 1000001))
+    assert(rejects(5, std.i64.MAX))
+    assert(rejects(6, 100001))
+    assert(rejects(7, -1))
+    assert(rejects(7, 0))
+    assert(rejects(7, 100001))
+    assert(rejects(7, std.i64.MAX))
+    assert(rejects(8, 2))
+}
+
+test "decode rejects invalid glyphs" {
+    assert(rejects(9, -1))
+    assert(rejects(9, 0xD800))
+    assert(rejects(9, 0xDFFF))
+    assert(rejects(9, 0x110000))
+    assert(rejects(10, -1))
+    assert(rejects(10, 3001))
+    assert(rejects(11, 4001))
+    assert(rejects(12, 612001))
+    assert(rejects(13, 792001))
+    assert(rejects(14, -1))
+    assert(rejects(14, 100000001))
+}
+
+test "decode rejects invalid directions and advances" {
+    assert(rejects(15, -1))
+    assert(rejects(15, 4))
+    assert(rejects(16, -1))
+    assert(rejects(16, 3101))
+    assert(rejects(17, 4101))
+    assert(rejects(18, 612001))
+    assert(rejects(19, 792001))
+}
+
+test "decode rejects invalid images" {
+    assert(rejects(31, 0))
+    assert(rejects(31, 2))
+    assert(rejects(32, 501))
+    assert(rejects(34, 612001))
+    assert(rejects(35, -1))
+}
+
+test "decode rejects invalid lines" {
+    assert(rejects(36, -1))
+    assert(rejects(36, 611000))
+    assert(rejects(37, 1200))
+    assert(rejects(37, 1201))
+    assert(rejects(38, 612001))
+    assert(rejects(39, 792001))
+}
+
+test "page decoding respects the remaining document allowance" {
+    let words = sample_words()
+    assert(decode_page(words, 1, words.len(), 2, 1, 1) is .Some(_))
+    assert(decode_page(words, 1, words.len(), 1, 1, 1) is .None)
+    assert(decode_page(words, 1, words.len(), 2, 0, 1) is .None)
+    assert(decode_page(words, 1, words.len(), 2, 1, 0) is .None)
+}
+
+test "native failures keep distinct reasons" {
+    assert(failure_reason(-1) == "runtime_missing")
+    assert(failure_reason(-2) == "invalid_document")
+    assert(failure_reason(-3) == "limit_exceeded")
+    assert(failure_reason(-4) == "extraction_failed")
+    assert(failure_reason(-99) == "extraction_failed")
+}

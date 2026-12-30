@@ -1,0 +1,104 @@
+namespace bloodypdf
+
+pub enum SplitAtResult {
+    /// `files` follow page order. `page_count` is the number of pages in all of them.
+    Parts { files: Vec<Vec<u8>>, page_count: u64, warnings: Vec<str> }
+    InvalidInput { reason: str, path: str }
+}
+
+/// Splits the whole document so that each position starts the next part.
+/// Positions are one-based, start at 2 and must increase. `source.selection` is not applied.
+/// Files are returned only when every part is ready.
+pub fn split_at(source: Source, positions: [u64]) -> SplitAtResult {
+    if !are_split_positions(positions) {
+        return .InvalidInput { reason: "invalid_page_selection", path: source.name.clone() }
+    }
+    return match (try split_ranges(source.bytes.view_of(), positions)) {
+        .Ok(book) => .Parts {
+            page_count: book.ranges[book.ranges.len() - 1].last,
+            files: book.files,
+            warnings: book.warnings,
+        },
+        .Err(error) => .InvalidInput { reason: input_reason(error), path: source.name.clone() },
+    }
+}
+
+/// The parts must also fit in one published folder.
+priv fn are_split_positions(positions: [u64]) -> bool {
+    if positions.is_empty() || positions.len() >= max_book_parts() { return false }
+    for i in 1..positions.len() {
+        if positions[i] <= positions[i - 1] { return false }
+    }
+    return true
+}
+
+/// Expects increasing positions.
+priv fn split_ranges(data: [u8], positions: [u64]) -> BookParts fails { pdf.Error } {
+    if positions[0] < 2 {
+        fail .InvalidPageRange { msg: "split must leave a page in the first part" }
+    }
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    if positions[positions.len() - 1] > pages.len() {
+        fail .InvalidPageRange { msg: "split position is past the last page" }
+    }
+    let ranges: Vec<Chapter> = []
+    let first: u64 = 1
+    for i in 0..positions.len() {
+        ranges.push(Chapter { title: "", first, last: positions[i] - 1 })
+        first = positions[i]
+    }
+    ranges.push(Chapter { title: "", first, last: pages.len() })
+    return write_ranges(data, mut doc, pages.view_of(), move ranges)?
+}
+
+priv fn split_at_outcome(positions: [u64]) -> str {
+    let source = Source { name: "book.pdf", bytes: marked_book("", []) }
+    return match (split_at(source, positions)) {
+        .Parts { files, page_count, .. } => {
+            let widths: Vec<str> = []
+            for i in 0..files.len() { widths.push(page_widths(files[i].view_of()) ?? "unreadable") }
+            let all = std.text.join(widths, " | ")
+            "$page_count pages: $all"
+        }
+        .InvalidInput { reason, path } => "$reason $path",
+    }
+}
+
+test "each split position starts the next part" {
+    assert(split_at_outcome([2u64]) == "3 pages: 10 | 20,30")
+    assert(split_at_outcome([3u64]) == "3 pages: 10,20 | 30")
+    assert(split_at_outcome([2u64, 3]) == "3 pages: 10 | 20 | 30")
+}
+
+test "split positions must increase inside the document" {
+    assert(split_at_outcome([]) == "invalid_page_selection book.pdf")
+    assert(split_at_outcome([2u64, 2]) == "invalid_page_selection book.pdf")
+    assert(split_at_outcome([3u64, 2]) == "invalid_page_selection book.pdf")
+    assert(split_at_outcome([0u64, 2]) == "page_missing book.pdf")
+    assert(split_at_outcome([1u64, 2]) == "page_missing book.pdf")
+    assert(split_at_outcome([2u64, 4]) == "page_missing book.pdf")
+    assert(split_at_outcome([std.u64.MAX]) == "page_missing book.pdf")
+}
+
+test "split positions leave room for the last part" {
+    let positions: Vec<u64> = []
+    while positions.len() < 1023 { positions.push(positions.len() + 2) }
+    assert(are_split_positions(positions.view_of()))
+    positions.push(1025)
+    assert(!are_split_positions(positions.view_of()))
+}
+
+test "one position gives the same files as split" {
+    let source = Source { name: "book.pdf", bytes: marked_book("/PageLabels << /Nums [0 << /S /D >>] >>", []) }
+    let .Parts { first, second, .. } = split(source, 2) else {
+        assert(false)
+        return
+    }
+    let .Parts { files, .. } = split_at(source, [2u64]) else {
+        assert(false)
+        return
+    }
+    assert(files.len() == 2)
+    assert(files[0] == first && files[1] == second)
+}

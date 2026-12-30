@@ -1,0 +1,515 @@
+namespace bloodypdf
+
+/// Document features that copying pages alone may lose.
+/// Detection is conservative, so an unsigned signature field counts as a signature.
+@derive(Copy)
+pub struct Inventory {
+    pub outlines: bool,
+    pub labels: bool,
+    pub forms: bool,
+    pub layers: bool,
+    pub attachments: bool,
+    /// True for every annotation, links and form widgets included.
+    pub annotations: bool,
+    pub links: bool,
+    pub signatures: bool,
+    pub named_destinations: bool,
+    pub structure: bool,
+    /// True for catalog XMP metadata or a trailer Info dictionary.
+    pub metadata: bool,
+}
+
+/// The parsed document with the work still allowed on it.
+priv struct Scan {
+    priv doc: pdf.Doc,
+    priv steps: u64,
+    priv max_nodes: u64,
+}
+
+/// Reports which features are present. Fails when the document is malformed or
+/// the scan exceeds its work limit, so a partial result is never returned.
+pub fn inventory(data: [u8]) -> Inventory fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let scan = inventory_scan(move doc)
+    return scan_contents(data, mut scan, pages.view_of())?.found
+}
+
+priv fn inventory_scan(move doc: pdf.Doc) -> Scan {
+    let max_nodes = arena_nodes(doc) + 8000000
+    return Scan { doc: move doc, steps: 1000000, max_nodes: max_nodes }
+}
+
+@derive(Copy)
+priv struct SourceInventory {
+    priv found: Inventory,
+    priv document_files: bool,
+}
+
+/// Keep document attachments separate from file annotations on selected pages.
+priv fn scan_contents(data: [u8], mut scan: Scan, pages: [pdf.PageInfo]) -> SourceInventory fails { pdf.Error } {
+    let found = empty_inventory()
+    scan_catalog(data, mut scan, mut found)?
+    let document_files = found.attachments
+    for i in 0..pages.len() {
+        scan_page(data, mut scan, pages[i].obj_num, mut found)?
+    }
+    return SourceInventory { found, document_files }
+}
+
+priv fn empty_inventory() -> Inventory {
+    return Inventory {
+        outlines: false,
+        labels: false,
+        forms: false,
+        layers: false,
+        attachments: false,
+        annotations: false,
+        links: false,
+        signatures: false,
+        named_destinations: false,
+        structure: false,
+        metadata: false,
+    }
+}
+
+priv fn scan_catalog(data: [u8], mut scan: Scan, mut found: Inventory) fails { pdf.Error } {
+    let .Some((root_num, _)) = scan.doc.root_ref else { fail .InvalidTrailer }
+    spend(mut scan)?
+    let root = pdf.get_obj(data, mut scan.doc, root_num)?
+
+    found.outlines = has(data, mut scan, root, "Outlines")?
+    found.labels = has(data, mut scan, root, "PageLabels")?
+    found.layers = has(data, mut scan, root, "OCProperties")?
+    found.structure = has(data, mut scan, root, "StructTreeRoot")?
+    found.signatures = has(data, mut scan, root, "Perms")?
+    found.named_destinations = has(data, mut scan, root, "Dests")?
+    found.attachments = has(data, mut scan, root, "AF")? || has(data, mut scan, root, "Collection")?
+    found.metadata = has(data, mut scan, root, "Metadata")? || has_info(data, mut scan)?
+
+    let name_trees = lookup(data, mut scan, root, "Names")?
+    if name_trees is .Some(names) {
+        if has(data, mut scan, names, "Dests")? {
+            found.named_destinations = true
+        }
+        if has_embedded_files(data, mut scan, names)? {
+            found.attachments = true
+        }
+    }
+
+    let acro_form = lookup(data, mut scan, root, "AcroForm")?
+    if acro_form is .Some(form) {
+        if is_nonempty(scan.doc, form) {
+            found.forms = true
+        }
+        if form_signed(data, mut scan, form)? {
+            found.signatures = true
+        }
+    }
+}
+
+/// Checks only the root of the attachment name tree. A root whose item lists are
+/// all empty arrays holds no files. Any other nonempty value counts as present.
+priv fn has_embedded_files(data: [u8], mut scan: Scan, names: pdf.ObjId) -> bool fails { pdf.Error } {
+    let value = lookup(data, mut scan, names, "EmbeddedFiles")?
+    let .Some(tree) = value else { return false }
+    if !is_nonempty(scan.doc, tree) {
+        return false
+    }
+    let files = lookup(data, mut scan, tree, "Names")?
+    let kids = lookup(data, mut scan, tree, "Kids")?
+    if files.is_none() && kids.is_none() {
+        // Malformed, but something is there to lose.
+        return true
+    }
+    return may_hold_items(scan.doc, files) || may_hold_items(scan.doc, kids)
+}
+
+/// Unlike `is_nonempty`, an empty dictionary counts because a list must be an array.
+priv fn may_hold_items(doc: pdf.Doc, value: Option<pdf.ObjId>) -> bool {
+    let .Some(id) = value else { return false }
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Array { len, .. } => len > 0,
+        _ => true,
+    }
+}
+
+priv fn has_info(data: [u8], mut scan: Scan) -> bool fails { pdf.Error } {
+    let .Some((info_num, _)) = scan.doc.info_ref else { return false }
+    spend(mut scan)?
+    let loaded: Option<pdf.ObjId> = match (try pdf.get_obj(data, mut scan.doc, info_num)) {
+        .Ok(id) => .Some(id),
+        .Err(error) => null_if_missing(move error)?,
+    }
+    let .Some(info) = loaded else { return false }
+    return is_nonempty(scan.doc, info)
+}
+
+priv fn form_signed(data: [u8], mut scan: Scan, form: pdf.ObjId) -> bool fails { pdf.Error } {
+    let flags = lookup(data, mut scan, form, "SigFlags")?
+    if flags is .Some(id) {
+        // Both defined bits, SignaturesExist and AppendOnly, imply signing.
+        let signed = match (pdf.arena_get(scan.doc.arena, id)) {
+            .Int(bits) => bits != 0,
+            _ => false,
+        }
+        if signed {
+            return true
+        }
+    }
+    let fields = lookup(data, mut scan, form, "Fields")?
+    let .Some(list) = fields else { return false }
+    return fields_signed(data, mut scan, list, 0)?
+}
+
+/// Looks for a signature field anywhere below `list`. An inherited field type
+/// is found on the ancestor that declares it.
+priv fn fields_signed(data: [u8], mut scan: Scan, list: pdf.ObjId, depth: u64) -> bool fails { pdf.Error } {
+    if depth >= 64 {
+        fail .DepthLimitExceeded
+    }
+    let .Array { start, len } = pdf.arena_get(scan.doc.arena, list) else { return false }
+    for i in 0..len.to_u64() {
+        let item = element(data, mut scan, start.to_u64() + i)?
+        if item is .Some(field) {
+            let kind = lookup(data, mut scan, field, "FT")?
+            if kind is .Some(id) {
+                if is_name(data, scan.doc, id, "Sig") {
+                    return true
+                }
+            }
+            let children = lookup(data, mut scan, field, "Kids")?
+            if children is .Some(kids) {
+                if fields_signed(data, mut scan, kids, depth + 1)? {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+priv fn scan_page(data: [u8], mut scan: Scan, obj_num: u32, mut found: Inventory) fails { pdf.Error } {
+    spend(mut scan)?
+    let page = pdf.get_obj(data, mut scan.doc, obj_num)?
+    let annots = lookup(data, mut scan, page, "Annots")?
+    let .Some(list) = annots else { return }
+    let .Array { start, len } = pdf.arena_get(scan.doc.arena, list) else {
+        // Malformed, but something is there to lose.
+        found.annotations = true
+        return
+    }
+    for i in 0..len.to_u64() {
+        let item = element(data, mut scan, start.to_u64() + i)?
+        if item is .Some(annotation) {
+            scan_annotation(data, mut scan, annotation, mut found)?
+        }
+    }
+}
+
+priv fn scan_annotation(
+    data: [u8],
+    mut scan: Scan,
+    annotation: pdf.ObjId,
+    mut found: Inventory,
+) fails { pdf.Error } {
+    found.annotations = true
+    let subtype = lookup(data, mut scan, annotation, "Subtype")?
+    let .Some(kind) = subtype else { return }
+    if is_name(data, scan.doc, kind, "Link") {
+        found.links = true
+    } else if is_name(data, scan.doc, kind, "FileAttachment") {
+        found.attachments = true
+    } else if is_name(data, scan.doc, kind, "Widget") {
+        found.forms = true
+        if !found.signatures {
+            found.signatures = widget_signed(data, mut scan, annotation)?
+        }
+    }
+}
+
+/// Climbs to the nearest declared field type, which may be on a parent field
+/// that the form's own field list does not reach.
+priv fn widget_signed(data: [u8], mut scan: Scan, widget: pdf.ObjId) -> bool fails { pdf.Error } {
+    let node = widget
+    for _ in 0..64 {
+        let kind = lookup(data, mut scan, node, "FT")?
+        if kind is .Some(id) {
+            return is_name(data, scan.doc, id, "Sig")
+        }
+        let parent = lookup(data, mut scan, node, "Parent")?
+        let .Some(next) = parent else { return false }
+        node = next
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Resolves `key` on `dict`. Null values and references to missing objects are absent.
+priv fn lookup(data: [u8], mut scan: Scan, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    spend(mut scan)?
+    let is_dict = match (pdf.arena_get(scan.doc.arena, dict)) {
+        .Dict { .. } => true,
+        _ => false,
+    }
+    if !is_dict {
+        return .None
+    }
+    let value = match (try property_id(data, mut scan.doc, dict, key)) {
+        .Ok(id) => id,
+        .Err(error) => null_if_missing(move error)?,
+    }
+    return drop_null(scan.doc, value)
+}
+
+/// Resolves one slot of the arena's shared array storage.
+priv fn element(data: [u8], mut scan: Scan, index: u64) -> Option<pdf.ObjId> fails { pdf.Error } {
+    spend(mut scan)?
+    let item = scan.doc.arena.items()[index]
+    let value: Option<pdf.ObjId> = match (try pdf.resolve_obj(data, mut scan.doc, item)) {
+        .Ok(id) => .Some(id),
+        .Err(error) => null_if_missing(move error)?,
+    }
+    return drop_null(scan.doc, value)
+}
+
+/// PDF defines a reference to a missing object as null. Other errors still fail.
+priv fn null_if_missing(move error: pdf.Error) -> Option<pdf.ObjId> fails { pdf.Error } {
+    return match (error) {
+        .ObjectNotFound { .. } => .None,
+        other => fail other,
+    }
+}
+
+priv fn drop_null(doc: pdf.Doc, value: Option<pdf.ObjId>) -> Option<pdf.ObjId> {
+    let .Some(id) = value else { return .None }
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Null => .None,
+        _ => .Some(id),
+    }
+}
+
+priv fn has(data: [u8], mut scan: Scan, dict: pdf.ObjId, key: str) -> bool fails { pdf.Error } {
+    let value = lookup(data, mut scan, dict, key)?
+    let .Some(id) = value else { return false }
+    return is_nonempty(scan.doc, id)
+}
+
+priv fn is_nonempty(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Null => false,
+        .Array { len, .. } => len > 0,
+        .Dict { len, .. } => len > 0,
+        _ => true,
+    }
+}
+
+priv fn is_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId, name: str) -> bool {
+    let literal = std.bytes.of_str(name)
+    return pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), id, literal.view_of())
+}
+
+/// Charges one step. The node cap also bounds repeated parsing of a large object.
+priv fn spend(mut scan: Scan) fails { pdf.Error } {
+    if scan.steps == 0 || arena_nodes(scan.doc) > scan.max_nodes {
+        fail .LimitExceeded { what: "inventory work" }
+    }
+    scan.steps -= 1
+}
+
+priv fn arena_nodes(doc: pdf.Doc) -> u64 {
+    let used = pdf.arena_mark(doc.arena)
+    return used.objs + used.items + used.entries
+}
+
+/// Builds a one-page PDF. Object 1 is the catalog, 3 is the page, extras start at 4.
+priv fn inventory_fixture(catalog: str, page: str, extras: Vec<str>, trailer: str) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R ${catalog} >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> ${page} >>",
+    ]
+    for i in 0..extras.len() {
+        objects.push(extras[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R ${trailer} >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn failure_kind(data: [u8]) -> str {
+    return match (try inventory(data)) {
+        .Ok(_) => "ok",
+        .Err(error) => match (error) {
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            _ => "other",
+        },
+    }
+}
+
+test "inventory of a plain page is empty" {
+    let found = inventory(inventory_fixture("", "", [], "").view_of())?
+    assert(!found.outlines)
+    assert(!found.labels)
+    assert(!found.forms)
+    assert(!found.layers)
+    assert(!found.attachments)
+    assert(!found.annotations)
+    assert(!found.links)
+    assert(!found.signatures)
+    assert(!found.named_destinations)
+    assert(!found.structure)
+    assert(!found.metadata)
+}
+
+test "inventory ignores null empty and dangling values" {
+    let catalog = "/Outlines null /PageLabels << >> /AF [] /OCProperties 99 0 R /AcroForm << >>"
+    let found = inventory(inventory_fixture(catalog, "/Annots [null 99 0 R]", [], "").view_of())?
+    assert(!found.outlines)
+    assert(!found.labels)
+    assert(!found.attachments)
+    assert(!found.layers)
+    assert(!found.forms)
+    assert(!found.annotations)
+}
+
+test "inventory finds catalog features" {
+    let catalog = "/Outlines 4 0 R /PageLabels << /Nums [0 << /S /D >>] >> /OCProperties << /OCGs [] >> /StructTreeRoot << /Type /StructTreeRoot >>"
+    let found = inventory(inventory_fixture(catalog, "", ["<< /Type /Outlines >>"], "").view_of())?
+    assert(found.outlines)
+    assert(found.labels)
+    assert(found.layers)
+    assert(found.structure)
+    assert(!found.forms)
+    assert(!found.metadata)
+}
+
+test "inventory finds name trees through a reference" {
+    let extras: Vec<str> = ["<< /Dests << /Names [(a) [3 0 R /Fit]] >> /EmbeddedFiles 5 0 R >>", "<< /Names [(f) << /F (f) >>] >>"]
+    let found = inventory(inventory_fixture("/Names 4 0 R", "", extras, "").view_of())?
+    assert(found.named_destinations)
+    assert(found.attachments)
+}
+
+/// Reports attachments for a catalog with the given EmbeddedFiles value.
+/// Object 4 is an empty array and object 5 is an array with one file.
+priv fn embedded_files_found(tree: str) -> bool fails { pdf.Error } {
+    let extras: Vec<str> = ["[]", "[(f) << /F (f) >>]"]
+    let bytes = inventory_fixture("/Names << /EmbeddedFiles ${tree} >>", "", extras, "")
+    return inventory(bytes.view_of())?.attachments
+}
+
+test "inventory ignores empty attachment trees" {
+    assert(!embedded_files_found("<< >>")?)
+    assert(!embedded_files_found("<< /Names [] >>")?)
+    assert(!embedded_files_found("<< /Kids [] >>")?)
+    assert(!embedded_files_found("<< /Names [] /Kids [] >>")?)
+    assert(!embedded_files_found("<< /Names 4 0 R >>")?)
+}
+
+test "inventory finds attachment trees with items" {
+    assert(embedded_files_found("<< /Names [(f) << /F (f) >>] >>")?)
+    assert(embedded_files_found("<< /Names 5 0 R >>")?)
+    assert(embedded_files_found("<< /Kids [<< /Names 5 0 R >>] >>")?)
+    assert(embedded_files_found("<< /Names [] /Kids [<< /Names 5 0 R >>] >>")?)
+}
+
+test "inventory counts malformed attachment trees" {
+    assert(embedded_files_found("7")?)
+    assert(embedded_files_found("<< /Limits [(a) (b)] >>")?)
+    assert(embedded_files_found("<< /Names 7 >>")?)
+    assert(embedded_files_found("<< /Names << >> >>")?)
+    assert(embedded_files_found("<< /Names [] /Kids (bad) >>")?)
+}
+
+test "inventory finds info metadata" {
+    let found = inventory(inventory_fixture("", "", ["<< /Title (Report) >>"], "/Info 4 0 R").view_of())?
+    assert(found.metadata)
+}
+
+test "inventory finds indirect links" {
+    let extras: Vec<str> = ["[5 0 R]", "<< /Type /Annot /Subtype /Link /Rect [0 0 1 1] >>"]
+    let found = inventory(inventory_fixture("", "/Annots 4 0 R", extras, "").view_of())?
+    assert(found.annotations)
+    assert(found.links)
+    assert(!found.forms)
+    assert(!found.signatures)
+}
+
+test "inventory separates notes from links" {
+    let found = inventory(inventory_fixture("", "/Annots [<< /Subtype /Text >>]", [], "").view_of())?
+    assert(found.annotations)
+    assert(!found.links)
+}
+
+test "inventory finds file attachment annotations" {
+    let found = inventory(inventory_fixture("", "/Annots [<< /Subtype /FileAttachment >>]", [], "").view_of())?
+    assert(found.attachments)
+}
+
+test "inventory reads signature flags" {
+    let signed = inventory(inventory_fixture("/AcroForm << /Fields [] /SigFlags 3 >>", "", [], "").view_of())?
+    assert(signed.forms)
+    assert(signed.signatures)
+    let unsigned = inventory(inventory_fixture("/AcroForm << /Fields [] /SigFlags 0 >>", "", [], "").view_of())?
+    assert(unsigned.forms)
+    assert(!unsigned.signatures)
+}
+
+test "inventory finds nested signature fields" {
+    let extras: Vec<str> = ["<< /T (group) /Kids [5 0 R] >>", "<< /T (sign) /FT /Sig >>"]
+    let found = inventory(inventory_fixture("/AcroForm << /Fields [4 0 R] >>", "", extras, "").view_of())?
+    assert(found.signatures)
+}
+
+test "inventory inherits widget field types" {
+    let signature: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "<< /FT /Sig >>"]
+    let signed = inventory(inventory_fixture("", "/Annots [4 0 R]", signature, "").view_of())?
+    assert(signed.forms)
+    assert(signed.signatures)
+    let text: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "<< /FT /Tx >>"]
+    let unsigned = inventory(inventory_fixture("", "/Annots [4 0 R]", text, "").view_of())?
+    assert(unsigned.forms)
+    assert(!unsigned.signatures)
+}
+
+test "inventory rejects cyclic fields" {
+    let parents = inventory_fixture("", "/Annots [4 0 R]", ["<< /Subtype /Widget /Parent 4 0 R >>"], "")
+    assert(failure_kind(parents.view_of()) == "depth")
+    let kids = inventory_fixture("/AcroForm << /Fields [4 0 R] >>", "", ["<< /Kids [4 0 R] >>"], "")
+    assert(failure_kind(kids.view_of()) == "depth")
+}
+
+test "inventory rejects malformed input" {
+    assert(failure_kind(std.bytes.of_str("not a pdf").view_of()) == "other")
+}
+
+test "inventory stops when its work limit is spent" {
+    let bytes = inventory_fixture("", "", [], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let max_nodes = arena_nodes(doc) + 1000
+    let scan = Scan { doc: move doc, steps: 1, max_nodes: max_nodes }
+    let found = empty_inventory()
+    let limited = match (try scan_catalog(bytes.view_of(), mut scan, mut found)) {
+        .Ok(_) => false,
+        .Err(error) => match (error) {
+            .LimitExceeded { .. } => true,
+            _ => false,
+        },
+    }
+    assert(limited)
+}

@@ -1,0 +1,269 @@
+namespace bloodypdf
+
+/// Largest buffer, counting bytes already present, that these writers extend.
+priv const PART_VALUE_MAX_BYTES: u64 = 8388608
+
+/// Deepest accepted nesting of arrays and dictionaries.
+priv const PART_VALUE_MAX_DEPTH: u64 = 64
+
+/// Writes one complete value without surrounding spaces.
+/// References are written as references. Direct streams are not supported.
+/// `out` may hold a partial value after a failure and must then be discarded.
+pub fn copy_value(mut out: std.bytes.Bytes, data: [u8], doc: pdf.Doc, id: pdf.ObjId) fails { pdf.Error } {
+    part_value_write(mut out, data, doc, id, 0)?
+}
+
+/// Writes a decoded name with its slash and escapes every byte that is not regular.
+pub fn copy_key(mut out: std.bytes.Bytes, data: [u8], doc: pdf.Doc, key: pdf.ByteSpan) fails { pdf.Error } {
+    let name = part_value_span(out.len(), data, doc, key)?
+    part_value_text(mut out, "/")?
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if part_value_is_regular(byte) {
+            part_value_room(out.len(), 1)?
+            out.push_byte(byte)
+        } else {
+            part_value_text(mut out, "#")?
+            part_value_hex_byte(mut out, byte.to_u64())?
+        }
+    }
+}
+
+/// Writes text as a hexadecimal UTF-16BE string with a byte order mark.
+pub fn write_utf16(mut out: std.bytes.Bytes, text: str) fails { pdf.Error } {
+    part_value_text(mut out, "<FEFF")?
+    for c in text.chars() {
+        let scalar = c.to_u64()
+        if scalar < 0x10000 {
+            part_value_hex_unit(mut out, scalar)?
+        } else {
+            let offset = scalar - 0x10000
+            part_value_hex_unit(mut out, 0xD800 + offset / 0x400)?
+            part_value_hex_unit(mut out, 0xDC00 + offset % 0x400)?
+        }
+    }
+    part_value_text(mut out, ">")?
+}
+
+/// `depth` counts the arrays and dictionaries that enclose this value.
+priv fn part_value_write(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    doc: pdf.Doc,
+    id: pdf.ObjId,
+    depth: u64,
+) fails { pdf.Error } {
+    match (pdf.arena_get(doc.arena, id)) {
+        .Null => { part_value_text(mut out, "null")? }
+        .Bool(value) => {
+            if value {
+                part_value_text(mut out, "true")?
+            } else {
+                part_value_text(mut out, "false")?
+            }
+        }
+        .Int(value) => { part_value_text(mut out, "$value")? }
+        .Real(span) => {
+            // The source spelling is kept, so no precision is lost.
+            let number = part_value_span(out.len(), data, doc, span)?
+            out.push_bytes(number.view_of())
+        }
+        .Str(span) => {
+            let bytes = part_value_span(out.len(), data, doc, span)?
+            part_value_text(mut out, "<")?
+            for i in 0..bytes.len() {
+                part_value_hex_byte(mut out, bytes.byte(i).to_u64())?
+            }
+            part_value_text(mut out, ">")?
+        }
+        .Name(span) => { copy_key(mut out, data, doc, span)? }
+        .Array { start, len } => {
+            part_value_check_depth(depth)?
+            let items = doc.arena.items()
+            part_value_text(mut out, "[")?
+            for i in 0..len.to_u64() {
+                if i > 0 {
+                    part_value_text(mut out, " ")?
+                }
+                part_value_write(mut out, data, doc, items[start.to_u64() + i], depth + 1)?
+            }
+            part_value_text(mut out, "]")?
+        }
+        .Dict { start, len } => {
+            part_value_check_depth(depth)?
+            let entries = doc.arena.entries()
+            part_value_text(mut out, "<<")?
+            for i in 0..len.to_u64() {
+                let at = start.to_u64() + i
+                part_value_text(mut out, " ")?
+                copy_key(mut out, data, doc, entries[at].key)?
+                part_value_text(mut out, " ")?
+                part_value_write(mut out, data, doc, entries[at].val, depth + 1)?
+            }
+            part_value_text(mut out, " >>")?
+        }
+        .Ref { num, gen } => { part_value_text(mut out, "$num $gen R")? }
+        .Stream { .. } => { fail .Unsupported { what: "direct stream value" } }
+    }
+}
+
+priv fn part_value_check_depth(depth: u64) fails { pdf.Error } {
+    if depth >= PART_VALUE_MAX_DEPTH {
+        fail .DepthLimitExceeded
+    }
+}
+
+/// Checks that `extra` bytes fit after the `used` bytes already written.
+priv fn part_value_room(used: u64, extra: u64) fails { pdf.Error } {
+    if used > PART_VALUE_MAX_BYTES || extra > PART_VALUE_MAX_BYTES - used {
+        fail .LimitExceeded { what: "generated PDF value" }
+    }
+}
+
+priv fn part_value_text(mut out: std.bytes.Bytes, text: str) fails { pdf.Error } {
+    part_value_room(out.len(), text.len())?
+    out.push_str(text)
+}
+
+/// Reads a span after checking that at least its raw length still fits.
+priv fn part_value_span(used: u64, data: [u8], doc: pdf.Doc, span: pdf.ByteSpan) -> std.bytes.Bytes fails { pdf.Error } {
+    part_value_room(used, span.len)?
+    let raw = std.bytes.Bytes.with_capacity(span.len)
+    pdf.push_span(mut raw, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    return raw
+}
+
+priv fn part_value_hex_unit(mut out: std.bytes.Bytes, unit: u64) fails { pdf.Error } {
+    part_value_hex_byte(mut out, unit / 256)?
+    part_value_hex_byte(mut out, unit % 256)?
+}
+
+priv fn part_value_hex_byte(mut out: std.bytes.Bytes, byte: u64) fails { pdf.Error } {
+    part_value_room(out.len(), 2)?
+    out.push_byte(part_value_hex_digit(byte / 16))
+    out.push_byte(part_value_hex_digit(byte % 16))
+}
+
+priv fn part_value_hex_digit(digit: u64) -> u8 {
+    if digit < 10 {
+        return (0x30 + digit).to_u8()
+    }
+    return (0x37 + digit).to_u8()
+}
+
+/// Accepts printable ASCII except the number sign and the PDF delimiters.
+priv fn part_value_is_regular(byte: u8) -> bool {
+    if byte < 0x21 || byte > 0x7E {
+        return false
+    }
+    return match (byte) {
+        0x23 => false, // #
+        0x25 => false, // %
+        0x28 => false, // (
+        0x29 => false, // )
+        0x2F => false, // /
+        0x3C => false, // <
+        0x3E => false, // >
+        0x5B => false, // [
+        0x5D => false, // ]
+        0x7B => false, // {
+        0x7D => false, // }
+        _ => true,
+    }
+}
+
+/// Copies `body` as object 4 of a sample document, starting at `depth`.
+priv fn part_value_sample(body: str, depth: u64) -> std.bytes.Bytes fails { pdf.Error } {
+    let bytes = sample_pdf(body, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let id = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let out = std.bytes.Bytes.new()
+    if depth == 0 {
+        copy_value(mut out, bytes.view_of(), doc, id)?
+    } else {
+        part_value_write(mut out, bytes.view_of(), doc, id, depth)?
+    }
+    return out
+}
+
+priv fn part_value_is(out: std.bytes.Bytes, expected: str) -> bool {
+    return match (try out.to_str()) {
+        .Ok(text) => text == expected,
+        .Err(_) => false,
+    }
+}
+
+priv fn part_value_error(error: pdf.Error) -> str {
+    return match (error) {
+        .Unsupported { .. } => "unsupported",
+        .DepthLimitExceeded => "depth",
+        .LimitExceeded { .. } => "limit",
+        _ => "other",
+    }
+}
+
+priv fn part_value_outcome(body: str, depth: u64) -> str {
+    return match (try part_value_sample(body, depth)) {
+        .Ok(_) => "copied",
+        .Err(error) => part_value_error(error),
+    }
+}
+
+/// Writes `text` after `used` filler bytes.
+priv fn part_value_utf16_outcome(used: u64, text: str) -> str {
+    let filler: Vec<u8> = Vec.filled(used, 0x20)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(filler.view_of())
+    return match (try write_utf16(mut out, text)) {
+        .Ok(_) => "written",
+        .Err(error) => part_value_error(error),
+    }
+}
+
+test "part value copies scalars" {
+    assert(part_value_is(part_value_sample("[null true false]", 0)?, "[null true false]"))
+    assert(part_value_is(part_value_sample("[0 -42 9007199254740993]", 0)?, "[0 -42 9007199254740993]"))
+    assert(part_value_is(part_value_sample("[-0.50 3.14159265358979]", 0)?, "[-0.50 3.14159265358979]"))
+}
+
+test "part value writes strings as hex" {
+    assert(part_value_is(part_value_sample("(a\\(b\\)\\n)", 0)?, "<612862290A>"))
+    assert(part_value_is(part_value_sample("<00ff7F>", 0)?, "<00FF7F>"))
+    assert(part_value_is(part_value_sample("()", 0)?, "<>"))
+}
+
+test "part value escapes names" {
+    assert(part_value_is(part_value_sample("/Plain-Name_1", 0)?, "/Plain-Name_1"))
+    assert(part_value_is(part_value_sample("/A#20B#2f#23#28#c3#a9", 0)?, "/A#20B#2F#23#28#C3#A9"))
+}
+
+test "part value copies containers and keeps references" {
+    let body = "<</A#20B 1/C[7 0 R 99 0 R]/D<<>>/E[]/F<</G/H>>>>"
+    let expected = "<< /A#20B 1 /C [7 0 R 99 0 R] /D << >> /E [] /F << /G /H >> >>"
+    assert(part_value_is(part_value_sample(body, 0)?, expected))
+}
+
+test "part value refuses direct streams" {
+    assert(part_value_outcome("<< /Length 2 >>\nstream\nab\nendstream", 0) == "unsupported")
+}
+
+test "part value bounds nesting" {
+    assert(part_value_outcome("[1]", PART_VALUE_MAX_DEPTH - 1) == "copied")
+    assert(part_value_outcome("[[1]]", PART_VALUE_MAX_DEPTH - 1) == "depth")
+    assert(part_value_outcome("<< >>", PART_VALUE_MAX_DEPTH) == "depth")
+    assert(part_value_outcome("1", PART_VALUE_MAX_DEPTH) == "copied")
+}
+
+test "part value writes UTF-16 text" {
+    let out = std.bytes.Bytes.new()
+    write_utf16(mut out, "")?
+    write_utf16(mut out, "Aé€")?
+    write_utf16(mut out, "😀")?
+    assert(part_value_is(out, "<FEFF><FEFF004100E920AC><FEFFD83DDE00>"))
+}
+
+test "part value bounds cumulative output" {
+    assert(part_value_utf16_outcome(PART_VALUE_MAX_BYTES - 10, "A") == "written")
+    assert(part_value_utf16_outcome(PART_VALUE_MAX_BYTES - 9, "A") == "limit")
+    assert(part_value_utf16_outcome(PART_VALUE_MAX_BYTES + 1, "") == "limit")
+}

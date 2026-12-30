@@ -1,0 +1,11 @@
+Package {
+    name: "photocodec"
+    caps: []
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: ["bp_heif_*", "bp_webp_*"]
+        common: Link { c_sources: ["heif.c", "webp.c"], libs: ["heif", "webp"] }
+        linux: Link { libs: ["m"] }
+        macos: Link { c_flags: ["-I/opt/homebrew/include"], ld_flags: ["-L/opt/homebrew/lib"] }
+    }
+}

@@ -1,0 +1,137 @@
+namespace cli
+
+// Output of the read-only command `annotations INPUT [--json]`.
+
+/// Reports every annotation in page order, form widgets included.
+priv fn annotation_report(data: [u8]) -> Answer fails { pdf.Error } {
+    let found = bloodypdf.annotations(data)?
+    Answer { json: annotations_json(found), text: annotations_text(found) }
+}
+
+/// Every key is always present. Absent contents, names and values encode as null.
+priv fn annotations_json(found: Vec<bloodypdf.Annotation>) -> str {
+    let out: str = "{\"annotations\":["
+    for i in 0..found.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"page\":")
+        out.push("${found[i].page}")
+        out.push(",\"subtype\":")
+        push_quoted(mut out, found[i].subtype)
+        push_property(mut out, "contents", found[i].contents)
+        push_property(mut out, "name", found[i].name)
+        push_property(mut out, "value", found[i].value)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// One block per annotation, separated by blank lines.
+priv fn annotations_text(found: Vec<bloodypdf.Annotation>) -> str {
+    if found.is_empty() { return "No annotations" }
+    let out: str = ""
+    for i in 0..found.len() {
+        if i > 0 { out.push("\n\n") }
+        out.push("Page ${found[i].page}  ")
+        if found[i].subtype.is_empty() {
+            out.push("unknown subtype")
+        } else {
+            push_printable(mut out, found[i].subtype)
+        }
+        push_labeled(mut out, "Contents", found[i].contents)
+        push_labeled(mut out, "Name", found[i].name)
+        push_labeled(mut out, "Value", found[i].value)
+    }
+    out
+}
+
+/// Builds a one page PDF. `page_entries` is added to the page dictionary.
+priv fn annotation_report_fixture(page_entries: str) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> ${page_entries} >>",
+    ]
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn annotation_report_fails(data: [u8]) -> bool {
+    match (try annotation_report(data)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "annotation report lists fixture values in order" {
+    let bytes = annotation_report_fixture("/Annots [<< /Subtype /Text /Contents (Say \"hi\") >> << /Subtype /Widget /T (city) /V (Oslo) >>]")
+    let answer = annotation_report(bytes.view_of())?
+    assert(answer.json == "{\"annotations\":[{\"page\":1,\"subtype\":\"Text\",\"contents\":\"Say \\\"hi\\\"\",\"name\":null,\"value\":null},{\"page\":1,\"subtype\":\"Widget\",\"contents\":null,\"name\":\"city\",\"value\":\"Oslo\"}]}")
+    assert(answer.text == "Page 1  Text\nContents: Say \"hi\"\nName: not set\nValue: not set\n\nPage 1  Widget\nContents: not set\nName: city\nValue: Oslo")
+}
+
+test "annotation report escapes controls from the document" {
+    // The value is UTF-16 for the letter A, a line feed and a bell.
+    let bytes = annotation_report_fixture("/Annots [<< /Subtype /Widget /T (a) /V <FEFF0041000A0007> >>]")
+    let answer = annotation_report(bytes.view_of())?
+    assert(answer.json == "{\"annotations\":[{\"page\":1,\"subtype\":\"Widget\",\"contents\":null,\"name\":\"a\",\"value\":\"A\\n\\u0007\"}]}")
+    assert(answer.text == "Page 1  Widget\nContents: not set\nName: a\nValue: A\\u000a\\u0007")
+}
+
+test "annotation text escapes controls in every field" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0x1B)
+    raw.push_str("[2J")
+    // U+009B starts a terminal sequence without an escape byte.
+    raw.push_byte(0xC2)
+    raw.push_byte(0x9B)
+    let unsafe_text = raw.to_str()?
+    let found: Vec<bloodypdf.Annotation> = [
+        bloodypdf.Annotation {
+            page: 2,
+            subtype: unsafe_text.clone(),
+            contents: .Some(unsafe_text.clone()),
+            name: .Some(unsafe_text.clone()),
+            value: .Some(unsafe_text.clone()),
+        },
+    ]
+    let safe = "\\u001b[2J\\u009b"
+    assert(annotations_text(found) == "Page 2  ${safe}\nContents: ${safe}\nName: ${safe}\nValue: ${safe}")
+}
+
+test "annotation report keeps empty text distinct from absent text" {
+    let found: Vec<bloodypdf.Annotation> = [
+        bloodypdf.Annotation { page: 1, subtype: "", contents: .Some(""), name: .None, value: .None },
+    ]
+    assert(annotations_json(found) == "{\"annotations\":[{\"page\":1,\"subtype\":\"\",\"contents\":\"\",\"name\":null,\"value\":null}]}")
+    assert(annotations_text(found) == "Page 1  unknown subtype\nContents: \nName: not set\nValue: not set")
+}
+
+test "annotation report accepts a document without annotations" {
+    let bytes = annotation_report_fixture("")
+    let answer = annotation_report(bytes.view_of())?
+    assert(answer.json == "{\"annotations\":[]}")
+    assert(answer.text == "No annotations")
+}
+
+test "annotation report rejects malformed input" {
+    let garbage = std.bytes.of_str("not a pdf")
+    assert(annotation_report_fails(garbage.view_of()))
+    let bytes = annotation_report_fixture("/Annots [7]")
+    assert(annotation_report_fails(bytes.view_of()))
+}

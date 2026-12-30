@@ -1,0 +1,197 @@
+namespace bloodypdf
+
+/// Builds a one-page PDF that carries the original JPEG bytes unchanged.
+/// `w` and `h` are the stored JPEG dimensions, before EXIF orientation.
+/// The caller validates the dimensions, orientation and component count.
+pub fn jpeg_page(data: [u8], w: u32, h: u32, orientation: u32, gray: bool) -> Vec<u8> {
+    let color = if gray { "/DeviceGray" } else { "/DeviceRGB" }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 4096)
+    let offsets: Vec<u64> = []
+    write_page_objects(mut out, mut offsets, w, h, orientation)
+    write_image(mut out, mut offsets, w, h, color, "/DCTDecode", "", data)
+    write_trailer(mut out, offsets)
+    out.into_vec()
+}
+
+/// Builds a one-page PDF from row-major, non-premultiplied RGBA pixels.
+/// Alpha becomes a soft mask, so content behind the image stays visible.
+pub fn rgba_page(pixels: [u8], w: u32, h: u32) -> Vec<u8> {
+    let count = pixels.len() / 4
+    let rgb = Vec.with_capacity<u8>(count * 3)
+    let alpha = Vec.with_capacity<u8>(count)
+    for i in 0..count {
+        let at = i * 4
+        rgb.push(pixels[at])
+        rgb.push(pixels[at + 1])
+        rgb.push(pixels[at + 2])
+        alpha.push(pixels[at + 3])
+    }
+    let color_data = std.compress.deflate.deflate_zlib(rgb)
+    let alpha_data = std.compress.deflate.deflate_zlib(alpha)
+    let out = std.bytes.Bytes.with_capacity(color_data.len() + alpha_data.len() + 4096)
+    let offsets: Vec<u64> = []
+    write_page_objects(mut out, mut offsets, w, h, 1)
+    write_image(mut out, mut offsets, w, h, "/DeviceRGB", "/FlateDecode", " /SMask 6 0 R", color_data)
+    write_image(mut out, mut offsets, w, h, "/DeviceGray", "/FlateDecode", "", alpha_data)
+    write_trailer(mut out, offsets)
+    out.into_vec()
+}
+
+/// One pixel maps to one point. Pages above the 14400-point limit scale down.
+priv fn page_edge(edge: u32, other: u32) -> u64 {
+    let own = edge.to_u64()
+    let longest = if edge > other { own } else { other.to_u64() }
+    if longest <= 14400 {
+        return own
+    }
+    let scaled = own * 14400 / longest
+    if scaled == 0 { 1 } else { scaled }
+}
+
+/// Maps the PDF unit image square to an upright page for each EXIF orientation.
+/// `w` and `h` are the unrotated drawing dimensions in points.
+priv fn image_matrix(orientation: u32, w: u64, h: u64) -> str {
+    match orientation {
+        2 => "-$w 0 0 $h $w 0"
+        3 => "-$w 0 0 -$h $w $h"
+        4 => "$w 0 0 -$h 0 $h"
+        5 => "0 -$w -$h 0 $h $w"
+        6 => "0 -$w $h 0 0 $w"
+        7 => "0 $w $h 0 0 0"
+        8 => "0 $w -$h 0 $h 0"
+        _ => "$w 0 0 $h 0 0"
+    }
+}
+
+/// Writes the header and objects 1 to 4. The image must follow as object 5.
+priv fn write_page_objects(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, w: u32, h: u32, orientation: u32) {
+    let draw_w = page_edge(w, h)
+    let draw_h = page_edge(h, w)
+    let turned = orientation >= 5 && orientation <= 8
+    let page_w = if turned { draw_h } else { draw_w }
+    let page_h = if turned { draw_w } else { draw_h }
+    let matrix = image_matrix(orientation, draw_w, draw_h)
+    let content = "q\n$matrix cm\n/Im0 Do\nQ\n"
+
+    out.push_str("%PDF-1.4\n%")
+    // Four high bytes mark the file as binary for transfer tools.
+    for _ in 0..4 {
+        out.push_byte(226)
+    }
+    out.push_str("\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $page_w $page_h]")
+    out.push_str(" /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n")
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Length ${content.len()} >>\nstream\n")
+    out.push_str(content)
+    out.push_str("endstream\nendobj\n")
+}
+
+/// Records the offset and writes the next consecutive object number.
+priv fn begin_object(mut out: std.bytes.Bytes, mut offsets: Vec<u64>) {
+    offsets.push(out.len())
+    out.push_str("${offsets.len()} 0 obj\n")
+}
+
+priv fn write_image(
+    mut out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+    w: u32,
+    h: u32,
+    color: str,
+    filter: str,
+    extra: str,
+    data: [u8],
+) {
+    begin_object(mut out, mut offsets)
+    out.push_str("<< /Type /XObject /Subtype /Image /Width $w /Height $h")
+    out.push_str(" /ColorSpace $color /BitsPerComponent 8 /Filter $filter$extra")
+    out.push_str(" /Length ${data.len()} >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream\nendobj\n")
+}
+
+/// Each classic xref entry is exactly 20 bytes, including the space and newline.
+priv fn write_trailer(mut out: std.bytes.Bytes, offsets: [u64]) {
+    let start = out.len()
+    let size = offsets.len() + 1
+    out.push_str("xref\n0 $size\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(xref_offset(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size $size /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+}
+
+priv fn xref_offset(offset: u64) -> str {
+    let digits = "$offset"
+    let padded = ""
+    for _ in digits.len()..10 {
+        padded.push("0")
+    }
+    padded.push(digits)
+    padded
+}
+
+/// Test helper: PDF output is not UTF-8, so search the raw bytes.
+priv fn has_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false
+    }
+    for start in 0..=(haystack.len() - needle.len()) {
+        let same: u64 = 0
+        while same < needle.len() && haystack[start + same] == needle[same] {
+            same += 1
+        }
+        if same == needle.len() {
+            return true
+        }
+    }
+    false
+}
+
+test "all EXIF orientations map to an upright page" {
+    assert(image_matrix(1, 40, 30) == "40 0 0 30 0 0")
+    assert(image_matrix(2, 40, 30) == "-40 0 0 30 40 0")
+    assert(image_matrix(3, 40, 30) == "-40 0 0 -30 40 30")
+    assert(image_matrix(4, 40, 30) == "40 0 0 -30 0 30")
+    assert(image_matrix(5, 40, 30) == "0 -40 -30 0 30 40")
+    assert(image_matrix(6, 40, 30) == "0 -40 30 0 0 40")
+    assert(image_matrix(7, 40, 30) == "0 40 30 0 0 0")
+    assert(image_matrix(8, 40, 30) == "0 40 -30 0 30 0")
+}
+
+test "JPEG bytes stay unchanged on a turned page" {
+    let data: Vec<u8> = [255, 216, 0, 10, 13, 128, 255, 217]
+    let pdf_bytes = jpeg_page(data, 40, 30, 6, true)
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("/Filter /DCTDecode /Length 8 >>\nstream\n")
+    expected.push_bytes(data)
+    expected.push_str("\nendstream")
+    assert(has_bytes(pdf_bytes, expected.view_of()))
+    assert(has_bytes(pdf_bytes, std.bytes.of_str("/MediaBox [0 0 30 40]")))
+    assert(has_bytes(pdf_bytes, std.bytes.of_str("/ColorSpace /DeviceGray")))
+}
+
+test "page edges and xref offsets respect PDF limits" {
+    assert(page_edge(4000, 3000) == 4000)
+    assert(page_edge(28800, 14400) == 14400)
+    assert(page_edge(14400, 28800) == 7200)
+    assert(page_edge(1, 60000) == 1)
+    assert(xref_offset(15) == "0000000015")
+    assert(xref_offset(1234567890) == "1234567890")
+}
+
+test "RGBA output parses as one page with a soft mask" {
+    let pixels: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 0]
+    let pdf_bytes = rgba_page(pixels, 2, 1)
+    let doc = pdf.parse_doc(pdf_bytes)?
+    let pages = pdf.collect_pages_strict(pdf_bytes, mut doc)?
+    assert(pages.len() == 1)
+    assert(has_bytes(pdf_bytes, std.bytes.of_str("/SMask 6 0 R")))
+}

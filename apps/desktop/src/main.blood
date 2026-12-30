@@ -1,0 +1,582 @@
+namespace desktop
+
+priv struct Editor {
+    doc: Document
+    workspace: Workspace
+    selected: u64 = 0
+    target: Option<u64> = .None
+    valid_target: bool = true
+    preview_error: Option<str> = .None
+    failed_imports: str = ""
+    /// Set by the first successful add of a file selection until its refresh.
+    before_import: Option<ImportView> = .None
+    /// Length of the PDF prepared without a limit. Limit checks use this, never the input sizes.
+    prepared: u64 = 0
+    sizes: PreviewSizes = PreviewSizes { original: 0 }
+}
+
+/// The page count and selection that match the preview on screen.
+@derive(Copy)
+priv struct ImportView {
+    pages: u64
+    selected: u64
+}
+
+// Check the event queue again after staging. Escape can arrive during disk I/O.
+priv layer KeyboardGate: output.CancelGate needs { NativeUI } {
+    fn cancelled() -> bool { NativeUI.cancelled() != 0 }
+}
+
+/// Native widgets display the state. Only this loop changes the document.
+pub fn main() -> u8 needs { std.sys.Fs } {
+    provide { NativeUI, KeyboardGate, output.Publication, photocodec.PhotoDecoder } {
+        if NativeUI.open() != 1 { return 1 }
+        let editor = Editor { doc: new_document(), workspace: new_workspace() }
+        update_controls(editor, english("workspace.ready"))
+        let event = NativeUI.next()
+        while event > 0 {
+            // b is set on an add event when another add immediately follows.
+            // Rebuild the preview only once, after the last file.
+            if event == 1 && NativeUI.b() != 0 {
+                let discarded: Vec<u8> = Vec.new()
+                import_file(mut editor, mut discarded, false)
+                let shown = editor.before_import ?? import_view(editor)
+                ui_update(shown.pages, shown.selected, 0, english("workspace.adding"))
+            } else {
+                let status = dispatch(mut editor, event)
+                update_controls(editor, status)
+            }
+            event = NativeUI.next()
+        }
+        NativeUI.close()
+        if event < 0 { return 1 }
+        0
+    }
+}
+
+priv fn import_view(editor: Editor) -> ImportView {
+    ImportView { pages: history_count(editor.doc.history), selected: editor.selected }
+}
+
+priv fn import_failed(mut editor: Editor, message: str) {
+    if !editor.failed_imports.is_empty() { editor.failed_imports.push("    ") }
+    editor.failed_imports.push(message)
+}
+
+/// Adds the file of the current event without rebuilding the preview.
+/// `initial` receives the validated PDF when it can serve as the first preview.
+priv fn import_file(mut editor: Editor, mut initial: Vec<u8>, last: bool) needs { NativeUI, std.sys.Fs, photocodec.PhotoDecoder } {
+    let .Some(path) = ui_text() else {
+        import_failed(mut editor, "Invalid filename")
+        return
+    }
+    if path.is_empty() { return }
+    let before = import_view(editor)
+    let single = last && editor.before_import is .None && editor.failed_imports.is_empty()
+    let error = if single {
+        document_add_preview(mut editor.doc, path, mut initial)
+    } else {
+        document_add(mut editor.doc, path)
+    }
+    if error is .Some(reason) {
+        import_failed(mut editor, "Could not open $path ($reason)")
+        return
+    }
+    if editor.before_import is .None { editor.before_import = .Some(before) }
+    editor.selected = before.pages
+}
+
+/// Adds the last file, then refreshes once if any file of the selection succeeded.
+priv fn import_finish(mut editor: Editor) -> str needs { NativeUI, std.sys.Fs, photocodec.PhotoDecoder } {
+    let initial: Vec<u8> = Vec.new()
+    import_file(mut editor, mut initial, true)
+    let status = ""
+    if editor.before_import is .Some(_) {
+        editor.before_import = .None
+        status = refresh_with_initial(mut editor, move initial)
+    } else if editor.failed_imports.is_empty() {
+        return english("workspace.ready")
+    } else if history_count(editor.doc.history) > 0 {
+        status = current_status(editor)
+    }
+    if editor.failed_imports.is_empty() { return status }
+    let report = editor.failed_imports.clone()
+    editor.failed_imports = ""
+    if !status.is_empty() { report.push("    $status") }
+    report
+}
+
+priv fn update_controls(editor: Editor, status: str) needs { NativeUI } {
+    let options = std.bytes.of_str(editor.doc.history.photo_options)
+    NativeUI.options(options.view_of())
+    let flags: u64 = 0
+    if can_undo(editor.doc.history) { flags += 1 }
+    if can_redo(editor.doc.history) { flags += 2 }
+    if editor.valid_target && editor.preview_error is .None && can_export(editor.workspace) { flags += 4 }
+    if warned_status(editor.doc, status) is .Some(text) {
+        ui_update(history_count(editor.doc.history), editor.selected, flags, text)
+    } else {
+        ui_update(history_count(editor.doc.history), editor.selected, flags, status)
+    }
+}
+
+priv fn dispatch(mut editor: Editor, event: i32) -> str needs { NativeUI, std.sys.Fs, output.Publication, output.CancelGate, photocodec.PhotoDecoder } {
+    if event == 1 { return import_finish(mut editor) }
+    if event == 12 {
+        let text = ui_text() ?? return "Check photo settings"
+        let settings = photo_settings(text) ?? return "Check photo settings"
+        let previous = photo_settings(editor.doc.history.photo_options) ?? return "Check photo settings"
+        let order = history_order(editor.doc.history)
+        if previous.per_sheet == settings.per_sheet {
+            // Color, crop and resolution changes must keep manually arranged sheets intact.
+            if !history_layout(mut editor.doc.history, order.view_of(), text) { return current_status(editor) }
+        } else {
+            let offset = asset_offset(editor.doc, order.view_of(), editor.selected)
+            let ids = regroup(mut editor.doc, order.view_of(), settings.per_sheet)
+            if !history_layout(mut editor.doc.history, ids.view_of(), text) { return current_status(editor) }
+            editor.selected = sheet_at(editor.doc, ids.view_of(), offset)
+        }
+        return refresh(mut editor)
+    }
+    if event == 9 {
+        let previous = editor.target
+        let valid = editor.valid_target
+        let message = change_target(mut editor, ui_text())
+        if !editor.valid_target || history_count(editor.doc.history) == 0 {
+            NativeUI.compare(0, [])
+            return message
+        }
+        // A Save dialog can supply an unapplied target immediately before
+        // the save event. Let Save prepare the candidate once, with Escape active.
+        if NativeUI.b() != 0 {
+            if !valid || editor.target != previous {
+                NativeUI.compare(0, [])
+                editor.sizes = PreviewSizes { original: editor.sizes.original }
+            }
+            return message
+        }
+        return estimate(mut editor)
+    }
+    if event == 10 || event == 11 {
+        let path = ui_text() ?? return "Invalid destination"
+        let format: u64 = if event == 10 { 1 } else { 2 }
+        if begin_export(mut editor.workspace) is .None { return "No pages to export" }
+        update_controls(editor, english("workspace.saving"))
+        let status = export_image(editor.doc, editor.selected, path, format)
+        cancel_export(mut editor.workspace)
+        return status
+    }
+    if event == 2 {
+        let path = ui_text() ?? return "Invalid destination"
+        if path.is_empty() { return english("workspace.ready") }
+        return save_copy(mut editor, path)
+    }
+    let a = NativeUI.a()
+    let b = NativeUI.b()
+    if event == 13 || event == 14 { return change_page(mut editor, event, a, b) }
+    if event == 8 {
+        if a < history_count(editor.doc.history) { editor.selected = a }
+        return current_status(editor)
+    }
+    if !apply_edit(mut editor, event, a, b) { return current_status(editor) }
+    refresh(mut editor)
+}
+
+/// Event 13 turns page `a` by `b` clockwise quarter turns. Event 14 crops page `a` with
+/// the event text. Both affect this copy of the page only.
+priv fn change_page(mut editor: Editor, event: i32, a: u64, b: u64) -> str needs { NativeUI } {
+    if a >= history_count(editor.doc.history) { return current_status(editor) }
+    editor.selected = a
+    let before = history_order(editor.doc.history)[a]
+    let refused: Option<str> = .None
+    if event == 13 {
+        refused = document_turn(mut editor.doc, a, b)
+    } else {
+        let text = ui_text() ?? return "Enter whole points such as 36"
+        refused = document_crop(mut editor.doc, a, text.trim())
+    }
+    if refused is .Some(reason) { return reason.clone() }
+    if history_order(editor.doc.history)[a] == before { return current_status(editor) }
+    refresh(mut editor)
+}
+
+priv fn change_target(mut editor: Editor, text: Option<str>) -> str {
+    editor.valid_target = false
+    let .Some(value) = text else { return "Invalid size limit" }
+    if value.trim().is_empty() {
+        editor.target = .None
+        editor.valid_target = true
+        return "No size limit"
+    }
+    let bytes = desktop_limit(value) ?? return "Enter a size such as 2 MB"
+    editor.target = .Some(bytes)
+    editor.valid_target = true
+    "Limit $bytes B"
+}
+
+priv fn apply_edit(mut editor: Editor, event: i32, a: u64, b: u64) -> bool {
+    if event == 6 || event == 7 {
+        let redo = event == 7
+        // A page edit selects the page it affects. A layout change keeps the selected photo.
+        if history_edit_focus(editor.doc.history, redo) is .Some(focus) {
+            let changed = replay_edit(mut editor.doc.history, redo)
+            if changed { editor.selected = focus }
+            return changed
+        }
+        let old = history_order(editor.doc.history)
+        let options = editor.doc.history.photo_options.clone()
+        let changed = replay_edit(mut editor.doc.history, redo)
+        if changed && options != editor.doc.history.photo_options {
+            let offset = asset_offset(editor.doc, old.view_of(), editor.selected)
+            let ids = history_order(editor.doc.history)
+            editor.selected = sheet_at(editor.doc, ids.view_of(), offset)
+        }
+        return changed
+    }
+    if event == 3 && a < history_count(editor.doc.history) && b < history_count(editor.doc.history) {
+        editor.selected = b
+        return history_move(mut editor.doc.history, a, b)
+    }
+    if event == 4 && history_delete(mut editor.doc.history, a) {
+        editor.selected = a
+        return true
+    }
+    if event == 5 && history_duplicate(mut editor.doc.history, a) {
+        editor.selected = a + 1
+        return true
+    }
+    false
+}
+
+priv fn refresh(mut editor: Editor) -> str needs { NativeUI } {
+    refresh_with_initial(mut editor, Vec.new())
+}
+
+/// `initial` is the current document already prepared without a limit, or empty.
+priv fn refresh_with_initial(mut editor: Editor, move initial: Vec<u8>) -> str needs { NativeUI } {
+    let count = history_count(editor.doc.history)
+    sources_changed(mut editor.workspace, count)
+    editor.preview_error = .None
+    editor.prepared = 0
+    editor.sizes = PreviewSizes { original: 0 }
+    if count == 0 {
+        editor.selected = 0
+        NativeUI.preview([])
+        return english("workspace.ready")
+    }
+    if editor.selected >= count { editor.selected = count - 1 }
+    if !initial.is_empty() { return show_prepared(mut editor, initial.view_of()) }
+    let result = document_prepare(editor.doc, .None)
+    match result {
+        .Ready { bytes, .. } => {
+            return show_prepared(mut editor, bytes.view_of())
+        }
+        .InvalidInput { reason, path } => {
+            NativeUI.preview([])
+            editor.preview_error = .Some("Cannot preview $path ($reason)")
+            return current_status(editor)
+        }
+        .LimitMissed { actual_bytes, limit_bytes } => {
+            return missed_size_text(actual_bytes, limit_bytes, can_lower_dpi(editor.doc))
+        }
+    }
+}
+
+priv fn show_prepared(mut editor: Editor, bytes: [u8]) -> str needs { NativeUI } {
+    NativeUI.preview(bytes)
+    editor.prepared = bytes.len()
+    editor.sizes = PreviewSizes { original: document_original_bytes(editor.doc) }
+    estimate(mut editor)
+}
+
+priv fn sizes_text(sizes: PreviewSizes) -> str {
+    let text = original_size_text(sizes)
+    if sizes.estimate is .Some(_) {
+        text.push("    ")
+        text.push(estimate_size_text(sizes))
+    }
+    if sizes.actual is .Some(_) {
+        text.push("    ")
+        text.push(actual_size_text(sizes))
+    }
+    text
+}
+
+priv fn estimate(mut editor: Editor) -> str needs { NativeUI } {
+    editor.sizes = PreviewSizes { original: editor.sizes.original }
+    if editor.preview_error is .Some(message) { return message.clone() }
+    if !editor.valid_target { return "Enter a size such as 2 MB" }
+    let .Some(limit) = editor.target else {
+        NativeUI.compare(0, [])
+        editor.sizes = with_estimate(editor.sizes, .Some(editor.prepared))
+        return sizes_text(editor.sizes)
+    }
+    let length = editor.prepared
+    if length > limit {
+        match document_prepare(editor.doc, editor.target) {
+            .Ready { bytes, .. } => {
+                length = bytes.len()
+                NativeUI.compare(2, bytes.view_of())
+            }
+            .LimitMissed { actual_bytes, .. } => {
+                length = actual_bytes
+                NativeUI.compare(0, [])
+            }
+            .InvalidInput { reason, .. } => {
+                NativeUI.compare(0, [])
+                return "Cannot estimate ($reason)"
+            }
+        }
+    } else {
+        NativeUI.compare(1, [])
+    }
+    editor.sizes = with_estimate(editor.sizes, .Some(length))
+    current_status(editor)
+}
+
+priv fn current_status(editor: Editor) -> str {
+    if editor.preview_error is .Some(message) { return message.clone() }
+    if !editor.valid_target { return "Enter a size such as 2 MB" }
+    if history_count(editor.doc.history) == 0 { return english("workspace.ready") }
+    let text = sizes_text(editor.sizes)
+    let length = editor.sizes.estimate ?? return text
+    let limit = editor.target ?? return text
+    if length > limit { return missed_size_text(length, limit, can_lower_dpi(editor.doc)) }
+    text
+}
+
+priv fn save_copy(mut editor: Editor, path: str) -> str needs { NativeUI, std.sys.Fs, output.Publication, output.CancelGate } {
+    if !editor.valid_target { return "Invalid size limit" }
+    let token = begin_export(mut editor.workspace) ?? return "No pages to save"
+    update_controls(editor, english("workspace.saving"))
+    let result = document_prepare(editor.doc, editor.target)
+    if NativeUI.cancelled() != 0 {
+        cancel_export(mut editor.workspace)
+        return english("workspace.ready")
+    }
+    match result {
+        .Ready { bytes, warnings, .. } => {
+            if editor.sizes.estimate is .None {
+                editor.sizes = with_estimate(editor.sizes, .Some(bytes.len()))
+                // Without a limit there is no attempted result to compare.
+                if editor.target is .None { NativeUI.compare(0, []) }
+                else if bytes.len() == editor.prepared { NativeUI.compare(1, []) }
+                else { NativeUI.compare(2, bytes.view_of()) }
+            }
+            if output.save(path, editor.doc.ids.view_of(), bytes.view_of(), []) is .Some(reason) {
+                if reason == "cancelled" {
+                    cancel_export(mut editor.workspace)
+                    return english("workspace.ready")
+                }
+                finish_export(mut editor.workspace, token, .OutputError)
+                return "Could not save $path ($reason)"
+            }
+            let size = bytes.len()
+            finish_export(mut editor.workspace, token, .Written { actual_bytes: size })
+            let status = saved_status(mut editor.sizes, size)
+            status.push(pdf_notice_text(warnings))
+            return status
+        }
+        .InvalidInput { reason, path: input } => {
+            finish_export(mut editor.workspace, token, .InvalidInput)
+            return "Cannot save $input ($reason)"
+        }
+        .LimitMissed { actual_bytes, limit_bytes } => {
+            editor.sizes = with_estimate(editor.sizes, .Some(actual_bytes))
+            finish_export(mut editor.workspace, token, .LimitMissed { actual_bytes, limit_bytes })
+            return missed_size_text(actual_bytes, limit_bytes, can_lower_dpi(editor.doc))
+        }
+    }
+}
+
+/// Records the measured length of a finished copy and returns the status to show.
+priv fn saved_status(mut sizes: PreviewSizes, completed: u64) -> str {
+    sizes.actual = .Some(completed)
+    let text = sizes_text(sizes)
+    "Saved    $text"
+}
+
+/// Status suffix for the PDF notices of a saved copy. Signature warnings come
+/// first, then omitted content, then content to check.
+/// Only fixed labels are shown, each at most once, so the length is bounded and
+/// no source name can appear. Empty when there is no PDF notice.
+priv fn pdf_notice_text(warnings: Vec<str>) -> str {
+    let signatures = false
+    let attachments = false
+    let page_labels = false
+    let layer_settings = false
+    let metadata = false
+    let links = false
+    let accessibility = false
+    let destinations = false
+    let files = false
+    let forms = false
+    let bookmarks = false
+    let fields = false
+    let layers = false
+    let hidden = false
+    let other = false
+    for i in 0..warnings.len() {
+        let notice = warnings[i].clone()
+        // update_controls already adds the photo warning through warned_status.
+        if notice == "Detail may be lost" { continue }
+        // Radio groups are matched before the general layer notices.
+        if notice.contains("digital signatures") { signatures = true }
+        else if notice.contains("attachments are omitted") { attachments = true }
+        else if notice.contains("page labels") { page_labels = true }
+        else if notice.contains("metadata is omitted") { metadata = true }
+        else if notice.contains("removed links") { links = true }
+        else if notice.contains("accessibility structure") { accessibility = true }
+        else if notice.contains("named destinations") { destinations = true }
+        else if notice.contains("attachments were renamed") { files = true }
+        else if notice.contains("fields were renamed") { fields = true }
+        else if notice.contains("bookmarks") { bookmarks = true }
+        else if notice.contains("radio groups are omitted") { layer_settings = true }
+        else if notice.contains("layer") { layers = true }
+        else if notice.contains("cropped pages") { hidden = true }
+        else if notice.contains("form settings") { forms = true }
+        else { other = true }
+    }
+    let omitted: Vec<str> = []
+    if attachments { omitted.push("some attachments") }
+    if page_labels { omitted.push("some page labels") }
+    if layer_settings { omitted.push("layer configs/radio groups") }
+    if metadata { omitted.push("metadata") }
+    if links { omitted.push("some links") }
+    let check: Vec<str> = []
+    if accessibility { check.push("accessibility") }
+    if destinations { check.push("named destinations") }
+    if files { check.push("renamed files") }
+    if forms { check.push("forms") }
+    if bookmarks { check.push("bookmarks") }
+    if fields { check.push("renamed fields") }
+    if layers { check.push("layers") }
+    if hidden { check.push("cropped content (still in the file)") }
+    if other { check.push("other PDF changes") }
+    let text = ""
+    if signatures { text.push("    Check signatures") }
+    if !omitted.is_empty() {
+        text.push("    Omitted ")
+        text.push(std.text.join(omitted, ", "))
+    }
+    if !check.is_empty() {
+        text.push("    Check ")
+        text.push(std.text.join(check, ", "))
+    }
+    text
+}
+
+test "saved status stays unchanged without PDF notices" {
+    assert(pdf_notice_text([]) == "")
+    assert(pdf_notice_text(["Detail may be lost"]) == "")
+}
+
+test "each PDF notice has a short label" {
+    // Exact strings from merged_document.blood and part_layers.blood.
+    let notices: Vec<str> = [
+        "digital signatures will not remain valid",
+        "some document attachments are omitted",
+        "some page labels could not be copied",
+        "alternate layer configurations and radio groups are omitted",
+        "document metadata is omitted",
+        "removed links with unavailable local destinations (2)",
+        "accessibility structure may be lost",
+        "named destinations may be lost",
+        "duplicate attachments were renamed (2)",
+        "some form settings may be incomplete",
+        "bookmarks open in page fit mode and unsupported bookmarks or settings may be lost",
+        "duplicate fields were renamed (2)",
+        "layer controls use a flat list",
+        "repeated layer names were renamed to keep controls separate",
+        "cropped pages keep their hidden content"
+    ]
+    let labels: Vec<str> = [
+        "    Check signatures",
+        "    Omitted some attachments",
+        "    Omitted some page labels",
+        "    Omitted layer configs/radio groups",
+        "    Omitted metadata",
+        "    Omitted some links",
+        "    Check accessibility",
+        "    Check named destinations",
+        "    Check renamed files",
+        "    Check forms",
+        "    Check bookmarks",
+        "    Check renamed fields",
+        "    Check layers",
+        "    Check layers",
+        "    Check cropped content (still in the file)"
+    ]
+    assert(notices.len() == labels.len())
+    for i in 0..notices.len() {
+        let single: Vec<str> = []
+        single.push(notices[i].clone())
+        assert(pdf_notice_text(single) == labels[i])
+    }
+}
+
+test "combined PDF notices follow priority order without repeats" {
+    let text = pdf_notice_text([
+        "repeated layer names were renamed to keep controls separate",
+        "alternate layer configurations and radio groups are omitted",
+        "layer controls use a flat list",
+        "duplicate attachments were renamed (2)",
+        "duplicate fields were renamed (2)",
+        "Detail may be lost",
+        "bookmarks open in page fit mode and unsupported bookmarks or settings may be lost",
+        "some form settings may be incomplete",
+        "removed links with unavailable local destinations (2)",
+        "removed links with unavailable local destinations (3)",
+        "some page labels could not be copied",
+        "named destinations may be lost",
+        "accessibility structure may be lost",
+        "document metadata is omitted",
+        "some document attachments are omitted",
+        "some document attachments are omitted",
+        "unfamiliar notice about private.pdf",
+        "digital signatures will not remain valid"
+    ])
+    let omitted = "    Omitted some attachments, some page labels, layer configs/radio groups, metadata, some links"
+    let check = "    Check accessibility, named destinations, renamed files, forms, bookmarks, renamed fields, layers, other PDF changes"
+    assert(text == "    Check signatures$omitted$check")
+}
+
+test "saved status keeps sizes before mixed PDF notices" {
+    let sizes = with_estimate(PreviewSizes { original: 3000 }, .Some(2000))
+    let status = saved_status(mut sizes, 2000)
+    status.push(pdf_notice_text([
+        "Detail may be lost",
+        "accessibility structure may be lost",
+        "some document attachments are omitted",
+        "digital signatures will not remain valid"
+    ]))
+    assert(status == "Saved    original 3,000 B    estimate 2,000 B    actual 2,000 B    Check signatures    Omitted some attachments    Check accessibility")
+}
+
+test "renamed files alone do not report omitted attachments" {
+    let text = pdf_notice_text(["duplicate attachments were renamed (1)", "duplicate fields were renamed (1)"])
+    assert(text == "    Check renamed files, renamed fields")
+}
+
+test "unfamiliar PDF notices are reported without their text" {
+    let text = pdf_notice_text(["unfamiliar notice about private.pdf", "another notice"])
+    assert(text == "    Check other PDF changes")
+}
+
+test "completed export shows its measured size beside the estimate" {
+    let sizes = with_estimate(PreviewSizes { original: 3000000 }, .Some(1900000))
+    assert(sizes_text(sizes) == "original 3,000,000 B    estimate 1,900,000 B")
+    assert(sizes.estimate == .Some(1900000))
+    assert(sizes.actual is .None)
+
+    let status = saved_status(mut sizes, 2000000)
+    assert(status == "Saved    original 3,000,000 B    estimate 1,900,000 B    actual 2,000,000 B")
+    assert(sizes.estimate == .Some(1900000))
+    assert(sizes.actual == .Some(2000000))
+
+    // Saving again replaces the previous measurement.
+    let repeated = saved_status(mut sizes, 2000001)
+    assert(repeated == "Saved    original 3,000,000 B    estimate 1,900,000 B    actual 2,000,001 B")
+    assert(sizes.estimate == .Some(1900000))
+    assert(sizes.actual == .Some(2000001))
+}

@@ -1,0 +1,48 @@
+namespace desktop
+
+priv fn sample_pdf(count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = Vec.new()
+    out.push_str("%PDF-1.4\n")
+    offsets.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offsets.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Count $count /Kids [")
+    for i in 0..count { out.push_str(" ${i + 3} 0 R") }
+    out.push_str(" ] >>\nendobj\n")
+    for i in 0..count {
+        offsets.push(out.len())
+        out.push_str("${i + 3} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << >> ")
+        out.push_str("/MediaBox [0 0 ${i + 101} 200] >>\nendobj\n")
+    }
+    let start = out.len()
+    out.push_str("xref\n0 ${count + 3}\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        let digits = "${offsets[i]}"
+        let width = digits.len()
+        while width < 10 {
+            out.push_str("0")
+            width += 1
+        }
+        out.push_str(digits)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${count + 3} /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    out.into_vec()
+}
+
+/// A complete PNG of one pixel.
+priv fn sample_png() -> Vec<u8> {
+    [
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137,
+        0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248, 95, 15, 0, 2, 135, 1, 128, 235, 71, 186, 146,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+    ]
+}
+
+priv fn add_sample(mut doc: Document, name: str, count: u64) -> bool {
+    let bytes = sample_pdf(count)
+    let reason = append_source(mut doc, name, move bytes)
+    reason is .None
+}

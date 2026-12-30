@@ -1,0 +1,83 @@
+namespace reader
+
+/// Largest input that the PDF library accepts.
+priv const MAX_INPUT_BYTES: u64 = 134217728
+/// The native reader accepts this much, which leaves room for the marks on hidden layers.
+priv const MAX_MARKED_BYTES: u64 = 201326592
+
+priv const LAYER_WARNING: str = "Warning, hidden layers could not be checked, so the result may include content that is not visible"
+
+priv const SCAN_WARNING: str = "Warning, the page has too much scanned text to check, so some of it is left out"
+
+/// The bytes that every command reads instead of the input file.
+priv struct ReadableInput {
+    priv bytes: Vec<u8>
+    /// The name of the layers to leave out. Empty when there are none.
+    priv hidden: str
+    /// False when the bytes may still show content of a hidden layer.
+    priv checked: bool
+}
+
+/// Marks hidden layers in memory. A file so large that the marks do not fit
+/// is read as it is.
+priv fn readable_input(move bytes: Vec<u8>) -> ReadableInput {
+    let layers.Outcome { marked, name, checked } = layers.mark_hidden(bytes.view_of())
+    let .Some(updated) = move marked else { return ReadableInput { bytes: move bytes, hidden: "", checked } }
+    if updated.len() > MAX_MARKED_BYTES { return ReadableInput { bytes: move bytes, hidden: "", checked: false } }
+    return ReadableInput { bytes: move updated, hidden: name, checked }
+}
+
+priv fn reject(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    3
+}
+
+priv fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 4
+    std.sys.Stdio.write_out(std.bytes.of_str("\n")) ?? return 4
+    0
+}
+
+/// True when a requested page has scanned text that was left out. A list of images has no text.
+priv fn misses_scan_text(opts: Options, pages: [reading.PageFacts]) -> bool {
+    if opts.command == "images" { return false }
+    for i in 0..pages.len() {
+        if pages[i].unread_scan && (opts.page ?? i + 1) == i + 1 { return true }
+    }
+    return false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+    if args.len() == 1 && args[0] == "--help" { return emit(usage()) }
+    if args.len() > 0 && args[0] == "extract-image" {
+        provide { output.Publication, pdfium_text.ImageReader } {
+            if output.Publication.watch() != 0 { return 4 }
+            provide { output.SignalGate } { return image_command(args.view_of()) }
+        }
+    }
+    let opts = options(args.view_of()) ?? return reject(usage())
+    let fd = std.sys.Fs.open(opts.path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return reject("file_missing") }
+            return reject("unreadable_file")
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return reject("file_missing")
+    if st.len > MAX_INPUT_BYTES { return reject("limit_exceeded") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_INPUT_BYTES) ?? return reject("unreadable_file")
+    let input = readable_input(bytes.into_vec())
+    provide { pdfium_text.Reader } {
+        match (pdfium_text.extract(input.bytes.view_of(), input.hidden)) {
+            .Failed(reason) => reject(reason)
+            .Ready(pages) => {
+                let report = render(opts, pages.view_of()) ?? return reject("invalid_request_or_output_too_large")
+                if !input.checked { std.sys.Stdio.eprintln(LAYER_WARNING) }
+                if misses_scan_text(opts, pages.view_of()) { std.sys.Stdio.eprintln(SCAN_WARNING) }
+                emit(report)
+            }
+        }
+    }
+}

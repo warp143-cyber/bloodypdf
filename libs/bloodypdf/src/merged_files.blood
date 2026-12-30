@@ -1,0 +1,498 @@
+namespace bloodypdf
+
+/// The file names that a viewer shows for one attachment.
+priv struct AttachmentLabels {
+    /// Written as `/F`.
+    priv file: str,
+    /// Written as `/UF`, which may differ from `/F`.
+    priv unicode_file: str,
+    /// True when either label differs from its source.
+    priv renamed: bool,
+}
+
+/// The labels in use across all files. `/F` and `/UF` repeat independently.
+priv struct AttachmentLabelScan {
+    priv seen_files: Set<str>,
+    priv seen_unicode_files: Set<str>,
+    /// Every source label of either kind, and every generated label.
+    priv taken: Set<str>,
+    /// The next number to try for each repeated label.
+    priv serials: Map<str, u64>,
+}
+
+/// Appends every file to `edits` and writes the catalog's only `/Names` entry.
+/// `catalog` holds an open dictionary, which the caller closes.
+/// Returns how many files got a new tree key or label because theirs was taken.
+/// Writes nothing for an empty list. After a failure, discard both outputs.
+priv fn emit_attachments(
+    mut catalog: std.bytes.Bytes,
+    mut edits: PartEdits,
+    files: Vec<EmbeddedItem>,
+) -> u64 fails { pdf.Error } {
+    if files.is_empty() {
+        return 0
+    }
+    check_attachment_sizes(files)?
+
+    let reserved: Set<str> = Set.new()
+    for i in 0..files.len() {
+        reserved.insert(files[i].name.clone())
+    }
+
+    let serials: Map<str, u64> = Map.new()
+    let label_scan = scan_attachment_labels(files)
+    let keys: Vec<str> = []
+    let specs: Map<str, u64> = Map.new()
+    let renamed: u64 = 0
+    for i in 0..files.len() {
+        let name = unique_layer_name(files[i].name, mut serials, reserved)?
+        let labels = unique_attachment_labels(mut label_scan, files[i])?
+        if name != files[i].name || labels.renamed {
+            renamed += 1
+        }
+        let key = attachment_sort_key(name)?
+        let spec = add_attachment(mut edits, files[i], labels)?
+        keys.push(key.clone())
+        specs.insert(key, spec)
+    }
+    keys.sort()
+    write_attachment_names(mut catalog, keys, specs)?
+    return renamed
+}
+
+/// A missing `/F` falls back to the tree key, and a missing `/UF` to `/F`.
+priv fn source_attachment_labels(file: EmbeddedItem) -> AttachmentLabels {
+    let label = if file.file.is_empty() { file.name.clone() } else { file.file.clone() }
+    let unicode_label = if file.unicode_file.is_empty() { label.clone() } else { file.unicode_file.clone() }
+    return AttachmentLabels { file: label, unicode_file: unicode_label, renamed: false }
+}
+
+/// Reserves every source label, so a generated one never repeats a later file's.
+priv fn scan_attachment_labels(files: Vec<EmbeddedItem>) -> AttachmentLabelScan {
+    let taken: Set<str> = Set.new()
+    for i in 0..files.len() {
+        let source = source_attachment_labels(files[i])
+        taken.insert(source.file.clone())
+        taken.insert(source.unicode_file.clone())
+    }
+    return AttachmentLabelScan {
+        seen_files: Set.new(),
+        seen_unicode_files: Set.new(),
+        taken: taken,
+        serials: Map.new(),
+    }
+}
+
+/// Keeps the first use of each label and numbers later ones.
+priv fn unique_attachment_labels(
+    mut scan: AttachmentLabelScan,
+    item: EmbeddedItem,
+) -> AttachmentLabels fails { pdf.Error } {
+    let source = source_attachment_labels(item)
+    let file_repeats = !scan.seen_files.insert(source.file.clone())
+    let unicode_repeats = !scan.seen_unicode_files.insert(source.unicode_file.clone())
+    if !file_repeats && !unicode_repeats {
+        return source
+    }
+    if file_repeats && unicode_repeats && source.file == source.unicode_file {
+        // Labels that match in the source keep matching.
+        let shared = numbered_attachment_label(mut scan, source.file)?
+        return AttachmentLabels { file: shared.clone(), unicode_file: shared, renamed: true }
+    }
+    let label = if file_repeats {
+        numbered_attachment_label(mut scan, source.file)?
+    } else {
+        source.file.clone()
+    }
+    let unicode_label = if unicode_repeats {
+        numbered_attachment_label(mut scan, source.unicode_file)?
+    } else {
+        source.unicode_file.clone()
+    }
+    return AttachmentLabels { file: label, unicode_file: unicode_label, renamed: true }
+}
+
+/// Turns `report.pdf` into the first free `report (2).pdf`, `report (3).pdf` and so on.
+/// A candidate belongs to one source label and is tried once. All calls together
+/// therefore reject at most one candidate for each taken label.
+priv fn numbered_attachment_label(
+    mut scan: AttachmentLabelScan,
+    label: str,
+) -> str fails { pdf.Error } {
+    let split = attachment_extension_at(label)
+    let stem = label[0..split]
+    let extension = label[split..label.len()]
+    let first = scan.serials.lookup(label) ?? 2
+    // One more candidate than there are taken labels always includes a free one.
+    let end = first + scan.taken.len() + 1
+    for serial in first..end {
+        let candidate = "$stem ($serial)$extension"
+        if scan.taken.insert(candidate.clone()) {
+            scan.serials.insert(label.clone(), serial + 1)
+            return candidate
+        }
+    }
+    fail .LimitExceeded { what: "attachment labels" }
+}
+
+/// Returns where the final extension starts, including its dot.
+/// Returns the length for names without one, such as `notes` and `.profile`.
+priv fn attachment_extension_at(label: str) -> u64 {
+    let at = label.len()
+    while at > 0 {
+        at -= 1
+        let byte = label.byte(at)
+        if is_attachment_separator(byte) {
+            return label.len()
+        }
+        if byte == '.' {
+            if at == 0 || is_attachment_separator(label.byte(at - 1)) {
+                return label.len()
+            }
+            return at
+        }
+    }
+    return label.len()
+}
+
+/// File specifications may hold a path, whose folders can contain dots.
+priv fn is_attachment_separator(byte: u8) -> bool {
+    return byte == 0x2F || byte == 0x5C // slash and backslash
+}
+
+/// Bounds the copied streams and the source text before anything is written.
+priv fn check_attachment_sizes(files: Vec<EmbeddedItem>) fails { pdf.Error } {
+    let stream_bytes: u64 = 0
+    let text_bytes: u64 = 0
+    for i in 0..files.len() {
+        stream_bytes = add_attachment_bytes(stream_bytes, files[i].stream.len(), max_book_bytes())?
+        text_bytes = add_attachment_bytes(text_bytes, files[i].name.len(), PART_VALUE_MAX_BYTES)?
+        text_bytes = add_attachment_bytes(text_bytes, files[i].file.len(), PART_VALUE_MAX_BYTES)?
+        text_bytes = add_attachment_bytes(text_bytes, files[i].unicode_file.len(), PART_VALUE_MAX_BYTES)?
+        text_bytes = add_attachment_bytes(text_bytes, files[i].description.len(), PART_VALUE_MAX_BYTES)?
+    }
+}
+
+priv fn add_attachment_bytes(used: u64, extra: u64, limit: u64) -> u64 fails { pdf.Error } {
+    if used > limit || extra > limit - used {
+        fail .LimitExceeded { what: "attachment bytes" }
+    }
+    return used + extra
+}
+
+/// Appends the stream and its file specification. Returns the specification's number.
+priv fn add_attachment(
+    mut edits: PartEdits,
+    file: EmbeddedItem,
+    labels: AttachmentLabels,
+) -> u64 fails { pdf.Error } {
+    let copied = std.bytes.Bytes.with_capacity(file.stream.len())
+    copied.push_bytes(file.stream.view_of())
+    let stream = add_body(mut edits, copied.into_vec())?
+
+    let spec = std.bytes.Bytes.new()
+    part_value_text(mut spec, "<< /Type /Filespec /F ")?
+    write_utf16(mut spec, labels.file)?
+    part_value_text(mut spec, " /UF ")?
+    write_utf16(mut spec, labels.unicode_file)?
+    if !file.description.is_empty() {
+        part_value_text(mut spec, " /Desc ")?
+        write_utf16(mut spec, file.description)?
+    }
+    part_value_text(mut spec, " /EF << /F $stream 0 R /UF $stream 0 R >> >>")?
+    return add_body(mut edits, spec.into_vec())?
+}
+
+/// Encodes a name as its PDF hex string without the closing bracket.
+/// Fixed-width uppercase hex sorts like the encoded bytes. The bracket would
+/// break that order when one name is a prefix of another.
+priv fn attachment_sort_key(name: str) -> str fails { pdf.Error } {
+    let encoded = std.bytes.Bytes.new()
+    write_utf16(mut encoded, name)?
+    let text = match (try encoded.to_str()) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unsupported { what: "attachment name encoding" },
+    }
+    return text[0..text.len() - 1].clone()
+}
+
+/// Writes the name tree as one root node. Expects sorted keys.
+priv fn write_attachment_names(
+    mut catalog: std.bytes.Bytes,
+    keys: Vec<str>,
+    specs: Map<str, u64>,
+) fails { pdf.Error } {
+    part_value_text(mut catalog, " /Names << /EmbeddedFiles << /Names [")?
+    for i in 0..keys.len() {
+        let .Some(spec) = specs.lookup(keys[i]) else {
+            fail .Unsupported { what: "attachment name order" }
+        }
+        if i > 0 {
+            part_value_text(mut catalog, " ")?
+        }
+        part_value_text(mut catalog, keys[i])?
+        part_value_text(mut catalog, "> $spec 0 R")?
+    }
+    part_value_text(mut catalog, "] >> >>")?
+}
+
+priv fn attachment_test_item(name: str, description: str) -> EmbeddedItem {
+    return EmbeddedItem {
+        name: name.clone(),
+        description: description.clone(),
+        stream: std.bytes.of_str("<< /Type /EmbeddedFile /Length 2 >>\nstream\nhi\nendstream"),
+    }
+}
+
+priv fn attachment_test_labeled(name: str, file: str, unicode_file: str) -> EmbeddedItem {
+    return EmbeddedItem {
+        name: name.clone(),
+        file: file.clone(),
+        unicode_file: unicode_file.clone(),
+        description: "",
+        stream: std.bytes.of_str("<< /Type /EmbeddedFile /Length 2 >>\nstream\nhi\nendstream"),
+    }
+}
+
+/// Lists the final `/F` and `/UF` labels of each file.
+priv fn attachment_test_labels(files: Vec<EmbeddedItem>) -> str fails { pdf.Error } {
+    let scan = scan_attachment_labels(files)
+    let parts: Vec<str> = []
+    for i in 0..files.len() {
+        let labels = unique_attachment_labels(mut scan, files[i])?
+        parts.push("${labels.file}|${labels.unicode_file}")
+    }
+    return std.text.join(parts, ", ")
+}
+
+priv fn attachment_test_numbered(label: str) -> str fails { pdf.Error } {
+    let files: Vec<EmbeddedItem> = [attachment_test_item(label, "")]
+    let scan = scan_attachment_labels(files)
+    return numbered_attachment_label(mut scan, label)?
+}
+
+priv fn attachment_test_sizes(files: Vec<EmbeddedItem>) -> str {
+    return match (try check_attachment_sizes(files)) {
+        .Ok(_) => "fits",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn attachment_test_body(edits: PartEdits, index: u64) -> str {
+    return std.text.from_utf8_slice(edits.extra[index].view_of()) ?? "not text"
+}
+
+/// Emits into a catalog that already holds `used` filler bytes.
+priv fn attachment_test_outcome(used: u64, total: u64, files: Vec<EmbeddedItem>) -> str {
+    let filler: Vec<u8> = Vec.filled(used, 0x20)
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_bytes(filler.view_of())
+    let edits = part_test_edits(total)
+    return match (try emit_attachments(mut catalog, mut edits, files)) {
+        .Ok(renamed) => "$renamed",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+priv fn attachment_test_room(used: u64, extra: u64, limit: u64) -> str {
+    return match (try add_attachment_bytes(used, extra, limit)) {
+        .Ok(total) => "$total",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+test "attachments write streams and file specifications" {
+    let files: Vec<EmbeddedItem> = [attachment_test_item("a", "É"), attachment_test_item("b", "")]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 0)
+    assert(edits.extra.len() == 4)
+    assert(part_test_same(edits.extra[0].view_of(), files[0].stream.view_of()))
+    let first = "<< /Type /Filespec /F <FEFF0061> /UF <FEFF0061> /Desc <FEFF00C9> /EF << /F 4 0 R /UF 4 0 R >> >>"
+    let second = "<< /Type /Filespec /F <FEFF0062> /UF <FEFF0062> /EF << /F 6 0 R /UF 6 0 R >> >>"
+    assert(attachment_test_body(edits, 1) == first)
+    assert(attachment_test_body(edits, 3) == second)
+    let expected = " /Names << /EmbeddedFiles << /Names [<FEFF0061> 5 0 R <FEFF0062> 7 0 R] >> >>"
+    assert(part_value_is(catalog, expected))
+}
+
+test "attachments rename repeated names and avoid source names" {
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_item("a", ""),
+        attachment_test_item("a", ""),
+        attachment_test_item("a (2)", ""),
+    ]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 1)
+    // The shorter name sorts first, and the renamed file keeps its own objects.
+    let expected = " /Names << /EmbeddedFiles << /Names [<FEFF0061> 5 0 R <FEFF00610020002800320029> 9 0 R <FEFF00610020002800330029> 7 0 R] >> >>"
+    assert(part_value_is(catalog, expected))
+    let renamed = "<< /Type /Filespec /F <FEFF00610020002800330029> /UF <FEFF00610020002800330029> /EF << /F 6 0 R /UF 6 0 R >> >>"
+    assert(attachment_test_body(edits, 3) == renamed)
+}
+
+test "attachments number labels before the extension and keys after it" {
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_labeled("report.pdf", "report.pdf", "report.pdf"),
+        attachment_test_labeled("report.pdf", "report.pdf", "report.pdf"),
+    ]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 1)
+    let stem = "FEFF007200650070006F00720074"
+    let suffix = "0020002800320029"
+    let extension = "002E007000640066"
+    let names = "[<$stem$extension> 5 0 R <$stem$extension$suffix> 7 0 R]"
+    assert(part_value_is(catalog, " /Names << /EmbeddedFiles << /Names $names >> >>"))
+    let kept = "/F <$stem$extension> /UF <$stem$extension>"
+    let numbered = "/F <$stem$suffix$extension> /UF <$stem$suffix$extension>"
+    assert(attachment_test_body(edits, 1) == "<< /Type /Filespec $kept /EF << /F 4 0 R /UF 4 0 R >> >>")
+    assert(attachment_test_body(edits, 3) == "<< /Type /Filespec $numbered /EF << /F 6 0 R /UF 6 0 R >> >>")
+}
+
+test "attachments count files whose label alone is renamed" {
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_labeled("first", "report.pdf", ""),
+        attachment_test_labeled("second", "report.pdf", ""),
+    ]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 1)
+}
+
+test "attachment labels avoid names used by any file" {
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_labeled("a", "report.pdf", "report.pdf"),
+        attachment_test_labeled("b", "report.pdf", "report.pdf"),
+        attachment_test_labeled("c", "report (2).pdf", "report (2).pdf"),
+        attachment_test_labeled("d", "x.pdf", "report (3).pdf"),
+        attachment_test_labeled("e", "report.pdf", "report.pdf"),
+    ]
+    let first = "report.pdf|report.pdf, report (4).pdf|report (4).pdf, report (2).pdf|report (2).pdf"
+    let rest = "x.pdf|report (3).pdf, report (5).pdf|report (5).pdf"
+    assert(attachment_test_labels(files)? == "$first, $rest")
+}
+
+test "attachment labels number F and UF separately" {
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_labeled("a", "resume.pdf", "résumé.pdf"),
+        attachment_test_labeled("b", "resume.pdf", "résumé.pdf"),
+        attachment_test_labeled("c", "resume.pdf", "other.pdf"),
+        attachment_test_labeled("d", "plain.pdf", "résumé.pdf"),
+    ]
+    let first = "resume.pdf|résumé.pdf, resume (2).pdf|résumé (2).pdf"
+    let rest = "resume (3).pdf|other.pdf, plain.pdf|résumé (3).pdf"
+    assert(attachment_test_labels(files)? == "$first, $rest")
+}
+
+test "attachment labels stay unchanged without duplicates" {
+    // Repeated tree keys and a match between one file's F and another's UF are no conflict.
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_labeled("key", "a.pdf", "b.pdf"),
+        attachment_test_labeled("key", "b.pdf", "a.pdf"),
+        attachment_test_labeled("c.pdf", "", ""),
+        attachment_test_labeled("d.pdf", "", "e.pdf"),
+    ]
+    assert(attachment_test_labels(files)? == "a.pdf|b.pdf, b.pdf|a.pdf, c.pdf|c.pdf, d.pdf|e.pdf")
+}
+
+test "attachment labels split only a final extension" {
+    assert(attachment_test_numbered("archive.tar.gz")? == "archive.tar (2).gz")
+    assert(attachment_test_numbered("notes")? == "notes (2)")
+    assert(attachment_test_numbered(".profile")? == ".profile (2)")
+    assert(attachment_test_numbered("v1.2/notes")? == "v1.2/notes (2)")
+    assert(attachment_test_numbered("v1.2\\notes")? == "v1.2\\notes (2)")
+    assert(attachment_test_numbered("dir/.profile")? == "dir/.profile (2)")
+    assert(attachment_test_numbered("é.pdf")? == "é (2).pdf")
+}
+
+test "attachment labels number the most files that can be kept" {
+    let files: Vec<EmbeddedItem> = []
+    while files.len() < EMBEDDED_MAX_FILES {
+        files.push(attachment_test_item("report.pdf", ""))
+    }
+    let scan = scan_attachment_labels(files)
+    let last: str = ""
+    for i in 0..files.len() {
+        let labels = unique_attachment_labels(mut scan, files[i])?
+        last = labels.file.clone()
+    }
+    assert(last == "report ($EMBEDDED_MAX_FILES).pdf")
+    // One source label and one generated label for every later file.
+    assert(scan.taken.len() == EMBEDDED_MAX_FILES)
+}
+
+test "attachment size check counts both labels" {
+    let filler: Vec<u8> = Vec.filled(PART_VALUE_MAX_BYTES / 2, 0x61)
+    let half = std.text.from_utf8(filler) ?? ""
+    let fitting: Vec<EmbeddedItem> = [attachment_test_labeled("", half, half)]
+    assert(attachment_test_sizes(fitting) == "fits")
+    let oversized: Vec<EmbeddedItem> = [attachment_test_labeled("a", half, half)]
+    assert(attachment_test_sizes(oversized) == "limit")
+}
+
+test "attachments sort by UTF-16 bytes" {
+    // UTF-8 and code point order would both put the fullwidth letter first.
+    let files: Vec<EmbeddedItem> = [
+        attachment_test_item("Ａ", ""),
+        attachment_test_item("😀", ""),
+        attachment_test_item("z", ""),
+    ]
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 0)
+    let expected = " /Names << /EmbeddedFiles << /Names [<FEFF007A> 9 0 R <FEFFD83DDE00> 7 0 R <FEFFFF21> 5 0 R] >> >>"
+    assert(part_value_is(catalog, expected))
+}
+
+test "attachments leave the catalog alone without files" {
+    let files: Vec<EmbeddedItem> = []
+    let catalog = std.bytes.Bytes.new()
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 0)
+    assert(catalog.is_empty())
+    assert(edits.extra.is_empty())
+}
+
+test "attachments survive assembly" {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>"
+    let data = part_test_file([1, 3, 2], [
+        part_test_catalog(),
+        std.bytes.of_str(page),
+        part_test_root(),
+    ])?
+    let files: Vec<EmbeddedItem> = [attachment_test_item("report.txt", "Notes")]
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<< /Type /Catalog /Pages 2 0 R")
+    let edits = part_test_edits(4)
+    assert(emit_attachments(mut catalog, mut edits, files)? == 0)
+    catalog.push_str(" >>")
+    put_body(mut edits, 1, catalog.into_vec())?
+
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    let found = inventory(rebuilt.view_of())?
+    assert(found.attachments)
+    let doc = pdf.parse_doc(rebuilt.view_of())?
+    let summary = pdf.check_doc(rebuilt.view_of(), mut doc)?
+    assert(summary.pages == 1)
+    assert(summary.streams == 1)
+}
+
+test "attachments reject empty streams and exhausted limits" {
+    let files: Vec<EmbeddedItem> = [attachment_test_item("a", "")]
+    assert(attachment_test_outcome(0, 4, files) == "0")
+    assert(attachment_test_outcome(PART_VALUE_MAX_BYTES, 4, files) == "limit")
+    // Only one object number is left, but a file needs two.
+    assert(attachment_test_outcome(0, max_part_object(), files) == "limit")
+
+    let empty: Vec<EmbeddedItem> = [EmbeddedItem { name: "a", description: "", stream: [] }]
+    assert(attachment_test_outcome(0, 4, empty) == "object")
+}
+
+test "attachment byte totals stop at their limit" {
+    assert(attachment_test_room(4, 6, 10) == "10")
+    assert(attachment_test_room(4, 7, 10) == "limit")
+    assert(attachment_test_room(11, 0, 10) == "limit")
+    assert(attachment_test_room(1, std.u64.MAX, 10) == "limit")
+}

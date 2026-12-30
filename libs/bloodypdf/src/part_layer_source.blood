@@ -1,0 +1,449 @@
+namespace bloodypdf
+
+/// Most entries accepted in one layer array.
+priv const MAX_LAYER_SOURCE_ITEMS: u64 = 1024
+
+/// Longest accepted layer name in encoded bytes.
+priv const MAX_LAYER_SOURCE_NAME: u64 = 1024
+
+/// Arena growth allowed while reading the layers of one document.
+priv const MAX_LAYER_SOURCE_NODES: u64 = 1000000
+priv const MAX_LAYER_SOURCE_POOL: u64 = 8388608
+
+/// Default state of one optional content group.
+@derive(Copy)
+priv struct LayerState {
+    priv on: bool,
+    priv locked: bool,
+}
+
+/// Reads the default state of every layer, keyed by its Unicode name.
+/// The map is empty when the document has no layers. Visibility that is
+/// malformed, ambiguous or automated fails as unsupported.
+/// The layer panel order, radio button groups and alternate configurations do
+/// not change the default state and are ignored.
+priv fn layer_states(data: [u8], mut doc: pdf.Doc) -> Map<str, LayerState> fails { pdf.Error } {
+    let states: Map<str, LayerState> = Map.new()
+    let max_nodes = arena_nodes(doc) + MAX_LAYER_SOURCE_NODES
+    let max_pool = pdf.arena_mark(doc.arena).pool + MAX_LAYER_SOURCE_POOL
+
+    let found = layer_source_properties(data, mut doc)?
+    let .Some(layers) = found else { return states }
+    let listed = layer_source_value(data, mut doc, layers, "OCGs")?
+    let .Some(list) = listed else { fail .Unsupported { what: "layer visibility" } }
+    let groups = layer_source_items(doc, list)?
+
+    let known: Set<u64> = Set.new()
+    let keys: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in 0..groups.len() {
+        layer_source_check_work(doc, max_nodes, max_pool)?
+        let key = layer_source_key(doc, groups[i])?
+        layer_source_require(known.insert(key))?
+        keys.push(key)
+        names.push(layer_source_group_name(data, mut doc, groups[i])?)
+    }
+
+    let default_config = layer_source_value(data, mut doc, layers, "D")?
+    let .Some(config) = default_config else {
+        // Without groups there is no state that the missing entry could define.
+        layer_source_require(keys.is_empty())?
+        return states
+    }
+    layer_source_check_intent(data, mut doc, config)?
+    layer_source_check_automation(data, mut doc, config)?
+    let base_on = layer_source_base_on(data, mut doc, config)?
+    let on = layer_source_members(data, mut doc, config, "ON", known)?
+    let off = layer_source_members(data, mut doc, config, "OFF", known)?
+    let locked = layer_source_members(data, mut doc, config, "Locked", known)?
+
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let listed_on = on.contains(key)
+        let listed_off = off.contains(key)
+        layer_source_require(!(listed_on && listed_off))?
+        layer_source_require(!states.contains(names[i]))?
+        let state = LayerState {
+            on: listed_on || (base_on && !listed_off),
+            locked: locked.contains(key),
+        }
+        states.insert(names[i].clone(), state)
+    }
+    return states
+}
+
+/// An absent or empty dictionary means the source defines no layer states.
+priv fn layer_source_properties(data: [u8], mut doc: pdf.Doc) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some((root_num, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let root = pdf.get_obj(data, mut doc, root_num)?
+    let found = layer_source_value(data, mut doc, root, "OCProperties")?
+    let .Some(layers) = found else { return .None }
+    if !is_nonempty(doc, layers) {
+        return .None
+    }
+    return .Some(layers)
+}
+
+/// Checks one group and returns its name.
+priv fn layer_source_group_name(data: [u8], mut doc: pdf.Doc, item: pdf.ObjId) -> str fails { pdf.Error } {
+    let group = layer_source_resolve(data, mut doc, item)?
+    let kind = layer_source_value(data, mut doc, group, "Type")?
+    let .Some(kind_id) = kind else { fail .Unsupported { what: "layer visibility" } }
+    layer_source_require(is_name(data, doc, kind_id, "OCG"))?
+    layer_source_check_intent(data, mut doc, group)?
+
+    let name = layer_source_value(data, mut doc, group, "Name")?
+    let .Some(name_id) = name else { fail .Unsupported { what: "layer visibility" } }
+    let .Str(span) = pdf.arena_get(doc.arena, name_id) else {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    layer_source_require(span.len <= MAX_LAYER_SOURCE_NAME)?
+    let text = string_text(data, doc, span)
+    // Text that did not decode cannot be matched reliably by name.
+    layer_source_require(!text.contains("�"))?
+    return text
+}
+
+/// Accepts an absent intent, which defaults to View, and intents that include
+/// View. When the configuration and every group include it, the configuration
+/// governs every group and further intents have no effect.
+priv fn layer_source_check_intent(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) fails { pdf.Error } {
+    let found = layer_source_value(data, mut doc, dict, "Intent")?
+    let .Some(intent) = found else { return }
+    if is_name(data, doc, intent, "View") {
+        return
+    }
+    let items = layer_source_items(doc, intent)?
+    let has_view = false
+    for i in 0..items.len() {
+        let item = layer_source_resolve(data, mut doc, items[i])?
+        let is_any_name = match (pdf.arena_get(doc.arena, item)) {
+            .Name(_) => true,
+            _ => false,
+        }
+        layer_source_require(is_any_name)?
+        if is_name(data, doc, item, "View") {
+            has_view = true
+        }
+    }
+    layer_source_require(has_view)?
+}
+
+/// Rejects usage automation, which can override the default states.
+priv fn layer_source_check_automation(data: [u8], mut doc: pdf.Doc, config: pdf.ObjId) fails { pdf.Error } {
+    let found = layer_source_value(data, mut doc, config, "AS")?
+    let .Some(list) = found else { return }
+    let items = layer_source_items(doc, list)?
+    layer_source_require(items.is_empty())?
+}
+
+/// Tells whether groups are on unless listed otherwise.
+priv fn layer_source_base_on(data: [u8], mut doc: pdf.Doc, config: pdf.ObjId) -> bool fails { pdf.Error } {
+    let found = layer_source_value(data, mut doc, config, "BaseState")?
+    let .Some(base) = found else { return true }
+    if is_name(data, doc, base, "ON") {
+        return true
+    }
+    layer_source_require(is_name(data, doc, base, "OFF"))?
+    return false
+}
+
+/// Reads a list of distinct references to known groups. An absent list is empty.
+priv fn layer_source_members(
+    data: [u8],
+    mut doc: pdf.Doc,
+    config: pdf.ObjId,
+    key: str,
+    known: Set<u64>,
+) -> Set<u64> fails { pdf.Error } {
+    let members: Set<u64> = Set.new()
+    let found = layer_source_value(data, mut doc, config, key)?
+    let .Some(list) = found else { return members }
+    let items = layer_source_items(doc, list)?
+    for i in 0..items.len() {
+        let group = layer_source_key(doc, items[i])?
+        layer_source_require(known.contains(group))?
+        layer_source_require(members.insert(group))?
+    }
+    return members
+}
+
+/// Identifies a group by its unresolved reference, generation included.
+priv fn layer_source_key(doc: pdf.Doc, item: pdf.ObjId) -> u64 fails { pdf.Error } {
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, item) else {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    return num.to_u64() * 65536 + gen.to_u64()
+}
+
+/// Copies the unresolved items of a bounded array.
+priv fn layer_source_items(doc: pdf.Doc, list: pdf.ObjId) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    layer_source_require(len.to_u64() <= MAX_LAYER_SOURCE_ITEMS)?
+    let items: Vec<pdf.ObjId> = []
+    for i in 0..len.to_u64() {
+        items.push(doc.arena.items()[start.to_u64() + i])
+    }
+    return items
+}
+
+/// Resolves `key` on a dictionary. Null values are absent, but a dangling
+/// reference is rejected because the intended state is unknown.
+priv fn layer_source_value(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    layer_source_check_key(data, doc, dict, key)?
+    let name = std.bytes.of_str(key)
+    let found = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, name.view_of())
+    let .Some(item) = found else { return .None }
+    if is_null(doc, item) { return .None }
+    // Missing references resolve to a null arena node, not necessarily an error.
+    let resolved = layer_source_resolve(data, mut doc, item)?
+    layer_source_require(!is_null(doc, resolved))?
+    return .Some(resolved)
+}
+
+/// Checks that `dict` is a dictionary that defines `key` at most once.
+priv fn layer_source_check_key(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str) fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else {
+        fail .Unsupported { what: "layer visibility" }
+    }
+    let name = std.bytes.of_str(key)
+    let matches: u64 = 0
+    for i in 0..len.to_u64() {
+        let is_match = pdf.span_eq(
+            data,
+            doc.arena.pool(),
+            doc.objstm_pool.view_of(),
+            doc.arena.entries()[start.to_u64() + i].key,
+            name.view_of(),
+        )
+        if is_match {
+            matches += 1
+        }
+    }
+    layer_source_require(matches <= 1)?
+}
+
+priv fn layer_source_resolve(data: [u8], mut doc: pdf.Doc, item: pdf.ObjId) -> pdf.ObjId fails { pdf.Error } {
+    return match (try pdf.resolve_obj(data, mut doc, item)) {
+        .Ok(id) => id,
+        .Err(error) => fail layer_source_error(move error),
+    }
+}
+
+/// Reports a missing object as unsupported visibility and keeps other errors.
+priv fn layer_source_error(move error: pdf.Error) -> pdf.Error {
+    return match (error) {
+        .ObjectNotFound { .. } => .Unsupported { what: "layer visibility" },
+        other => other,
+    }
+}
+
+priv fn layer_source_require(supported: bool) fails { pdf.Error } {
+    if !supported {
+        fail .Unsupported { what: "layer visibility" }
+    }
+}
+
+/// Bounds repeated parsing of large objects shared by several groups.
+priv fn layer_source_check_work(doc: pdf.Doc, max_nodes: u64, max_pool: u64) fails { pdf.Error } {
+    if arena_nodes(doc) > max_nodes || pdf.arena_mark(doc.arena).pool > max_pool {
+        fail .LimitExceeded { what: "layer work" }
+    }
+}
+
+/// Reads a one page document. The extras are numbered from 4.
+priv fn layer_source_read(catalog: str, extras: Vec<str>) -> Map<str, LayerState> fails { pdf.Error } {
+    let bytes = inventory_fixture(catalog, "", extras, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    return layer_states(bytes.view_of(), mut doc)?
+}
+
+/// Objects 4 and 5 are the layers Plan and Notes.
+priv fn layer_source_pair() -> Vec<str> {
+    return ["<< /Type /OCG /Name (Plan) >>", "<< /Type /OCG /Name (Notes) >>"]
+}
+
+/// Reads the two sample layers with the given default configuration entries.
+priv fn layer_source_configured(config: str) -> Map<str, LayerState> fails { pdf.Error } {
+    let catalog = "/OCProperties << /OCGs [4 0 R 5 0 R] /D << ${config} >> >>"
+    return layer_source_read(catalog, layer_source_pair())?
+}
+
+priv fn layer_source_is(states: Map<str, LayerState>, name: str, on: bool, locked: bool) -> bool {
+    let .Some(state) = states.lookup(name) else { return false }
+    return state.on == on && state.locked == locked
+}
+
+priv fn layer_source_error_kind(error: pdf.Error) -> str {
+    return match (error) {
+        .Unsupported { .. } => "unsupported",
+        .LimitExceeded { .. } => "limit",
+        _ => "other",
+    }
+}
+
+priv fn layer_source_outcome(catalog: str, extras: Vec<str>) -> str {
+    return match (try layer_source_read(catalog, extras)) {
+        .Ok(_) => "read",
+        .Err(error) => layer_source_error_kind(error),
+    }
+}
+
+priv fn layer_source_config_outcome(config: str) -> str {
+    return match (try layer_source_configured(config)) {
+        .Ok(_) => "read",
+        .Err(error) => layer_source_error_kind(error),
+    }
+}
+
+/// Reads one layer whose group dictionary has the given entries.
+priv fn layer_source_group_outcome(entries: str) -> str {
+    let extras: Vec<str> = ["<< ${entries} >>"]
+    return layer_source_outcome("/OCProperties << /OCGs [4 0 R] /D << >> >>", extras)
+}
+
+test "layer states are empty without layers" {
+    assert(layer_source_read("", [])?.len() == 0)
+    assert(layer_source_read("/OCProperties null", [])?.len() == 0)
+    assert(layer_source_outcome("/OCProperties 99 0 R", []) == "unsupported")
+    assert(layer_source_read("/OCProperties << >>", [])?.len() == 0)
+    assert(layer_source_read("/OCProperties << /OCGs [] >>", [])?.len() == 0)
+    assert(layer_source_read("/OCProperties << /OCGs [] /D << /ON [] /OFF [] >> >>", [])?.len() == 0)
+}
+
+test "layer states default to on" {
+    let states = layer_source_configured("/OFF [5 0 R] /Locked [4 0 R]")?
+    assert(states.len() == 2)
+    assert(layer_source_is(states, "Plan", true, true))
+    assert(layer_source_is(states, "Notes", false, false))
+    let explicit = layer_source_configured("/BaseState /ON /ON [4 0 R]")?
+    assert(layer_source_is(explicit, "Plan", true, false))
+    assert(layer_source_is(explicit, "Notes", true, false))
+}
+
+test "layer states honor an off base state" {
+    let states = layer_source_configured("/BaseState /OFF /ON [5 0 R] /Locked [4 0 R 5 0 R]")?
+    assert(states.len() == 2)
+    assert(layer_source_is(states, "Plan", false, true))
+    assert(layer_source_is(states, "Notes", true, true))
+}
+
+test "layer states follow nested references" {
+    let extras: Vec<str> = [
+        "<< /OCGs 5 0 R /D 6 0 R >>",
+        "[8 0 R]",
+        "<< /BaseState 10 0 R /ON 7 0 R /Locked 7 0 R >>",
+        "[8 0 R]",
+        "<< /Type /OCG /Name 9 0 R /Intent 11 0 R >>",
+        "<FEFF00C9>",
+        "/OFF",
+        "[12 0 R]",
+        "/View",
+    ]
+    let states = layer_source_read("/OCProperties 4 0 R", extras)?
+    assert(states.len() == 1)
+    assert(layer_source_is(states, "É", true, true))
+}
+
+test "layer states ignore panel settings and alternate configurations" {
+    let config = "/Order [4 0 R [5 0 R]] /ListMode /AllPages /RBGroups [[4 0 R 5 0 R]] /AS []"
+    let catalog = "/OCProperties << /OCGs [4 0 R 5 0 R] /D << ${config} >> /Configs [<< /BaseState /OFF >>] >>"
+    let states = layer_source_read(catalog, layer_source_pair())?
+    assert(layer_source_is(states, "Plan", true, false))
+    assert(layer_source_is(states, "Notes", true, false))
+}
+
+test "layer states reject conflicting and repeated entries" {
+    assert(layer_source_config_outcome("/ON [4 0 R] /OFF [4 0 R]") == "unsupported")
+    assert(layer_source_config_outcome("/ON [4 0 R 4 0 R]") == "unsupported")
+    assert(layer_source_config_outcome("/OFF [5 0 R 5 0 R]") == "unsupported")
+    assert(layer_source_config_outcome("/Locked [5 0 R 5 0 R]") == "unsupported")
+    let repeated = "/OCProperties << /OCGs [4 0 R 4 0 R] /D << >> >>"
+    assert(layer_source_outcome(repeated, layer_source_pair()) == "unsupported")
+}
+
+test "layer states reject unknown and direct groups" {
+    assert(layer_source_config_outcome("/ON [3 0 R]") == "unsupported")
+    assert(layer_source_config_outcome("/OFF [99 0 R]") == "unsupported")
+    assert(layer_source_config_outcome("/OFF [4 1 R]") == "unsupported")
+    assert(layer_source_config_outcome("/Locked [null]") == "unsupported")
+    assert(layer_source_config_outcome("/OFF 4 0 R") == "unsupported")
+    let direct = "/OCProperties << /OCGs [<< /Type /OCG /Name (A) >>] /D << >> >>"
+    assert(layer_source_outcome(direct, []) == "unsupported")
+    assert(layer_source_outcome("/OCProperties << /OCGs [99 0 R] /D << >> >>", []) == "unsupported")
+}
+
+test "layer states reject unsupported configurations" {
+    assert(layer_source_config_outcome("/BaseState /Unchanged") == "unsupported")
+    assert(layer_source_config_outcome("/BaseState (OFF)") == "unsupported")
+    assert(layer_source_config_outcome("/BaseState 99 0 R") == "unsupported")
+    let automation = "/AS [<< /Event /View /Category [/View] /OCGs [4 0 R] >>]"
+    assert(layer_source_config_outcome(automation) == "unsupported")
+    assert(layer_source_config_outcome("/Intent /View") == "read")
+    assert(layer_source_config_outcome("/Intent /Design") == "unsupported")
+    assert(layer_source_config_outcome("/Intent []") == "unsupported")
+}
+
+test "layer states reject malformed layer dictionaries" {
+    assert(layer_source_outcome("/OCProperties 7", []) == "unsupported")
+    assert(layer_source_outcome("/OCProperties << /D << >> >>", []) == "unsupported")
+    assert(layer_source_outcome("/OCProperties << /OCGs 7 /D << >> >>", []) == "unsupported")
+    assert(layer_source_outcome("/OCProperties << /OCGs [4 0 R] >>", layer_source_pair()) == "unsupported")
+    assert(layer_source_outcome("/OCProperties << /OCGs [4 0 R] /D [] >>", layer_source_pair()) == "unsupported")
+}
+
+test "layer states check every group" {
+    assert(layer_source_group_outcome("/Type /OCG /Name (A) /Intent [/View]") == "read")
+    assert(layer_source_group_outcome("/Type /OCG /Name (A) /Intent [/View /Design]") == "read")
+    assert(layer_source_group_outcome("/Type /OCG /Name (A) /Intent [/Design]") == "unsupported")
+    assert(layer_source_group_outcome("/Type /OCG /Name (A) /Intent [/View 7]") == "unsupported")
+    assert(layer_source_group_outcome("/Type /OCMD /Name (A)") == "unsupported")
+    assert(layer_source_group_outcome("/Name (A)") == "unsupported")
+    assert(layer_source_group_outcome("/Type /OCG") == "unsupported")
+    assert(layer_source_group_outcome("/Type /OCG /Name /A") == "unsupported")
+    assert(layer_source_group_outcome("/Type /OCG /Name <FEFFD83D>") == "unsupported")
+}
+
+test "layer states reject names that decode to the same text" {
+    let extras: Vec<str> = ["<< /Type /OCG /Name (A) >>", "<< /Type /OCG /Name <FEFF0041> >>"]
+    let catalog = "/OCProperties << /OCGs [4 0 R 5 0 R] /D << >> >>"
+    assert(layer_source_outcome(catalog, extras) == "unsupported")
+}
+
+test "layer states bound the name length" {
+    let name = ""
+    for _ in 0..MAX_LAYER_SOURCE_NAME {
+        name.push("a")
+    }
+    assert(layer_source_group_outcome("/Type /OCG /Name (${name})") == "read")
+    name.push("a")
+    assert(layer_source_group_outcome("/Type /OCG /Name (${name})") == "unsupported")
+}
+
+test "layer states bound the number of groups" {
+    let extras: Vec<str> = []
+    let refs = ""
+    for i in 0..MAX_LAYER_SOURCE_ITEMS {
+        extras.push("<< /Type /OCG /Name (Layer ${i}) >>")
+        refs.push("${i + 4} 0 R ")
+    }
+    assert(layer_source_outcome("/OCProperties << /OCGs [${refs}] /D << >> >>", extras) == "read")
+    extras.push("<< /Type /OCG /Name (One more) >>")
+    refs.push("${MAX_LAYER_SOURCE_ITEMS + 4} 0 R")
+    assert(layer_source_outcome("/OCProperties << /OCGs [${refs}] /D << >> >>", extras) == "unsupported")
+}
+
+test "layer work check enforces the node cap" {
+    let bytes = inventory_fixture("", "", [], "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let nodes = arena_nodes(doc)
+    let pool = pdf.arena_mark(doc.arena).pool
+    layer_source_check_work(doc, nodes, pool)?
+    let limited = match (try layer_source_check_work(doc, 0, pool)) {
+        .Ok(_) => "within",
+        .Err(error) => layer_source_error_kind(error),
+    }
+    assert(limited == "limit")
+}

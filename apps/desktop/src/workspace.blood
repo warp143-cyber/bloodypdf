@@ -1,0 +1,199 @@
+namespace desktop
+
+/// What the workspace shows for its export. Only Saved means a copy was written.
+@derive(Copy)
+pub enum ExportState {
+    Empty
+    Ready
+    Saving { token: u64 }
+    Saved { actual_bytes: u64 }
+    LimitExceeded { actual_bytes: u64, limit_bytes: u64 }
+    InputFailed
+    WriteFailed
+}
+
+/// The final report from an export job. Written carries the measured file length.
+@derive(Copy)
+pub enum ExportOutcome {
+    Written { actual_bytes: u64 }
+    LimitMissed { actual_bytes: u64, limit_bytes: u64 }
+    InvalidInput
+    OutputError
+}
+
+@derive(Copy)
+pub struct Workspace {
+    source_count: u64
+    last_token: u64
+    export_state: ExportState
+}
+
+pub fn new_workspace() -> Workspace {
+    Workspace { source_count: 0, last_token: 0, export_state: .Empty }
+}
+
+/// Call after every document edit. Clears an old result or error.
+/// A pending export keeps running on the content it started with.
+pub fn sources_changed(mut workspace: Workspace, source_count: u64) {
+    workspace.source_count = source_count
+    if (!is_saving(workspace)) { workspace.export_state = idle_state(source_count) }
+}
+
+pub fn is_saving(workspace: Workspace) -> bool {
+    workspace.export_state is .Saving { .. }
+}
+
+/// Drives the enabled state of Save a copy.
+pub fn can_export(workspace: Workspace) -> bool {
+    workspace.source_count > 0 && !is_saving(workspace)
+}
+
+/// Starts or retries an export. Dispatch a job only when a token is returned.
+pub fn begin_export(mut workspace: Workspace) -> Option<u64> {
+    if (!can_export(workspace)) { return .None }
+    workspace.last_token += 1
+    let token = workspace.last_token
+    workspace.export_state = .Saving { token: token }
+    .Some(token)
+}
+
+/// Returns the token of the job to stop, or none when nothing is pending.
+pub fn cancel_export(mut workspace: Workspace) -> Option<u64> {
+    if (!is_saving(workspace)) { return .None }
+    workspace.export_state = idle_state(workspace.source_count)
+    .Some(workspace.last_token)
+}
+
+/// True while this job is the pending one. Check it immediately before
+/// publishing the file so a cancelled job cannot leave a copy behind.
+pub fn is_current_export(workspace: Workspace, job_token: u64) -> bool {
+    is_saving(workspace) && workspace.last_token == job_token
+}
+
+/// Applies a job report. Returns false and changes nothing for a stale token.
+pub fn finish_export(mut workspace: Workspace, job_token: u64, outcome: ExportOutcome) -> bool {
+    if (!is_current_export(workspace, job_token)) { return false }
+    workspace.export_state = finished_state(outcome)
+    true
+}
+
+priv fn idle_state(source_count: u64) -> ExportState {
+    if (source_count == 0) { return .Empty }
+    .Ready
+}
+
+priv fn finished_state(outcome: ExportOutcome) -> ExportState {
+    match (outcome) {
+        .Written { actual_bytes } => .Saved { actual_bytes: actual_bytes }
+        .LimitMissed { actual_bytes, limit_bytes } => .LimitExceeded {
+            actual_bytes: actual_bytes, limit_bytes: limit_bytes
+        }
+        .InvalidInput => .InputFailed
+        .OutputError => .WriteFailed
+    }
+}
+
+priv fn saved_bytes(workspace: Workspace) -> u64 {
+    if (workspace.export_state is .Saved { actual_bytes }) { return actual_bytes }
+    0
+}
+
+test "empty workspace cannot export" {
+    let workspace = new_workspace()
+    assert(workspace.export_state is .Empty)
+    assert(!can_export(workspace))
+    assert(begin_export(mut workspace) is .None)
+    assert(cancel_export(mut workspace) is .None)
+    sources_changed(mut workspace, 1)
+    assert(workspace.export_state is .Ready)
+    assert(can_export(workspace))
+    sources_changed(mut workspace, 0)
+    assert(workspace.export_state is .Empty)
+}
+
+test "delayed export stays saving until measured bytes arrive" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 2)
+    let token = begin_export(mut workspace) ?? 0
+    assert(token == 1)
+    assert(is_saving(workspace))
+    assert(saved_bytes(workspace) == 0)
+    assert(finish_export(mut workspace, token, .Written { actual_bytes: 2000000 }))
+    assert(saved_bytes(workspace) == 2000000)
+}
+
+test "repeated save dispatches one job" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 1)
+    let token = begin_export(mut workspace) ?? 0
+    assert(begin_export(mut workspace) is .None)
+    assert(finish_export(mut workspace, token, .Written { actual_bytes: 10 }))
+    assert(!finish_export(mut workspace, token, .Written { actual_bytes: 20 }))
+    assert(saved_bytes(workspace) == 10)
+}
+
+test "cancelled job cannot publish or report saved" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 1)
+    let first = begin_export(mut workspace) ?? 0
+    assert((cancel_export(mut workspace) ?? 0) == first)
+    assert(workspace.export_state is .Ready)
+    assert(!is_current_export(workspace, first))
+    assert(!finish_export(mut workspace, first, .Written { actual_bytes: 10 }))
+    assert(workspace.export_state is .Ready)
+
+    let second = begin_export(mut workspace) ?? 0
+    assert(second == first + 1)
+    assert(!finish_export(mut workspace, first, .OutputError))
+    assert(is_current_export(workspace, second))
+    assert(finish_export(mut workspace, second, .Written { actual_bytes: 30 }))
+    assert(saved_bytes(workspace) == 30)
+}
+
+test "missed limit is not saved" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 1)
+    let token = begin_export(mut workspace) ?? 0
+    let missed: ExportOutcome = .LimitMissed { actual_bytes: 26751, limit_bytes: 26000 }
+    assert(finish_export(mut workspace, token, missed))
+    assert(saved_bytes(workspace) == 0)
+    if (workspace.export_state is .LimitExceeded { actual_bytes, limit_bytes }) {
+        assert(actual_bytes == 26751)
+        assert(limit_bytes == 26000)
+    } else {
+        assert(false)
+    }
+    assert(can_export(workspace))
+}
+
+test "write failure can be retried" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 1)
+    let first = begin_export(mut workspace) ?? 0
+    assert(finish_export(mut workspace, first, .OutputError))
+    assert(workspace.export_state is .WriteFailed)
+    let second = begin_export(mut workspace) ?? 0
+    assert(second != first)
+    assert(finish_export(mut workspace, second, .Written { actual_bytes: 40 }))
+    assert(saved_bytes(workspace) == 40)
+}
+
+test "changed sources clear an input failure" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 1)
+    let token = begin_export(mut workspace) ?? 0
+    assert(finish_export(mut workspace, token, .InvalidInput))
+    assert(workspace.export_state is .InputFailed)
+    sources_changed(mut workspace, 1)
+    assert(workspace.export_state is .Ready)
+}
+
+test "edits during export keep it pending" {
+    let workspace = new_workspace()
+    sources_changed(mut workspace, 1)
+    let token = begin_export(mut workspace) ?? 0
+    sources_changed(mut workspace, 0)
+    assert(is_current_export(workspace, token))
+    assert((cancel_export(mut workspace) ?? 0) == token)
+    assert(workspace.export_state is .Empty)
+}

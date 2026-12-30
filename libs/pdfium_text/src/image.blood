@@ -1,0 +1,160 @@
+namespace pdfium_text
+
+priv const MAX_IMAGE_PIXELS: u64 = 40000000
+// Width sits above the low 32 bits of a packed image size.
+priv const IMAGE_WIDTH_UNIT: u64 = 4294967296
+
+priv const STATUS_INVALID_DOCUMENT: i64 = -2
+priv const STATUS_LIMIT_EXCEEDED: i64 = -3
+priv const STATUS_EXTRACTION_FAILED: i64 = -4
+priv const STATUS_IMAGE_MISSING: i64 = -5
+priv const STATUS_INVALID_PAGE: i64 = -6
+
+/// Native embedded image reader. Slices cross as pointer plus element count
+/// and are valid only during the call.
+/// Page and ordinal are one-based. Success returns the width in the high
+/// 32 bits and the height in the low 32 bits.
+/// An empty output only queries the size. Any other output must hold exactly
+/// width * height * 4 bytes and receives RGBA rows from the top.
+/// Negative results are -1 for a missing runtime, -2 for an invalid document,
+/// -3 for an exceeded limit, -4 for an extraction error, -5 for a missing
+/// image and -6 for an invalid page.
+pub extern service ImageReader {
+    fn pixels(data: [u8], hidden: [u8], page: u64, ordinal: u64, mut out: [u8]) -> i64 = "bp_read_image"
+}
+
+pub enum PngResult {
+    Encoded(Vec<u8>)
+    Failed(str)
+}
+
+/// Encodes the full source pixels of one embedded image as PNG, or reports a
+/// stable failure reason.
+/// The result can include pixels that the page crops, masks or hides.
+pub fn extract_png(data: [u8], hidden: str, page: u64, ordinal: u64) -> PngResult needs { ImageReader } {
+    let request = request_status(data.len(), page, ordinal)
+    if request < 0 { return .Failed(image_failure_reason(request)) }
+
+    let name = std.bytes.of_str(hidden)
+    let empty = std.bytes.Bytes.new()
+    let size = checked_size(ImageReader.pixels(data, name.view_of(), page, ordinal, mut empty.slice_mut(0, 0)))
+    if size < 0 { return .Failed(image_failure_reason(size)) }
+
+    let count = image_width(size).to_u64() * image_height(size).to_u64() * 4
+    let raw = std.bytes.Bytes.zeroed(count)
+    let repeated = ImageReader.pixels(data, name.view_of(), page, ordinal, mut raw.slice_mut(0, count))
+    if repeated < 0 { return .Failed(image_failure_reason(repeated)) }
+    // A changed size means the buffer does not describe the queried image.
+    if repeated != size { return .Failed(image_failure_reason(STATUS_EXTRACTION_FAILED)) }
+
+    return encode_pixels(size, std.bytes.Bytes.into_vec(move raw))
+}
+
+/// Returns 0 for a request within the limits, or the matching failure status.
+priv fn request_status(byte_count: u64, page: u64, ordinal: u64) -> i64 {
+    if byte_count == 0 { return STATUS_INVALID_DOCUMENT }
+    if byte_count > MAX_INPUT_BYTES { return STATUS_LIMIT_EXCEEDED }
+    if page == 0 || page > MAX_PAGES { return STATUS_INVALID_PAGE }
+    if ordinal == 0 || ordinal > MAX_IMAGES { return STATUS_IMAGE_MISSING }
+    return 0
+}
+
+/// Returns a packed size that is safe to allocate, or a failure status.
+/// Native failure statuses pass through unchanged.
+priv fn checked_size(size: i64) -> i64 {
+    if size < 0 { return size }
+    // The sign bit is clear, so this product stays below 2^63.
+    let pixels = image_width(size).to_u64() * image_height(size).to_u64()
+    if pixels == 0 { return STATUS_EXTRACTION_FAILED }
+    if pixels > MAX_IMAGE_PIXELS { return STATUS_LIMIT_EXCEEDED }
+    return size
+}
+
+/// The caller must check that the size is not negative.
+priv fn image_width(size: i64) -> u32 {
+    return (size.to_u64() / IMAGE_WIDTH_UNIT).to_u32()
+}
+
+/// The caller must check that the size is not negative.
+priv fn image_height(size: i64) -> u32 {
+    return (size.to_u64() % IMAGE_WIDTH_UNIT).to_u32()
+}
+
+/// Adds the image reasons to the ones shared with the page reader.
+priv fn image_failure_reason(status: i64) -> str {
+    if status == STATUS_IMAGE_MISSING { return "image_missing" }
+    if status == STATUS_INVALID_PAGE { return "invalid_page" }
+    return failure_reason(status)
+}
+
+/// The caller must pass a checked size and its exact RGBA buffer.
+priv fn encode_pixels(size: i64, move pixels: Vec<u8>) -> PngResult {
+    let source = image.Image { w: image_width(size), h: image_height(size), pixels: pixels }
+    let png = image.png_encode(source) ?? return .Failed("encoding_failed")
+    return .Encoded(png)
+}
+
+priv fn packed_size(w: u64, h: u64) -> i64 {
+    return (w * IMAGE_WIDTH_UNIT + h).to_i64()
+}
+
+test "image request accepts its limits" {
+    assert(request_status(1, 1, 1) == 0)
+    assert(request_status(201326592, 10000, 100000) == 0)
+}
+
+test "image request rejects values outside its limits" {
+    assert(request_status(0, 1, 1) == STATUS_INVALID_DOCUMENT)
+    assert(request_status(201326593, 1, 1) == STATUS_LIMIT_EXCEEDED)
+    assert(request_status(1, 0, 1) == STATUS_INVALID_PAGE)
+    assert(request_status(1, 10001, 1) == STATUS_INVALID_PAGE)
+    assert(request_status(1, 1, 0) == STATUS_IMAGE_MISSING)
+    assert(request_status(1, 1, 100001) == STATUS_IMAGE_MISSING)
+}
+
+test "image size unpacks width and height" {
+    let size = packed_size(3, 2)
+    assert(checked_size(size) == size)
+    assert(image_width(size) == 3)
+    assert(image_height(size) == 2)
+}
+
+test "image size enforces the pixel limit" {
+    let largest = packed_size(8000, 5000)
+    assert(checked_size(largest) == largest)
+    assert(checked_size(packed_size(8001, 5000)) == STATUS_LIMIT_EXCEEDED)
+    assert(checked_size(std.i64.MAX) == STATUS_LIMIT_EXCEEDED)
+}
+
+test "image size rejects empty dimensions" {
+    assert(checked_size(0) == STATUS_EXTRACTION_FAILED)
+    assert(checked_size(packed_size(0, 5)) == STATUS_EXTRACTION_FAILED)
+    assert(checked_size(packed_size(5, 0)) == STATUS_EXTRACTION_FAILED)
+}
+
+test "native image failures keep distinct reasons" {
+    assert(image_failure_reason(checked_size(-1)) == "runtime_missing")
+    assert(image_failure_reason(checked_size(-2)) == "invalid_document")
+    assert(image_failure_reason(checked_size(-3)) == "limit_exceeded")
+    assert(image_failure_reason(checked_size(-4)) == "extraction_failed")
+    assert(image_failure_reason(checked_size(-5)) == "image_missing")
+    assert(image_failure_reason(checked_size(-6)) == "invalid_page")
+    assert(image_failure_reason(checked_size(-99)) == "extraction_failed")
+}
+
+test "extracted pixels survive a png round trip" {
+    // Distinct rows, columns and alpha values expose swaps and lost channels.
+    let expected: Vec<u8> = [
+        255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 1,
+        10, 20, 30, 255, 40, 50, 60, 200, 70, 80, 90, 64,
+    ]
+    let .Encoded(png) = encode_pixels(packed_size(3, 2), expected.clone()) else {
+        assert(false)
+        return
+    }
+    let caps = image.Caps { max_pixels: 6 }
+    // An empty fallback makes a decoding failure fail the assertions below.
+    let decoded = image.decode(png, caps) ?? image.Image { w: 0, h: 0, pixels: [] }
+    assert(decoded.w == 3 && decoded.h == 2)
+    assert(decoded.pixels == expected)
+}

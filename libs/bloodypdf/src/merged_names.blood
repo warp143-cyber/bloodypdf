@@ -1,0 +1,413 @@
+namespace bloodypdf
+
+/// Bytes of renamed field dictionaries allowed for one merged document.
+priv const MERGED_NAMES_OUTPUT: u64 = 67108864
+
+/// Work allowed while renaming the fields of one merged document.
+@derive(Copy)
+priv struct MergedNameLimits {
+    priv steps: u64,
+    /// Encoded names read plus the dotted prefixes reserved for them.
+    priv text: u64,
+    priv output: u64,
+}
+
+/// Bounded lookups with the text and output still allowed.
+priv struct MergedNameWork {
+    priv scan: FieldScan,
+    priv text_left: u64,
+    priv output_left: u64,
+}
+
+/// A root field with its original name, which is empty for a nameless field.
+priv struct MergedRoot {
+    priv num: u32,
+    priv id: pdf.ObjId,
+    priv name: str,
+}
+
+/// Gives every root field in `roots` a distinct name and returns the number of
+/// renamed fields. The first field keeps its name and later ones are numbered,
+/// so the second `Code` becomes `Code (2)`. Fields below a root keep their
+/// partial names and follow the new name of the root.
+/// `data` must be writer output, and no colliding root may have a pending edit.
+/// Fails when several roots are nameless, because a number cannot tell which
+/// field was meant. `edits` may be incomplete after a failure and must then be
+/// discarded.
+priv fn rename_fields(
+    data: [u8],
+    mut doc: pdf.Doc,
+    roots: [u32],
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    return rename_fields_within(data, mut doc, roots, mut edits, merged_names_limits())?
+}
+
+priv fn merged_names_limits() -> MergedNameLimits {
+    return MergedNameLimits {
+        steps: FIELD_STEPS,
+        text: MAX_TOTAL_TEXT,
+        output: MERGED_NAMES_OUTPUT,
+    }
+}
+
+priv fn rename_fields_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    roots: [u32],
+    mut edits: PartEdits,
+    limits: MergedNameLimits,
+) -> u64 fails { pdf.Error } {
+    let work = merged_names_work(doc, limits)
+    // Every original name must be known before a new one can be chosen.
+    let found = merged_names_read(data, mut doc, mut work, roots)?
+    let reserved: Set<str> = Set.new()
+    for i in 0..found.len() {
+        merged_names_reserve(mut work, found[i].name, mut reserved)?
+    }
+
+    let serials: Map<str, u64> = Map.new()
+    let renamed: u64 = 0
+    for i in 0..found.len() {
+        let name = merged_names_unique(found[i].name, mut serials, reserved)?
+        if name != found[i].name {
+            let num = found[i].num.to_u64()
+            // The body is copied from `data`, which would undo an earlier edit.
+            if edits.replacements.contains(num) {
+                fail .Unsupported { what: "form field with a pending edit" }
+            }
+            let body = merged_names_body(data, doc, found[i].id, name)?
+            if body.len() > work.output_left {
+                fail .LimitExceeded { what: "renamed form field output" }
+            }
+            work.output_left -= body.len()
+            put_body(mut edits, num, move body)?
+            renamed += 1
+        }
+    }
+    return renamed
+}
+
+/// The form scan supplies bounded lookups. Its roots and font stay unused.
+priv fn merged_names_work(doc: pdf.Doc, limits: MergedNameLimits) -> MergedNameWork {
+    let scan = FieldScan {
+        steps: limits.steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    return MergedNameWork { scan: move scan, text_left: limits.text, output_left: limits.output }
+}
+
+/// Reads the original names in the given order. A root listed twice is one
+/// field, so only its first entry counts.
+priv fn merged_names_read(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut work: MergedNameWork,
+    roots: [u32],
+) -> Vec<MergedRoot> fails { pdf.Error } {
+    let found: Vec<MergedRoot> = []
+    for i in 0..roots.len() {
+        let num = roots[i]
+        field_spend(doc, mut work.scan, 1)?
+        if work.scan.visited.insert(num) {
+            let id = pdf.get_obj(data, mut doc, num)?
+            if !is_dict(doc, id) {
+                fail .Unsupported { what: "form field that is not a dictionary" }
+            }
+            let name = merged_names_title(data, mut doc, mut work, id)?
+            found.push(MergedRoot { num: num, id: id, name: move name })
+        }
+    }
+    return found
+}
+
+/// Returns the partial name of a field, or an empty name when it has none.
+priv fn merged_names_title(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut work: MergedNameWork,
+    field: pdf.ObjId,
+) -> str fails { pdf.Error } {
+    let .Some(title) = field_child(data, mut doc, mut work.scan, field, "T")? else { return "" }
+    let size: u64 = match (pdf.arena_get(doc.arena, title.id)) {
+        .Str(span) => span.len,
+        _ => fail .Unsupported { what: "form field name that is not a string" },
+    }
+    merged_names_charge(mut work, size)?
+    let .Some(text) = object_text(data, doc, title.id) else {
+        fail .LimitExceeded { what: "form field name" }
+    }
+    return text
+}
+
+priv fn merged_names_charge(mut work: MergedNameWork, size: u64) fails { pdf.Error } {
+    if size > work.text_left {
+        fail .LimitExceeded { what: "total form field names" }
+    }
+    work.text_left -= size
+}
+
+/// Reserves a name and each part of it that ends before a dot. A root can be
+/// named `A (2).b` in a malformed file, and a root renamed to `A (2)` with a
+/// child `b` would have the same full name.
+priv fn merged_names_reserve(mut work: MergedNameWork, name: str, mut reserved: Set<str>) fails { pdf.Error } {
+    for at in 0..name.len() {
+        if name.byte(at) == '.' {
+            merged_names_charge(mut work, at)?
+            let _ = reserved.insert(name[0..at].clone())
+        }
+    }
+    let _ = reserved.insert(name.clone())
+}
+
+/// Returns `name` on its first use and a numbered variant on each later use.
+/// `serials` holds the last number given to each name and starts empty.
+/// Numbers only grow, so each reserved name is skipped at most once and the
+/// search ends.
+priv fn merged_names_unique(name: str, mut serials: Map<str, u64>, reserved: Set<str>) -> str fails { pdf.Error } {
+    let .Some(last) = serials.lookup(name) else {
+        serials.insert(name.clone(), 1)
+        return name.clone()
+    }
+    if name.is_empty() {
+        fail .Unsupported { what: "several form fields without a name" }
+    }
+    let serial = last + 1
+    let candidate = "$name (${serial})"
+    while reserved.contains(candidate) {
+        serial += 1
+        candidate = "$name (${serial})"
+    }
+    serials.insert(name.clone(), serial)
+    return candidate
+}
+
+/// Copies a field dictionary with `name` in place of its current name.
+priv fn merged_names_body(data: [u8], doc: pdf.Doc, field: pdf.ObjId, name: str) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, field) else {
+        fail .Unsupported { what: "form field that is not a dictionary" }
+    }
+    let title_key = std.bytes.of_str("T")
+    let entries = doc.arena.entries()
+    let titles: u64 = 0
+    let out = std.bytes.Bytes.new()
+    part_value_text(mut out, "<<")?
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        part_value_text(mut out, " ")?
+        copy_key(mut out, data, doc, entries[at].key)?
+        part_value_text(mut out, " ")?
+        if kids_entry_is(data, doc, at, title_key.view_of()) {
+            write_utf16(mut out, name)?
+            titles += 1
+        } else {
+            copy_value(mut out, data, doc, entries[at].val)?
+        }
+    }
+    part_value_text(mut out, " >>")?
+    if titles != 1 {
+        fail .Unsupported { what: "form field with several names" }
+    }
+    return out.into_vec()
+}
+
+priv fn merged_names_test_body(edits: PartEdits, num: u64) -> str {
+    if edits.replacements.get_view(num) is .Some(body) {
+        return std.text.from_utf8_slice(body.view_of()) ?? "not text"
+    }
+    return "unchanged"
+}
+
+/// Renames `roots` in a sample whose extra objects start at 4.
+/// Returns the number of renamed fields or the kind of failure.
+priv fn merged_names_test_run(
+    extras: Vec<str>,
+    roots: Vec<u32>,
+    mut edits: PartEdits,
+    limits: MergedNameLimits,
+) -> str fails { pdf.Error } {
+    let bytes = annotation_sample_pdf([""], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    return match (try rename_fields_within(bytes.view_of(), mut doc, roots.view_of(), mut edits, limits)) {
+        .Ok(renamed) => "$renamed",
+        .Err(error) => part_test_error(error),
+    }
+}
+
+/// Renames objects 4 and 5 with the default limits.
+priv fn merged_names_test_pair(first: str, second: str) -> str fails { pdf.Error } {
+    let edits = part_test_edits(100)
+    return merged_names_test_run([first.clone(), second.clone()], [4, 5], mut edits, merged_names_limits())?
+}
+
+/// Renames one root field per title and returns the final names, read back from
+/// a document that contains the new bodies.
+priv fn merged_names_test_names(titles: Vec<str>) -> str fails { pdf.Error } {
+    let extras: Vec<str> = []
+    let roots: Vec<u32> = []
+    let next: u32 = 4
+    for i in 0..titles.len() {
+        extras.push("<< /T ${titles[i]} >>")
+        roots.push(next)
+        next += 1
+    }
+    let bytes = annotation_sample_pdf([""], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    let _ = rename_fields(bytes.view_of(), mut doc, roots.view_of(), mut edits)?
+
+    let bodies: Vec<str> = []
+    for i in 0..extras.len() {
+        let body = merged_names_test_body(edits, i + 4)
+        if body == "unchanged" {
+            bodies.push(extras[i].clone())
+        } else {
+            bodies.push(body.clone())
+        }
+    }
+    let rebuilt = annotation_sample_pdf([""], bodies)
+    let rebuilt_doc = pdf.parse_doc(rebuilt.view_of())?
+    let work = merged_names_work(rebuilt_doc, merged_names_limits())
+    let found = merged_names_read(rebuilt.view_of(), mut rebuilt_doc, mut work, roots.view_of())?
+    let names = ""
+    for i in 0..found.len() {
+        if i > 0 {
+            names.push("|")
+        }
+        names.push(found[i].name)
+    }
+    return names
+}
+
+test "merged names leave distinct fields untouched" {
+    let edits = part_test_edits(100)
+    let extras: Vec<str> = ["<< /T (Code) >>", "<< /T (code) >>", "<< /T (Code ) >>"]
+    assert(merged_names_test_run(extras, [4, 5, 6], mut edits, merged_names_limits())? == "0")
+    assert(merged_names_test_run(extras, [], mut edits, merged_names_limits())? == "0")
+    assert(edits.replacements.len() == 0)
+}
+
+test "merged names number repeated fields in order" {
+    assert(merged_names_test_names(["(Code)", "(Code)", "(Name)", "(Code)", "(Name)"])? == "Code|Code (2)|Name|Code (3)|Name (2)")
+}
+
+test "merged names compare decoded text" {
+    assert(merged_names_test_names(["(Code)", "<FEFF0043006F00640065>"])? == "Code|Code (2)")
+    assert(merged_names_test_names(["<E9>", "<FEFF00E9>", "<FEFFD83DDE00>", "<FEFFD83DDE00>"])? == "é|é (2)|😀|😀 (2)")
+}
+
+test "merged names skip original names" {
+    // The reserved name appears after the collision that would have taken it.
+    assert(merged_names_test_names(["(A)", "(A)", "(A)", "(A \\(2\\))"])? == "A|A (3)|A (4)|A (2)")
+    assert(merged_names_test_names(["(A \\(2\\))", "(A \\(2\\))", "(A)", "(A)"])? == "A (2)|A (2) (2)|A|A (3)")
+}
+
+test "merged names skip the start of dotted names" {
+    assert(merged_names_test_names(["(A)", "(A)", "(A \\(2\\).b)"])? == "A|A (3)|A (2).b")
+    assert(merged_names_test_names(["(a.b)", "(a.b)"])? == "a.b|a.b (2)")
+}
+
+test "merged names replace only the root name" {
+    let extras: Vec<str> = [
+        "<< /T (A) >>",
+        "<< /FT /Tx /T 6 0 R /V (Kept) /MK << /T (Inner) >> /A#20B 1.50 /Kids [7 0 R] >>",
+        "(A)",
+        "<< /T (A) /Parent 5 0 R >>",
+    ]
+    let edits = part_test_edits(100)
+    assert(merged_names_test_run(extras, [4, 5], mut edits, merged_names_limits())? == "1")
+    assert(edits.replacements.len() == 1)
+    let expected = "<< /FT /Tx /T <FEFF00410020002800320029> /V <4B657074> /MK << /T <496E6E6572> >> /A#20B 1.50 /Kids [7 0 R] >>"
+    assert(merged_names_test_body(edits, 5) == expected)
+}
+
+test "merged names keep hierarchy and values in the assembled file" {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << >> /Annots [5 0 R 7 0 R] >>"
+    let data = part_test_file([1, 3, 4, 5, 6, 7, 2], [
+        part_test_catalog(),
+        std.bytes.of_str(page),
+        std.bytes.of_str("<< /T (Customer) /Kids [5 0 R] >>"),
+        std.bytes.of_str("<< /Subtype /Widget /T (Code) /V (One) /Parent 4 0 R >>"),
+        std.bytes.of_str("<< /T (Customer) /V (Two) /Kids [7 0 R] >>"),
+        std.bytes.of_str("<< /Subtype /Widget /T (Code) /Parent 6 0 R >>"),
+        part_test_root(),
+    ])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    let roots: Vec<u32> = [4, 6]
+    assert(rename_fields(data.view_of(), mut doc, roots.view_of(), mut edits)? == 1)
+
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    let found = annotations(rebuilt.view_of())?
+    assert(found.len() == 2)
+    assert(is_text(found[0].name, "Customer.Code"))
+    assert(is_text(found[0].value, "One"))
+    assert(is_text(found[1].name, "Customer (2).Code"))
+    assert(is_text(found[1].value, "Two"))
+}
+
+test "merged names count a root listed twice once" {
+    let edits = part_test_edits(100)
+    assert(merged_names_test_run(["<< /T (A) >>"], [4, 4], mut edits, merged_names_limits())? == "0")
+    assert(edits.replacements.len() == 0)
+}
+
+test "merged names accept one nameless root and refuse more" {
+    assert(merged_names_test_pair("<< /FT /Tx >>", "<< /T (A) >>")? == "0")
+    assert(merged_names_test_pair("<< /T () >>", "<< /T (A) >>")? == "0")
+    assert(merged_names_test_pair("<< /FT /Tx >>", "<< /FT /Tx >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /T () >>", "<< /T <FEFF> >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /T null >>", "<< /T () >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /T 99 0 R >>", "<< /FT /Tx >>")? == "unsupported")
+}
+
+test "merged names refuse malformed roots" {
+    assert(merged_names_test_pair("<< /T (A) >>", "[(A)]")? == "unsupported")
+    assert(merged_names_test_pair("<< /T (A) >>", "<< /T /A >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /T (A) >>", "<< /T (A) /T (A) >>")? == "unsupported")
+    let edits = part_test_edits(100)
+    assert(merged_names_test_run(["<< /T (A) >>"], [99], mut edits, merged_names_limits())? == "unsupported")
+}
+
+test "merged names refuse a root with a pending edit" {
+    let extras: Vec<str> = ["<< /T (A) >>", "<< /T (A) >>"]
+    let edits = part_test_edits(100)
+    put_body(mut edits, 5, std.bytes.of_str("<< /Pending true >>"))?
+    assert(merged_names_test_run(extras, [4, 5], mut edits, merged_names_limits())? == "unsupported")
+    assert(merged_names_test_body(edits, 5) == "<< /Pending true >>")
+}
+
+test "merged names bound work text and output" {
+    let extras: Vec<str> = ["<< /T (A) >>", "<< /T (A) >>"]
+    let expected = "<< /T <FEFF00410020002800320029> >>"
+    let edits = part_test_edits(100)
+    // Each root takes one step to load and one to find its name.
+    let few_steps = MergedNameLimits { steps: 3, text: 2, output: expected.len() }
+    assert(merged_names_test_run(extras, [4, 5], mut edits, few_steps)? == "limit")
+    let little_text = MergedNameLimits { steps: 4, text: 1, output: expected.len() }
+    assert(merged_names_test_run(extras, [4, 5], mut edits, little_text)? == "limit")
+    let little_output = MergedNameLimits { steps: 4, text: 2, output: expected.len() - 1 }
+    assert(merged_names_test_run(extras, [4, 5], mut edits, little_output)? == "limit")
+    assert(edits.replacements.len() == 0)
+    let enough = MergedNameLimits { steps: 4, text: 2, output: expected.len() }
+    assert(merged_names_test_run(extras, [4, 5], mut edits, enough)? == "1")
+    assert(merged_names_test_body(edits, 5) == expected)
+}
+
+test "merged names bound dotted prefixes and long names" {
+    let edits = part_test_edits(100)
+    // The name takes four bytes and its reserved prefix `ab` takes two.
+    let enough = MergedNameLimits { steps: 2, text: 6, output: 0 }
+    assert(merged_names_test_run(["<< /T (ab.c) >>"], [4], mut edits, enough)? == "0")
+    let short = MergedNameLimits { steps: 2, text: 5, output: 0 }
+    assert(merged_names_test_run(["<< /T (ab.c) >>"], [4], mut edits, short)? == "limit")
+
+    let longest = layer_name_repeated("a", MAX_TEXT_BYTES)
+    assert(merged_names_test_run(["<< /T ($longest) >>"], [4], mut edits, merged_names_limits())? == "0")
+    assert(merged_names_test_run(["<< /T (${longest}a) >>"], [4], mut edits, merged_names_limits())? == "limit")
+}

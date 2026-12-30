@@ -1,0 +1,283 @@
+namespace cli
+
+priv fn line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? std.sys.Stdio.eprintln("Could not write stdout")
+}
+
+priv fn reply(json: bool, value: str, message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    if json { line(value) }
+    else if status == 0 { line(message) }
+    else { std.sys.Stdio.eprintln(message) }
+    status
+}
+
+priv fn bad(json: bool, reason: str, path: str) -> u8 needs { std.sys.Stdio } {
+    reply(json, error_json("invalid_input", reason, path), "$reason $path", 3)
+}
+
+priv fn to_stdout(opts: Options) -> bool {
+    opts.before.is_none() && opts.output == "-"
+}
+
+priv fn prepare_reply(opts: Options, value: str, message: str, status: u8) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if to_stdout(opts) { return binary_reply(opts.json, value, message, status) }
+    if opts.json { return send_line(value, false, status) }
+    send_line(message, status != 0, status)
+}
+
+priv fn source_error(opts: Options, reason: str, path: str) -> u8 needs { std.sys.Stdio, output.Publication } {
+    prepare_reply(opts, error_json("invalid_input", reason, path), "$reason $path", 3)
+}
+
+priv fn interrupted(opts: Options) -> u8 needs { std.sys.Stdio, output.Publication } {
+    prepare_reply(opts, error_json("output_error", "cancelled", opts.output), "Cancelled", 130)
+}
+
+priv fn publish(opts: Options, ids: [std.sys.FileId], a: [u8], b: [u8], count: u64, warnings: [str])
+    -> u8 needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    let dest = opts.output
+    if to_stdout(opts) { return publish_standard_output(opts, a, count, warnings) }
+    if output.save(dest, ids, a, b) is .Some(reason) { return publish_failed(opts, reason) }
+    publish_saved(opts, count, a.len() + b.len(), warnings)
+}
+
+priv fn publish_failed(opts: Options, reason: str) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if reason == "cancelled" { return interrupted(opts) }
+    let dest = opts.output
+    prepare_reply(opts, error_json("output_error", reason, dest), "$reason $dest", 4)
+}
+
+priv fn publish_saved(opts: Options, count: u64, size: u64, warnings: [str]) -> u8
+    needs { std.sys.Stdio, output.Publication } {
+    let dest = opts.output
+    if !opts.json {
+        for i in 0..warnings.len() {
+            let status = send_line(warnings[i], true, 0)
+            if status != 0 { return status }
+        }
+    }
+    prepare_reply(opts, saved_json(dest, count, size, opts.limit, warnings), "Saved $dest ($size bytes)", 0)
+}
+
+/// Borrow a standard descriptor without closing it. Pipes have no file destination.
+priv fn redirected_file(number: i32) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(number)
+    let info = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    if info is .Ok(st) {
+        if st.kind is .File { return st.file_id() }
+    }
+    .None
+}
+
+priv fn input_identity(name: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    if name == "-" { return redirected_file(0) }
+    // Fs.stat is lstat. Compare the target we actually read, even for a symlink.
+    let fd = std.sys.Fs.open(name, .ReadNonBlock) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    st.file_id()
+}
+
+/// Check every declared input before the first diagnostic, even if an earlier file is missing.
+/// When the report itself would modify the source there is no safe channel for the error.
+priv fn unsafe_report(opts: Options) -> bool needs { std.sys.Fs } {
+    let err = redirected_file(2)
+    let out: Option<std.sys.FileId> = if to_stdout(opts) { .None } else { redirected_file(1) }
+    if err.is_none() && out.is_none() { return false }
+    for i in 0..opts.inputs.len() {
+        if input_identity(opts.inputs[i].name) is .Some(source) {
+            if err is .Some(id) && source == id { return true }
+            if out is .Some(id) && source == id { return true }
+        }
+    }
+    false
+}
+
+/// Without parsed options we cannot tell every operand from a proposed input.
+/// Suppress a usage report if it would write to any of those files.
+priv fn unsafe_usage(args: [str], stderr: bool) -> bool needs { std.sys.Fs } {
+    if args.is_empty() || (args[0] != "prepare" && args[0] != "batch") { return false }
+    let .Some(dest) = redirected_file(if stderr { 2 } else { 1 }) else { return false }
+    for i in 1..args.len() {
+        if args[0] == "prepare" && args[i].starts_with("--") { continue }
+        if input_identity(args[i]) is .Some(id) && id == dest { return true }
+    }
+    false
+}
+
+priv fn execute(opts: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder } {
+    if opts.before.is_none() && unsafe_report(opts) { return 4 }
+    if to_stdout(opts) && std.sys.Stdio.is_tty(1) { return refuse_terminal(opts) }
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    let ids: Vec<std.sys.FileId> = Vec.new()
+    let budget = photocodec.new_budget()
+    for i in 0..opts.inputs.len() {
+        if output.Publication.cancelled() != 0 { return interrupted(opts) }
+        let name = opts.inputs[i].name.clone()
+        let bytes_in = if name == "-" && opts.before.is_none() {
+            if to_stdout(opts) && redirected_file(0) is .Some(id) { ids.push(id) }
+            let stopped = output.Publication.stream_fd(0) != 0
+            let input = if stopped { StdinResult.Cancelled } else { read_standard_input(budget.remaining) }
+            if output.Publication.stream_fd(-1) != 0 { return interrupted(opts) }
+            match input {
+                .Ready(raw) => raw
+                .TooLarge => return source_error(opts, "input_too_large", name)
+                .Failed => return source_error(opts, "read_failed", name)
+                .Cancelled => return interrupted(opts)
+            }
+        } else {
+            let fd = std.sys.Fs.open(name, .ReadNonBlock) ?? return source_error(opts, "file_missing", name)
+            defer std.sys.close_quiet(move fd)
+            let st = std.sys.Fs.stat_fd(fd) ?? return source_error(opts, "file_missing", name)
+            if st.file_id() is .Some(id) { ids.push(id) }
+            if st.len > budget.remaining { return source_error(opts, "input_too_large", name) }
+            let raw = std.sys.Fs.read_regular_bounded_fd(fd, budget.remaining) ?? return source_error(opts, "file_missing", name)
+            raw.into_vec()
+        }
+        let normalized = photocodec.normalize(mut budget, move bytes_in)
+        if normalized is .Rejected { reason } { return source_error(opts, reason, name) }
+        let .Ready { bytes, converted_photo } = normalized else { return source_error(opts, "decode_failed", name) }
+        sources.push(bloodypdf.Source { name, bytes, converted_photo, selection: opts.inputs[i].selection.clone(), view: opts.inputs[i].view })
+    }
+    if to_stdout(opts) {
+        if redirected_file(1) is .Some(dest) {
+            for i in 0..ids.len() {
+                if ids[i] == dest {
+                    return binary_reply(opts.json, error_json("output_error", "source_alias", opts.output),
+                        "Standard output points to an input file", 4)
+                }
+            }
+        }
+    }
+    if opts.before is .Some(positions) { return split_pages(opts, ids, sources[0], positions.view_of()) }
+    let unchanged = leaves_pages_unchanged(opts.photo.settings, sources.view_of())
+    let job = bloodypdf.Job { sources, limit_bytes: opts.limit, quality_floor: opts.floor, max_edge: opts.edge, photos: opts.photo.settings.clone(), streams: opts.streams ?? .Keep }
+    let result = bloodypdf.prepare(job)
+    if output.Publication.cancelled() != 0 { return interrupted(opts) }
+    match result {
+        .Ready { bytes, page_count, warnings, .. } => {
+            let notices = warnings.clone()
+            if unchanged { notices.push(UNCHANGED_PAGES.clone()) }
+            publish(opts, ids, bytes, [], page_count, notices)
+        }
+        .LimitMissed { actual_bytes, limit_bytes } => prepare_reply(opts, miss_json(actual_bytes, limit_bytes),
+            "Smallest attempt was $actual_bytes bytes, above $limit_bytes bytes", 2)
+        .InvalidInput { reason, path } => source_error(opts, reason, path)
+    }
+}
+
+priv fn settings_failure(args: [str], json: bool, reason: str, path: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, output.Publication } {
+    let batch = !args.is_empty() && args[0] == "batch"
+    let stderr = batch || requests_binary(args) || !json
+    if unsafe_usage(args, stderr) { return 4 }
+    if batch || json { return send_line(error_json("invalid_input", reason, path), stderr, 3) }
+    let message = if path.is_empty() { "Usage: --settings FILE" } else { "$reason $path" }
+    send_line(message, true, 3)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    let json = false
+    while std.sys.Env.arg(args.len()) is .Some(arg) {
+        if arg == "--json" { json = true }
+        args.push(arg)
+    }
+    if args.len() > 0 && (args[0] == "inspect" || args[0] == "chapters" || args[0] == "annotations") {
+        return inspect_command(args.view_of(), json)
+    }
+    if !args.is_empty() && is_save_command(args[0]) {
+        provide { output.Publication } {
+            if output.Publication.watch() != 0 {
+                return reply(json, error_json("output_error", "write_failed", ""), "Could not monitor cancellation", 4)
+            }
+            provide { output.SignalGate } {
+                return run_save_command(args.view_of(), json)
+            }
+        }
+    }
+    provide { output.Publication } {
+        match expand_settings(args.view_of()) {
+            .Unchanged => {}
+            .Expanded(values) => {
+                // Check report redirects before expansion discards the name of the preset.
+                if unsafe_usage(args.view_of(), false) || unsafe_usage(args.view_of(), true) { return 4 }
+                args = values
+            }
+            .Invalid(path) => return settings_failure(args.view_of(), json, "invalid_settings", path)
+            .Usage => return settings_failure(args.view_of(), json, "invalid_arguments", "")
+        }
+    }
+    if !args.is_empty() && args[0] == "batch" {
+        provide { output.Publication, photocodec.PhotoDecoder, std.tasks.PoolTasks } {
+            if output.Publication.watch() != 0 {
+                return send_line(error_json("output_error", "write_failed", ""), true, 4)
+            }
+            provide { output.SignalGate } { return batch_command(args.view_of()) }
+        }
+    }
+    let usage = "Usage: bloodypdf prepare INPUT... --output FILE | split INPUT --before N --output-dir DIR"
+    if args.len() == 1 && args[0] == "--help" {
+        line(usage)
+        save_help()
+        line("  prepare and batch accept --settings FILE. Each option may appear only once.")
+        line("  batch INPUT... --output-dir NEW [--recursive] [--jobs 1..8] [--format jsonl|json|csv]")
+        line("  Each input becomes a numbered PDF. Batch reports follow input order.")
+        line("  inspect INPUT [--json] shows document properties and features.")
+        line("  annotations INPUT [--json] lists notes and form values by page.")
+        line("  chapters INPUT [--json] lists ranges from top-level bookmarks.")
+        line("  prepare [--pages LIST] INPUT ... --output PATH [--target SIZE] [--json]")
+        line("  prepare accepts - once for stdin. --output - sends PDF to stdout and diagnostics including JSON to stderr.")
+        line("  --pages 2,1,2 or 2-5 selects pages from the next PDF only.")
+        line("  --page-rotate 90|180|270 turns the pages of the next input clockwise.")
+        line("  --page-crop X,Y,WIDTH,HEIGHT shows only that area of the next input's pages, in points from the top left.")
+        line("  The rest of a cropped page stays hidden in the file.")
+        line("  --target 2MB means 2,000,000 bytes. B, KB and MB are decimal.")
+        line("  --streams keep|compress keeps existing encodings or compresses eligible raw streams without loss.")
+        line("  --quality-floor N (1 to 100, default 55) restricts JPEG retries at 85, 70 and 55.")
+        line("  --max-edge PX bounds the long side of added photos without enlarging them.")
+        line("  Photo sheets: --paper A4|A3|Letter|120x120mm --orientation auto|declared|portrait|landscape")
+        line("  --margin-mm MM --fit fit|fill|original|stretch --align center|top-left|... --per-sheet 1|2")
+        line("  --source-dpi N --dpi N --grayscale --rotate 0|90|180|270 --crop X,Y,WIDTH,HEIGHT")
+        line("  --preset lossless|lossy. Detail may be lost with lossy compression.")
+        line("  split FILE --bookmarks --output-dir DIR [--json] writes numbered chapter files.")
+        line("  split FILE --before N[,N...] --output-dir DIR [--json] starts a new part at each page N.")
+        line("  --version prints the version.")
+        line("  Destinations must be new. Inputs together may use up to 512 MiB, each photo up to 40 MP.")
+        line("  HEIC and WebP require optional decoders. Inputs after conversion also have a 512 MiB total limit.")
+        line("  Exit codes 0 saved, 2 limit missed, 3 input error, 4 output error, 130 interrupted.")
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        line("bloodypdf $VERSION")
+        return 0
+    }
+    if args.len() > 2 && args[0] == "split" && (args[2] == "--bookmarks"
+        || (args.len() > 4 && args[2] == "--output-dir" && args[4] == "--bookmarks")) {
+        provide { output.Publication } {
+            if output.Publication.watch() != 0 {
+                return reply(json, error_json("output_error", "write_failed", ""),
+                    "Could not monitor cancellation", 4)
+            }
+            provide { output.SignalGate } { return bookmark_command(args.view_of(), json) }
+        }
+    }
+    let .Some(options) = parse_args(args.view_of()) else {
+        let error = error_json("invalid_input", "invalid_arguments", "")
+        let binary = requests_binary(args.view_of())
+        if unsafe_usage(args.view_of(), binary || !json) { return 4 }
+        if binary {
+            provide { output.Publication } { return binary_reply(json, error, usage, 3) }
+        }
+        return reply(json, error, usage, 3)
+    }
+    provide { output.Publication, photocodec.PhotoDecoder } {
+        if output.Publication.watch() != 0 {
+            return prepare_reply(options, error_json("output_error", "write_failed", options.output),
+                "Could not monitor cancellation", 4)
+        }
+        provide { output.SignalGate } { execute(options) }
+    }
+}

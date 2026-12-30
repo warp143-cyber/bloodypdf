@@ -1,0 +1,227 @@
+namespace bloodypdf
+
+priv fn photo_flag_accepts(key: str, value: str) -> bool {
+    let flags = PhotoFlags {}
+    return set_photo_flag(mut flags, key, value)
+}
+
+/// Layout after one flag. A refused flag gives `.None`.
+priv fn photo_layout_after(key: str, value: str) -> Option<LayoutOptions> {
+    let flags = PhotoFlags {}
+    if !set_photo_flag(mut flags, key, value) { return .None }
+    return flags.settings.layout
+}
+
+priv fn photo_points_near_mm(points: f64, mm: f64) -> bool {
+    let gap = points_to_mm(points) - mm
+    return gap < 0.000001 && gap > -0.000001
+}
+
+priv fn photo_paper_is_mm(value: str, wide: f64, high: f64) -> bool {
+    let .Some(layout) = photo_layout_after("--paper", value) else { return false }
+    return match (layout.paper) {
+        .Custom { width, height } => photo_points_near_mm(width, wide) && photo_points_near_mm(height, high)
+        _ => false
+    }
+}
+
+priv fn photo_margin_is_mm(value: str, mm: f64) -> bool {
+    let .Some(layout) = photo_layout_after("--margin-mm", value) else { return false }
+    return photo_points_near_mm(layout.margin, mm)
+}
+
+priv fn photo_turns_are(value: str, turns: u32) -> bool {
+    let flags = PhotoFlags {}
+    if !set_photo_flag(mut flags, "--rotate", value) { return false }
+    return flags.settings.turns == turns
+}
+
+test "photo flags report how many values they take" {
+    let keys: Vec<str> = [
+        "--paper", "--orientation", "--margin-mm", "--align", "--fit", "--per-sheet",
+        "--dpi", "--source-dpi", "--preset", "--rotate", "--crop",
+    ]
+    for i in 0..keys.len() {
+        assert((photo_flag_arity(keys[i]) ?? 9) == 1)
+    }
+    assert((photo_flag_arity("--grayscale") ?? 9) == 0)
+    assert(photo_flag_arity("--output") is .None)
+    assert(photo_flag_arity("--max-edge") is .None)
+    assert(photo_flag_arity("--Paper") is .None)
+    assert(photo_flag_arity("") is .None)
+}
+
+test "photo flags start with library defaults" {
+    let flags = PhotoFlags {}
+    assert(flags.settings.layout is .None && flags.settings.per_sheet == 1)
+    assert(flags.settings.dpi is .None && flags.settings.source_dpi == 72)
+    assert(flags.settings.preset is .Auto && !flags.settings.grayscale)
+    assert(flags.settings.turns == 0 && flags.settings.crop is .None)
+}
+
+test "photo flags combine placement and image options" {
+    let flags = PhotoFlags {}
+    assert(set_photo_flag(mut flags, "--paper", "120x120mm"))
+    assert(set_photo_flag(mut flags, "--orientation", "declared"))
+    assert(set_photo_flag(mut flags, "--margin-mm", "10"))
+    assert(set_photo_flag(mut flags, "--align", "top-left"))
+    assert(set_photo_flag(mut flags, "--fit", "fill"))
+    assert(set_photo_flag(mut flags, "--per-sheet", "2"))
+    assert(set_photo_flag(mut flags, "--dpi", "150"))
+    assert(set_photo_flag(mut flags, "--source-dpi", "300"))
+    assert(set_photo_flag(mut flags, "--preset", "lossless"))
+    assert(set_photo_flag(mut flags, "--grayscale", ""))
+    let .Some(layout) = flags.settings.layout else {
+        assert(false)
+        return
+    }
+    assert(layout.orientation is .Declared && layout.align is .TopLeft && layout.fit is .Fill)
+    assert(photo_points_near_mm(layout.margin, 10.0))
+    assert(flags.settings.per_sheet == 2 && (flags.settings.dpi ?? 0) == 150)
+    assert(flags.settings.source_dpi == 300 && flags.settings.grayscale)
+    assert(flags.settings.preset is .Lossless)
+}
+
+test "one placement flag starts from A4 and auto" {
+    let .Some(layout) = photo_layout_after("--fit", "stretch") else {
+        assert(false)
+        return
+    }
+    assert(layout.paper is .A4 && layout.orientation is .Auto)
+    assert(layout.fit is .Stretch && layout.align is .Center && layout.margin == 0.0)
+    assert(photo_layout_after("--per-sheet", "1").is_some())
+    assert(photo_layout_after("--per-sheet", "2").is_some())
+}
+
+test "image flags alone leave the layout off" {
+    let flags = PhotoFlags {}
+    assert(set_photo_flag(mut flags, "--dpi", "150"))
+    assert(set_photo_flag(mut flags, "--source-dpi", "72"))
+    assert(set_photo_flag(mut flags, "--preset", "lossy"))
+    assert(set_photo_flag(mut flags, "--grayscale", ""))
+    assert(set_photo_flag(mut flags, "--rotate", "90"))
+    assert(set_photo_flag(mut flags, "--crop", "0,0,2,3"))
+    assert(flags.settings.layout is .None && flags.settings.per_sheet == 1)
+    assert(flags.settings.preset is .Lossy)
+}
+
+test "paper accepts presets and custom millimetres" {
+    let .Some(large) = photo_layout_after("--paper", "A3") else {
+        assert(false)
+        return
+    }
+    let .Some(letter) = photo_layout_after("--paper", "Letter") else {
+        assert(false)
+        return
+    }
+    assert(large.paper is .A3 && letter.paper is .Letter)
+    assert(photo_flag_accepts("--paper", "A4"))
+    assert(photo_paper_is_mm("200x100mm", 200.0, 100.0))
+    assert(photo_paper_is_mm("50.8x50.8mm", 50.8, 50.8))
+    assert(photo_paper_is_mm("0.01x5080.00mm", 0.01, 5080.0))
+}
+
+test "malformed paper is refused" {
+    let bad: Vec<str> = [
+        "", "a4", "A5", "mm", "xmm", "120mm", "120x120", "x120mm", "120xmm",
+        "0x120mm", "120x0.00mm", "120x120x120mm", "5080.01x10mm", "10x5081mm",
+        "1.234x10mm", "10.x10mm", ".5x10mm", "-10x10mm", "10 x10mm", "10X10mm",
+        "99999999999999999999999x10mm",
+    ]
+    for i in 0..bad.len() {
+        assert(!photo_flag_accepts("--paper", bad[i]))
+    }
+}
+
+test "margin accepts two decimals up to its cap" {
+    assert(photo_margin_is_mm("0", 0.0) && photo_margin_is_mm("10", 10.0))
+    assert(photo_margin_is_mm("2.5", 2.5) && photo_margin_is_mm("12.75", 12.75))
+    assert(photo_margin_is_mm("0.05", 0.05) && photo_margin_is_mm("2540", 2540.0))
+    let bad: Vec<str> = ["", "-1", "+1", "1.", ".5", "1.234", "1..2", "2540.01", "2541", "10mm", "1e2", "1,5"]
+    for i in 0..bad.len() {
+        assert(!photo_flag_accepts("--margin-mm", bad[i]))
+    }
+}
+
+test "named layout choices accept only listed values" {
+    let aligns: Vec<str> = [
+        "center", "top-left", "top", "top-right", "left", "right",
+        "bottom-left", "bottom", "bottom-right",
+    ]
+    for i in 0..aligns.len() {
+        assert(photo_flag_accepts("--align", aligns[i]))
+    }
+    let .Some(corner) = photo_layout_after("--align", "bottom-right") else {
+        assert(false)
+        return
+    }
+    assert(corner.align is .BottomRight)
+    assert(photo_flag_accepts("--orientation", "auto") && photo_flag_accepts("--orientation", "portrait"))
+    assert(photo_flag_accepts("--orientation", "landscape"))
+    assert(photo_flag_accepts("--fit", "fit") && photo_flag_accepts("--fit", "original"))
+    assert(!photo_flag_accepts("--align", "middle") && !photo_flag_accepts("--align", ""))
+    assert(!photo_flag_accepts("--orientation", "Portrait") && !photo_flag_accepts("--fit", "cover"))
+    assert(!photo_flag_accepts("--per-sheet", "0") && !photo_flag_accepts("--per-sheet", "3"))
+}
+
+test "resolution and image choices keep their bounds" {
+    let keys: Vec<str> = ["--dpi", "--source-dpi"]
+    for i in 0..keys.len() {
+        assert(photo_flag_accepts(keys[i], "1") && photo_flag_accepts(keys[i], "9600"))
+        assert(!photo_flag_accepts(keys[i], "0") && !photo_flag_accepts(keys[i], "9601"))
+        assert(!photo_flag_accepts(keys[i], "150.0") && !photo_flag_accepts(keys[i], ""))
+    }
+    assert(!photo_flag_accepts("--preset", "auto") && !photo_flag_accepts("--preset", ""))
+    assert(!photo_flag_accepts("--grayscale", "true"))
+}
+
+test "rotation maps clockwise degrees to quarter turns" {
+    assert(photo_turns_are("0", 0) && photo_turns_are("90", 1))
+    assert(photo_turns_are("180", 2) && photo_turns_are("270", 3))
+    assert(!photo_flag_accepts("--rotate", "45") && !photo_flag_accepts("--rotate", "360"))
+    assert(!photo_flag_accepts("--rotate", "-90") && !photo_flag_accepts("--rotate", ""))
+}
+
+test "crop reads four whole pixel values" {
+    let flags = PhotoFlags {}
+    assert(set_photo_flag(mut flags, "--crop", "1,0,20,4294967295"))
+    let .Some(crop) = flags.settings.crop else {
+        assert(false)
+        return
+    }
+    assert(crop.x == 1 && crop.y == 0 && crop.width == 20 && crop.height == 4294967295)
+    let bad: Vec<str> = [
+        "", "1,2,3", "1,2,3,4,5", "0,0,0,1", "0,0,1,0", "-1,0,1,1", "0,0,1.5,1",
+        "0,0,,1", "0, 0,1,1", "4294967296,0,1,1", "0,0,1,4294967296",
+    ]
+    for i in 0..bad.len() {
+        assert(!photo_flag_accepts("--crop", bad[i]))
+    }
+}
+
+test "repeated and unknown photo flags are refused" {
+    let flags = PhotoFlags {}
+    assert(set_photo_flag(mut flags, "--rotate", "0"))
+    assert(!set_photo_flag(mut flags, "--rotate", "90"))
+    assert(set_photo_flag(mut flags, "--source-dpi", "72"))
+    assert(!set_photo_flag(mut flags, "--source-dpi", "72"))
+    assert(set_photo_flag(mut flags, "--per-sheet", "1"))
+    assert(!set_photo_flag(mut flags, "--per-sheet", "2"))
+    assert(set_photo_flag(mut flags, "--grayscale", ""))
+    assert(!set_photo_flag(mut flags, "--grayscale", ""))
+    assert(!set_photo_flag(mut flags, "--unknown", "1"))
+    assert(flags.settings.turns == 0 && flags.settings.per_sheet == 1)
+}
+
+test "a refused placement flag leaves the settings unchanged" {
+    let flags = PhotoFlags {}
+    assert(!set_photo_flag(mut flags, "--paper", "A5"))
+    assert(flags.settings.layout is .None)
+    assert(set_photo_flag(mut flags, "--paper", "A3"))
+    assert(!set_photo_flag(mut flags, "--fit", "cover"))
+    let .Some(layout) = flags.settings.layout else {
+        assert(false)
+        return
+    }
+    assert(layout.paper is .A3 && layout.fit is .Fit)
+}

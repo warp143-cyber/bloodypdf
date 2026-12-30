@@ -1,0 +1,625 @@
+namespace bloodypdf
+
+/// Lookups, object loads and copied entries allowed for one cloned chain.
+priv const MERGED_PARENT_STEPS: u64 = 100000
+
+/// Bytes of field dictionaries allowed for one cloned chain.
+priv const MERGED_PARENT_BYTES: u64 = 1048576
+
+/// Longest chain above a widget. The widget itself takes the last level of
+/// `MAX_FIELD_DEPTH`, so the form scan still accepts the clone.
+priv const MERGED_PARENT_DEPTH: u64 = 63
+
+/// Parent fields cloned for the widgets of one page. Widgets that share a source
+/// field also share its clone. Fields are identified by their index in `fields`.
+priv struct ParentFamily {
+    priv fields: Vec<ClonedField>,
+    /// Index of each indirect source field by object number.
+    priv known: Map<u32, u64>,
+    /// Fields whose options were checked as the nearest parent of a widget.
+    priv checked: Set<u64>,
+    /// Retained indirect children by source object number.
+    priv kids: Map<u32, ClonedKid>,
+    /// Number of retained children of each field, direct ones included.
+    priv kid_counts: Map<u64, u64>,
+    /// Output number of the first retained child of each field.
+    priv first_kids: Map<u64, u64>,
+}
+
+@derive(Copy)
+priv struct ClonedField {
+    priv source: FieldNode,
+    /// Object number of the clone.
+    priv num: u64,
+    /// Index of the parent field. Absent for a root field.
+    priv parent: Option<u64>,
+}
+
+@derive(Copy)
+priv struct ClonedKid {
+    /// Index of the parent field.
+    priv parent: u64,
+    /// Object number of the cloned child.
+    priv num: u64,
+}
+
+/// Source fields that are not cloned yet, from the nearest one upwards.
+priv struct ParentPath {
+    priv fields: Vec<FieldNode>,
+    /// Index of the cloned field above them. Absent when the path ends at a root.
+    priv joined: Option<u64>,
+}
+
+/// Clones the parent field of a repeated widget together with all its ancestors.
+/// Every clone lists exactly one kid, and the nearest one lists `child`.
+/// Returns the object number of the nearest clone.
+/// `parent` is the raw Parent value from `doc`, whose object numbers must match
+/// those of `edits`. The source fields stay unchanged.
+/// Fails on unusable or cyclic parents, button options, pending edits of a source
+/// field and exceeded limits. `edits` must be discarded after a failure.
+priv fn clone_parent_chain(
+    data: [u8],
+    mut doc: pdf.Doc,
+    parent: pdf.ObjId,
+    child: u64,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    return clone_parent_chain_within(data, mut doc, parent, child, mut edits, MERGED_PARENT_STEPS, MERGED_PARENT_BYTES)?
+}
+
+priv fn clone_parent_chain_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    parent: pdf.ObjId,
+    child: u64,
+    mut edits: PartEdits,
+    steps: u64,
+    max_bytes: u64,
+) -> u64 fails { pdf.Error } {
+    // The form scan supplies bounded lookups. Its roots and font stay unused.
+    let scan = FieldScan {
+        steps: steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    let family = merged_family_new()
+    // A single child needs no source number, because Kids is not filtered for it.
+    let nearest = merged_family_add(data, mut doc, mut scan, mut family, parent, 0, child, mut edits)?
+    let _ = merged_family_write(data, mut doc, mut scan, family, mut edits, max_bytes)?
+    return nearest
+}
+
+priv fn merged_family_new() -> ParentFamily {
+    return ParentFamily {
+        fields: [],
+        known: Map.new(),
+        checked: Set.new(),
+        kids: Map.new(),
+        kid_counts: Map.new(),
+        first_kids: Map.new(),
+    }
+}
+
+/// Reserves clones for the parent fields of a widget that have none yet and
+/// returns the object number of the nearest clone.
+/// `parent` is the raw Parent value, `source` the widget's object number in the
+/// source and `child` its number in the output. A `source` of zero is unknown.
+/// The clones stay null until `merged_family_write` runs.
+priv fn merged_family_add(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut family: ParentFamily,
+    parent: pdf.ObjId,
+    source: u32,
+    child: u64,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    if child == 0 || child >= edits.total + edits.extra.len() {
+        fail .InvalidObject { obj_num: child, at: 0 }
+    }
+    let nearest = merged_family_field(data, mut doc, mut scan, mut family, parent, mut edits)?
+    merged_family_link(mut family, nearest, source, child)
+    return family.fields[nearest].num
+}
+
+/// Returns the index of the field that `parent` leads to. New fields are added
+/// together with their ancestors.
+priv fn merged_family_field(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    mut family: ParentFamily,
+    parent: pdf.ObjId,
+    mut edits: PartEdits,
+) -> u64 fails { pdf.Error } {
+    let path = merged_parent_path(data, mut doc, mut scan, family, parent, edits)?
+    let joined = path.joined
+    let added = path.fields.len()
+    let base = family.fields.len()
+    let nearest = if added > 0 { base } else { joined ?? base }
+    if family.checked.contains(nearest) {
+        return nearest
+    }
+
+    // Depth and options depend on the whole chain, including shared ancestors.
+    merged_family_ancestors(family, joined, mut path.fields)?
+    if path.fields.len() > MERGED_PARENT_DEPTH {
+        fail .DepthLimitExceeded
+    }
+    merged_parent_check_options(data, mut doc, mut scan, path.fields)?
+    let _ = family.checked.insert(nearest)
+
+    for i in 0..added {
+        let node = path.fields[i]
+        let num = add_body(mut edits, std.bytes.of_str("null"))?
+        let above: Option<u64> = if i + 1 < added { .Some(base + i + 1) } else { joined }
+        family.fields.push(ClonedField { source: node, num: num, parent: above })
+        if node.num is .Some(source) {
+            family.known.insert(source, base + i)
+        }
+        if above is .Some(index) {
+            merged_family_link(mut family, index, node.num ?? 0, num)
+        }
+    }
+    return nearest
+}
+
+/// Records a retained child of the field at index `parent`.
+priv fn merged_family_link(mut family: ParentFamily, parent: u64, source: u32, num: u64) {
+    let count = family.kid_counts.lookup(parent) ?? 0
+    if count == 0 {
+        family.first_kids.insert(parent, num)
+    }
+    family.kid_counts.insert(parent, count + 1)
+    if source != 0 {
+        family.kids.insert(source, ClonedKid { parent: parent, num: num })
+    }
+}
+
+/// Finds the cloned field for a raw Parent value without loading the object.
+priv fn merged_family_known(doc: pdf.Doc, family: ParentFamily, value: pdf.ObjId) -> Option<u64> {
+    let source = kids_reference(doc, value)
+    if source == 0 {
+        return .None
+    }
+    return family.known.lookup(source)
+}
+
+/// Appends the source of the field at `start` and of all its ancestors.
+priv fn merged_family_ancestors(
+    family: ParentFamily,
+    start: Option<u64>,
+    mut chain: Vec<FieldNode>,
+) fails { pdf.Error } {
+    let next = start
+    for _ in 0..=MERGED_PARENT_DEPTH {
+        let .Some(index) = next else { return }
+        let field = family.fields[index]
+        chain.push(field.source)
+        next = field.parent
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Writes every cloned field once and returns the number of bytes written.
+/// All children must have been added before.
+priv fn merged_family_write(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    family: ParentFamily,
+    mut edits: PartEdits,
+    max_bytes: u64,
+) -> u64 fails { pdf.Error } {
+    let dropped = merged_parent_dropped_keys()
+    let written: u64 = 0
+    for i in 0..family.fields.len() {
+        let field = family.fields[i]
+        let kids = merged_family_kids(data, mut doc, mut scan, family, i)?
+        let parent: Option<u64> = .None
+        if field.parent is .Some(index) {
+            parent = .Some(family.fields[index].num)
+        }
+        let body = merged_parent_body(data, doc, mut scan, field.source.id, kids, parent, dropped, max_bytes - written)?
+        written += body.len()
+        put_body(mut edits, field.num, move body)?
+    }
+    return written
+}
+
+/// Returns the cloned children of the field at `index` in the order of its Kids.
+/// A single child is accepted even when the source does not list it. Several
+/// children have no reliable order then, so the field is rejected.
+priv fn merged_family_kids(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    family: ParentFamily,
+    index: u64,
+) -> Vec<u64> fails { pdf.Error } {
+    let count = family.kid_counts.lookup(index) ?? 0
+    let kept: Vec<u64> = []
+    if count == 1 {
+        if family.first_kids.lookup(index) is .Some(num) {
+            kept.push(num)
+        }
+        return kept
+    }
+    let .Some(kids) = field_child(data, mut doc, mut scan, family.fields[index].source.id, "Kids")? else {
+        fail .InvalidPageTree { msg: "the parent of repeated widgets has no kids" }
+    }
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else {
+        fail .InvalidPageTree { msg: "the kids of a repeated widget parent are not an array" }
+    }
+    let seen: Set<u32> = Set.new()
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let source = kids_reference(doc, doc.arena.items()[start.to_u64() + i])
+        if family.kids.lookup(source) is .Some(kid) {
+            if kid.parent == index && seen.insert(source) {
+                kept.push(kid.num)
+            }
+        }
+    }
+    if kept.len() != count {
+        fail .InvalidPageTree { msg: "a repeated widget is missing from the kids of its parent" }
+    }
+    return kept
+}
+
+/// Collects the fields from `parent` up to the root or to a field with a clone.
+/// A null or missing Parent entry above the first field ends the path.
+priv fn merged_parent_path(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    family: ParentFamily,
+    parent: pdf.ObjId,
+    edits: PartEdits,
+) -> ParentPath fails { pdf.Error } {
+    let path = ParentPath { fields: [], joined: merged_family_known(doc, family, parent) }
+    if path.joined.is_some() {
+        return path
+    }
+    let .Some(first) = field_load(data, mut doc, mut scan, parent)? else {
+        fail .InvalidPageTree { msg: "the parent of a repeated widget is missing" }
+    }
+    let visited: Vec<u32> = []
+    let node = first
+    for _ in 0..MERGED_PARENT_DEPTH {
+        if node.num is .Some(num) {
+            if visited.contains(num) {
+                fail .CycleDetected { obj_num: num.to_u64() }
+            }
+            visited.push(num)
+            // Bodies are copied from `data`, which would lose an earlier edit.
+            if edits.replacements.contains(num.to_u64()) {
+                fail .Unsupported { what: "repeated widget parent with a pending edit" }
+            }
+        }
+        merged_parent_check_field(data, mut doc, mut scan, node.id)?
+        path.fields.push(node)
+        let .Some(value) = own_annots_raw(data, doc, mut scan, node.id, "Parent")? else { return path }
+        path.joined = merged_family_known(doc, family, value)
+        if path.joined.is_some() {
+            return path
+        }
+        let .Some(next) = field_load(data, mut doc, mut scan, value)? else { return path }
+        node = next
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Rejects parents that are not dictionaries or belong to the page structure.
+priv fn merged_parent_check_field(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    field: pdf.ObjId,
+) fails { pdf.Error } {
+    if !is_dict(doc, field) {
+        fail .InvalidPageTree { msg: "the parent of a repeated widget is not a dictionary" }
+    }
+    let .Some(kind) = field_child(data, mut doc, mut scan, field, "Type")? else { return }
+    let is_page = is_name(data, doc, kind.id, "Page") || is_name(data, doc, kind.id, "Pages")
+    if is_page || is_name(data, doc, kind.id, "Catalog") {
+        fail .InvalidPageTree { msg: "the parent of a repeated widget is not a form field" }
+    }
+}
+
+/// Button options run parallel to Kids and are not pruned here, so they are refused
+/// even when every kid is retained.
+/// Options are accepted only when the nearest type is known not to be a button.
+/// Without a type on the chain the widget itself may still be a button.
+priv fn merged_parent_check_options(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    chain: Vec<FieldNode>,
+) fails { pdf.Error } {
+    let kind: Option<FieldNode> = .None
+    let has_options = false
+    for i in 0..chain.len() {
+        if kind.is_none() {
+            kind = field_child(data, mut doc, mut scan, chain[i].id, "FT")?
+        }
+        let options = field_child(data, mut doc, mut scan, chain[i].id, "Opt")?
+        if options.is_some() {
+            has_options = true
+        }
+    }
+    if !has_options {
+        return
+    }
+    if kind is .Some(node) {
+        let is_plain = is_name(data, doc, node.id, "Ch") || is_name(data, doc, node.id, "Tx")
+        if is_plain || is_name(data, doc, node.id, "Sig") {
+            return
+        }
+    }
+    fail .Unsupported { what: "button options of a repeated widget" }
+}
+
+/// Entries that a clone does not copy. Kids and Parent are rewritten. The others
+/// describe an annotation, and a clone is only a field even when its source is
+/// also a widget. AA stays because fields use it for their own actions.
+priv fn merged_parent_dropped_keys() -> Vec<Vec<u8>> {
+    let names: Vec<str> = [
+        "Kids", "Parent", "Type", "Subtype", "Rect", "Contents", "P", "NM", "M", "F", "AP", "AS",
+        "Border", "C", "StructParent", "OC", "AF", "ca", "CA", "BM", "Lang", "H", "MK", "A", "BS",
+    ]
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..names.len() {
+        keys.push(std.bytes.of_str(names[i]))
+    }
+    return keys
+}
+
+/// Copies one field with its cloned kids and, below the root, its cloned parent.
+priv fn merged_parent_body(
+    data: [u8],
+    doc: pdf.Doc,
+    mut scan: FieldScan,
+    field: pdf.ObjId,
+    kids: Vec<u64>,
+    parent: Option<u64>,
+    dropped: Vec<Vec<u8>>,
+    bytes_left: u64,
+) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, field) else {
+        fail .InvalidPageTree { msg: "the parent of a repeated widget is not a dictionary" }
+    }
+    field_spend(doc, mut scan, len.to_u64())?
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        if !merged_parent_is_dropped(data, doc, at, dropped) {
+            out.push_str(" ")
+            copy_key(mut out, data, doc, doc.arena.entries()[at].key)?
+            out.push_str(" ")
+            copy_value(mut out, data, doc, doc.arena.entries()[at].val)?
+            merged_parent_check_size(out.len(), bytes_left)?
+        }
+    }
+    if parent is .Some(num) {
+        out.push_str(" /Parent ")
+        out.push_u64(num)
+        out.push_str(" 0 R")
+    }
+    out.push_str(" /Kids [")
+    for i in 0..kids.len() {
+        if i > 0 {
+            out.push_str(" ")
+        }
+        out.push_u64(kids[i])
+        out.push_str(" 0 R")
+        merged_parent_check_size(out.len(), bytes_left)?
+    }
+    out.push_str("] >>")
+    merged_parent_check_size(out.len(), bytes_left)?
+    return out.into_vec()
+}
+
+priv fn merged_parent_is_dropped(data: [u8], doc: pdf.Doc, at: u64, dropped: Vec<Vec<u8>>) -> bool {
+    for i in 0..dropped.len() {
+        if kids_entry_is(data, doc, at, dropped[i].view_of()) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn merged_parent_check_size(size: u64, bytes_left: u64) fails { pdf.Error } {
+    if size > bytes_left {
+        fail .LimitExceeded { what: "repeated widget parent output" }
+    }
+}
+
+/// Clones the parent of object 4, the first extra, for the new widget `child`.
+priv fn merged_parent_test_clone(
+    extras: Vec<str>,
+    child: u64,
+    mut edits: PartEdits,
+    steps: u64,
+    max_bytes: u64,
+) -> u64 fails { pdf.Error } {
+    let bytes = annotation_sample_pdf([""], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let widget = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let key = std.bytes.of_str("Parent")
+    let found = pdf.dict_get(bytes.view_of(), doc.arena, doc.objstm_pool.view_of(), widget, key.view_of())
+    let .Some(parent) = found else { fail .ObjectNotFound { obj_num: 4 } }
+    return clone_parent_chain_within(bytes.view_of(), mut doc, parent, child, mut edits, steps, max_bytes)?
+}
+
+/// Returns the number of the nearest clone or the kind of failure.
+priv fn merged_parent_test_within(
+    extras: Vec<str>,
+    child: u64,
+    mut edits: PartEdits,
+    steps: u64,
+    max_bytes: u64,
+) -> str {
+    return match (try merged_parent_test_clone(extras, child, mut edits, steps, max_bytes)) {
+        .Ok(num) => "$num",
+        .Err(error) => match (error) {
+            .CycleDetected { .. } => "cycle",
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageTree { .. } => "malformed",
+            .InvalidObject { .. } => "object",
+            .Unsupported { .. } => "unsupported",
+            _ => "other",
+        },
+    }
+}
+
+/// Uses widget 99. With 100 generated objects the first clone is number 100.
+priv fn merged_parent_test_outcome(extras: Vec<str>, mut edits: PartEdits) -> str {
+    return merged_parent_test_within(extras, 99, mut edits, MERGED_PARENT_STEPS, MERGED_PARENT_BYTES)
+}
+
+priv fn merged_parent_test_body(edits: PartEdits, num: u64) -> str {
+    if edits.replacements.get_view(num) is .Some(body) {
+        return std.text.from_utf8_slice(body.view_of()) ?? "invalid text"
+    }
+    return "missing"
+}
+
+/// Clones a parent with the entries `field` below a root with the entries `root`.
+priv fn merged_parent_test_pair(field: str, root: str) -> str {
+    let edits = part_test_edits(100)
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+        "<< ${field} /Parent 6 0 R /Kids [4 0 R] >>",
+        "<< ${root} /Kids [5 0 R] >>",
+    ]
+    return merged_parent_test_outcome(extras, mut edits)
+}
+
+test "merged parent clones every ancestor for one widget" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+        "<< /T (inner) /Kids [4 0 R 7 0 R] /Parent 6 0 R /V (x) >>",
+        "<< /FT /Tx /T (outer) /DA (d) /AA 7 0 R /Kids [5 0 R] >>",
+        "<< >>",
+    ]
+    let edits = part_test_edits(100)
+    assert(merged_parent_test_outcome(extras, mut edits) == "100")
+    assert(edits.extra.len() == 2)
+    assert(merged_parent_test_body(edits, 100) == "<< /T <696E6E6572> /V <78> /Parent 101 0 R /Kids [99 0 R] >>")
+    assert(merged_parent_test_body(edits, 101) == "<< /FT /Tx /T <6F75746572> /DA <64> /AA 7 0 R /Kids [100 0 R] >>")
+
+    // Another repetition gets its own chain, and the source fields stay as they are.
+    assert(merged_parent_test_outcome(extras, mut edits) == "102")
+    assert(merged_parent_test_body(edits, 102) == "<< /T <696E6E6572> /V <78> /Parent 103 0 R /Kids [99 0 R] >>")
+    assert(merged_parent_test_body(edits, 100) == "<< /T <696E6E6572> /V <78> /Parent 101 0 R /Kids [99 0 R] >>")
+    assert(merged_parent_test_body(edits, 5) == "missing")
+    assert(merged_parent_test_body(edits, 6) == "missing")
+}
+
+test "merged parent entry point keeps a single kid" {
+    let extras: Vec<str> = ["<< /Parent 5 0 R >>", "<< /T (a) /Kids [6 0 R 4 0 R] >>", "<< /Parent 5 0 R >>"]
+    let bytes = annotation_sample_pdf([""], extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let widget = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let key = std.bytes.of_str("Parent")
+    let found = pdf.dict_get(bytes.view_of(), doc.arena, doc.objstm_pool.view_of(), widget, key.view_of())
+    assert(found.is_some())
+    let parent = found ?? widget
+    let edits = part_test_edits(100)
+    assert(clone_parent_chain(bytes.view_of(), mut doc, parent, 99, mut edits)? == 100)
+    assert(merged_parent_test_body(edits, 100) == "<< /T <61> /Kids [99 0 R] >>")
+}
+
+test "merged parent accepts a direct field and a missing ancestor" {
+    let edits = part_test_edits(100)
+    let extras: Vec<str> = ["<< /Subtype /Widget /Parent << /T (a) /Parent 98 0 R >> >>"]
+    assert(merged_parent_test_outcome(extras, mut edits) == "100")
+    assert(edits.extra.len() == 1)
+    assert(merged_parent_test_body(edits, 100) == "<< /T <61> /Kids [99 0 R] >>")
+}
+
+test "merged parent copies only the field of a merged widget" {
+    let edits = part_test_edits(100)
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 5 0 R >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 1 1] /P 3 0 R /StructParent 1 /AP << >> /T (a) /Ff 1 /Custom 2 >>",
+    ]
+    assert(merged_parent_test_outcome(extras, mut edits) == "100")
+    assert(merged_parent_test_body(edits, 100) == "<< /T <61> /Ff 1 /Custom 2 /Kids [99 0 R] >>")
+}
+
+test "merged parent rejects unusable parents" {
+    let edits = part_test_edits(100)
+    assert(merged_parent_test_outcome(["<< /Parent null >>"], mut edits) == "malformed")
+    assert(merged_parent_test_outcome(["<< /Parent 98 0 R >>"], mut edits) == "malformed")
+    assert(merged_parent_test_outcome(["<< /Parent 7 >>"], mut edits) == "malformed")
+    assert(merged_parent_test_outcome(["<< /Parent 1 0 R >>"], mut edits) == "malformed")
+    assert(merged_parent_test_outcome(["<< /Parent 2 0 R >>"], mut edits) == "malformed")
+    assert(merged_parent_test_outcome(["<< /Parent 3 0 R >>"], mut edits) == "malformed")
+    assert(merged_parent_test_outcome(["<< /Parent 5 0 R >>", "<< /Parent [1] >>"], mut edits) == "malformed")
+    assert(edits.extra.is_empty())
+}
+
+test "merged parent rejects cycles and deep chains" {
+    let edits = part_test_edits(100)
+    assert(merged_parent_test_outcome(["<< /Parent 4 0 R >>"], mut edits) == "cycle")
+    assert(merged_parent_test_outcome(["<< /Parent 5 0 R >>", "<< /Parent 4 0 R >>"], mut edits) == "cycle")
+    assert(merged_parent_test_outcome(field_chain(65), mut edits) == "depth")
+    assert(edits.extra.is_empty())
+    assert(merged_parent_test_outcome(field_chain(64), mut edits) == "100")
+    assert(edits.extra.len() == 63)
+}
+
+test "merged parent rejects button options" {
+    assert(merged_parent_test_pair("/FT /Btn /Opt [(a)]", "/T (g)") == "unsupported")
+    assert(merged_parent_test_pair("/FT /Btn", "/Opt [(a)]") == "unsupported")
+    assert(merged_parent_test_pair("/Opt [(a)]", "/FT /Btn") == "unsupported")
+    // Without a type, or with an unusable one, the widget may be a button.
+    assert(merged_parent_test_pair("/Opt [(a)]", "/T (g)") == "unsupported")
+    assert(merged_parent_test_pair("/FT 7 /Opt [(a)]", "/T (g)") == "unsupported")
+}
+
+test "merged parent accepts other options and plain buttons" {
+    assert(merged_parent_test_pair("/FT /Ch /Opt [(a)]", "/T (g)") == "100")
+    assert(merged_parent_test_pair("/FT /Ch", "/FT /Btn /Opt [(a)]") == "100")
+    assert(merged_parent_test_pair("/FT /Btn /V /Yes", "/T (g)") == "100")
+    assert(merged_parent_test_pair("/FT /Btn /Opt null", "/T (g)") == "100")
+}
+
+test "merged parent bounds work and output" {
+    let extras: Vec<str> = ["<< /Parent 5 0 R >>", "<< /T (a) /Parent 6 0 R >>", "<< /T (b) >>"]
+    let first = "<< /T <61> /Parent 101 0 R /Kids [99 0 R] >>"
+    let second = "<< /T <62> /Kids [100 0 R] >>"
+    let size = first.len() + second.len()
+    let few_steps = part_test_edits(100)
+    assert(merged_parent_test_within(extras, 99, mut few_steps, 2, size) == "limit")
+    assert(few_steps.extra.is_empty())
+    let small = part_test_edits(100)
+    assert(merged_parent_test_within(extras, 99, mut small, MERGED_PARENT_STEPS, size - 1) == "limit")
+    let exact = part_test_edits(100)
+    assert(merged_parent_test_within(extras, 99, mut exact, MERGED_PARENT_STEPS, size) == "100")
+    assert(merged_parent_test_body(exact, 100) == first)
+    assert(merged_parent_test_body(exact, 101) == second)
+}
+
+test "merged parent rejects unknown widgets and pending edits" {
+    let extras: Vec<str> = ["<< /Parent 5 0 R >>", "<< /T (a) >>"]
+    let edits = part_test_edits(100)
+    assert(merged_parent_test_within(extras, 0, mut edits, MERGED_PARENT_STEPS, MERGED_PARENT_BYTES) == "object")
+    assert(merged_parent_test_within(extras, 100, mut edits, MERGED_PARENT_STEPS, MERGED_PARENT_BYTES) == "object")
+    let widget = add_body(mut edits, std.bytes.of_str("<< /Subtype /Widget >>"))?
+    assert(merged_parent_test_within(extras, widget, mut edits, MERGED_PARENT_STEPS, MERGED_PARENT_BYTES) == "101")
+    assert(merged_parent_test_body(edits, 101) == "<< /T <61> /Kids [100 0 R] >>")
+
+    put_body(mut edits, 5, std.bytes.of_str("<< /T (edited) >>"))?
+    assert(merged_parent_test_outcome(extras, mut edits) == "unsupported")
+    assert(merged_parent_test_body(edits, 5) == "<< /T (edited) >>")
+}

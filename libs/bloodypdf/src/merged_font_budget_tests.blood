@@ -1,0 +1,145 @@
+namespace bloodypdf
+
+/// Embeds a Type1C font from its own source file, as each merged original does.
+/// Every source uses the same object numbers. Added objects start at 20.
+/// Returns the font body, or "none" when the font was refused.
+priv fn font_budget_embed(
+    descriptor: str,
+    program: str,
+    mut edits: PartEdits,
+    mut budget: EmbeddedFontBudget,
+) -> str fails { pdf.Error } {
+    let extras: Vec<str> = [merged_font_test_font("Type1"), descriptor.clone(), program.clone()]
+    let bytes = inventory_fixture("", "", extras, "")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let scan = style_scan(doc, FIELD_STEPS, .None)
+    let value = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let result = embedded_form_font(bytes.view_of(), mut doc, mut scan, value, mut edits, mut budget)?
+    let .Some(body) = result else { return "none" }
+    return body.clone()
+}
+
+/// The source descriptor, whose program is object 6.
+priv fn font_budget_descriptor() -> str {
+    return merged_font_test_descriptor("/FontFile3 6 0 R")
+}
+
+/// Has the same length as the usual test program but a different last byte.
+priv fn font_budget_other_program() -> str {
+    return merged_font_test_program("/Subtype /Type1C", [1, 0, 4, 2])
+}
+
+/// The font body written when its descriptor is object `descriptor_num`.
+priv fn font_budget_expected_font(descriptor_num: u64) -> str {
+    return merged_font_test_font("Type1").replace("5 0 R", "$descriptor_num 0 R")
+}
+
+/// The descriptor written when its program is object `program_num`.
+priv fn font_budget_expected_descriptor(program_num: u64) -> str {
+    return merged_font_test_descriptor("/FontFile3 $program_num 0 R")
+}
+
+/// Compares every added object, so an unexpected extra object also fails.
+priv fn font_budget_added(edits: PartEdits, expected: Vec<str>) -> bool {
+    if edits.extra.len() != expected.len() {
+        return false
+    }
+    for i in 0..expected.len() {
+        let body = std.bytes.of_str(expected[i])
+        if !part_test_same(edits.extra[i].view_of(), body.view_of()) {
+            return false
+        }
+    }
+    return true
+}
+
+test "embedded font budget reuses an equal program and descriptor" {
+    // The test program is already spelled like the copy, so their sizes match.
+    let program = merged_font_test_cff()
+    let edits = part_test_edits(20)
+    let budget = EmbeddedFontBudget { left: program.len() }
+    let added: Vec<str> = [program.clone(), font_budget_expected_descriptor(20)]
+
+    let first = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    assert(first == font_budget_expected_font(21))
+    assert(font_budget_added(edits, added))
+    assert(budget.left == 0)
+
+    let second = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    assert(second == first)
+    assert(font_budget_added(edits, added))
+    assert(budget.left == 0)
+}
+
+test "embedded font budget refuses a different program once spent" {
+    let program = merged_font_test_cff()
+    let edits = part_test_edits(20)
+    let budget = EmbeddedFontBudget { left: program.len() }
+    let added: Vec<str> = [program.clone(), font_budget_expected_descriptor(20)]
+    let first = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    assert(first == font_budget_expected_font(21))
+
+    let other = font_budget_embed(font_budget_descriptor(), font_budget_other_program(), mut edits, mut budget)?
+    assert(other == "none")
+    assert(font_budget_added(edits, added))
+    assert(budget.left == 0)
+
+    // A refusal must not prevent later reuse of the program that was written.
+    let again = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    assert(again == first)
+    assert(font_budget_added(edits, added))
+    assert(budget.left == 0)
+}
+
+test "embedded font budget shares a program between different descriptors" {
+    let program = merged_font_test_cff()
+    let edits = part_test_edits(20)
+    let budget = EmbeddedFontBudget { left: program.len() }
+    let first = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    assert(first == font_budget_expected_font(21))
+
+    let heavier = font_budget_descriptor().replace("/StemV 80", "/StemV 90")
+    let second = font_budget_embed(heavier, program, mut edits, mut budget)?
+    assert(second == font_budget_expected_font(22))
+    assert(font_budget_added(edits, [
+        program.clone(),
+        font_budget_expected_descriptor(20),
+        font_budget_expected_descriptor(20).replace("/StemV 80", "/StemV 90"),
+    ]))
+    assert(budget.left == 0)
+}
+
+test "embedded font budget charges only different programs" {
+    let program = merged_font_test_cff()
+    let other = font_budget_other_program()
+    assert(other.len() == program.len())
+    let edits = part_test_edits(20)
+    let budget = EmbeddedFontBudget { left: program.len() + other.len() }
+
+    let first = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    let repeated = font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)?
+    assert(first == font_budget_expected_font(21))
+    assert(repeated == first)
+    assert(budget.left == other.len())
+
+    // Equal sizes, metrics and source object numbers do not make programs equal.
+    let second = font_budget_embed(font_budget_descriptor(), other, mut edits, mut budget)?
+    assert(second == font_budget_expected_font(23))
+    assert(font_budget_added(edits, [
+        program.clone(),
+        font_budget_expected_descriptor(20),
+        other.clone(),
+        font_budget_expected_descriptor(22),
+    ]))
+    assert(budget.left == 0)
+}
+
+test "embedded font budget refuses a first program that does not fit" {
+    let program = merged_font_test_cff()
+    let edits = part_test_edits(20)
+    let limit = program.len() - 1
+    let budget = EmbeddedFontBudget { left: limit }
+    assert(font_budget_embed(font_budget_descriptor(), program, mut edits, mut budget)? == "none")
+    assert(edits.extra.is_empty())
+    assert(budget.left == limit)
+}

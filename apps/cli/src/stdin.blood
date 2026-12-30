@@ -1,0 +1,132 @@
+namespace cli
+
+priv const STDIN_CHUNK_BYTES: u64 = 65536
+
+priv enum StdinResult {
+    Ready(Vec<u8>)
+    TooLarge
+    Failed
+    Cancelled
+}
+
+/// Reads binary stdin to EOF, keeping at most `limit` bytes.
+/// Detecting oversize input consumes one byte past the limit and leaves the rest unread.
+/// The caller charges the returned bytes to the shared input budget.
+priv fn read_standard_input(limit: u64) -> StdinResult needs { std.sys.Stdio, output.CancelGate } {
+    let raw = std.bytes.Bytes.new()
+    let ended = false
+    // Every read is followed by a cancellation check before its outcome is used.
+    while !output.CancelGate.cancelled() {
+        if raw.len() > limit { return .TooLarge }
+        if ended { return .Ready(std.bytes.Bytes.into_vec(move raw)) }
+        let room = limit - raw.len()
+        // Adding one only below the chunk size cannot overflow, even for u64.MAX.
+        let ask = if room < STDIN_CHUNK_BYTES { room + 1 } else { STDIN_CHUNK_BYTES }
+        let got = std.sys.Stdio.read_in_max(mut raw, ask) ?? return stdin_failure()
+        ended = got == 0
+    }
+    .Cancelled
+}
+
+/// A signal can interrupt a blocked read, so cancellation takes priority over the read error.
+priv fn stdin_failure() -> StdinResult needs { output.CancelGate } {
+    if output.CancelGate.cancelled() { return .Cancelled }
+    .Failed
+}
+
+priv layer StdinOpenGate: output.CancelGate {
+    fn cancelled() -> bool { false }
+}
+
+priv layer StdinCancelledGate: output.CancelGate {
+    fn cancelled() -> bool { true }
+}
+
+priv fn stdin_ready_with(result: StdinResult, expected: [u8]) -> bool {
+    let .Ready(bytes) = result else { return false }
+    if bytes.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if bytes[i] != expected[i] { return false }
+    }
+    true
+}
+
+/// Marks both sides of the first chunk boundary so lost or reordered bytes are visible.
+priv fn stdin_sample(length: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(length, 7)
+    if length > STDIN_CHUNK_BYTES {
+        data[STDIN_CHUNK_BYTES - 1] = 1
+        data[STDIN_CHUNK_BYTES] = 2
+    }
+    data
+}
+
+test "stdin at EOF is ready and empty" {
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        assert(stdin_ready_with(read_standard_input(10), []))
+        assert(stdin_ready_with(read_standard_input(0), []))
+    }
+}
+
+test "stdin preserves binary bytes with the largest limit" {
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed([0, 255, 13, 10, 128, 0])
+        assert(stdin_ready_with(read_standard_input(std.u64.MAX), [0, 255, 13, 10, 128, 0]))
+        assert(std.sys.Stdio.Capture.stdin_left() == 0)
+    }
+}
+
+test "stdin joins several chunks in order" {
+    let data = stdin_sample(STDIN_CHUNK_BYTES * 2 + 3)
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed(data.view_of())
+        assert(stdin_ready_with(read_standard_input(data.len() + 1), data.view_of()))
+    }
+}
+
+test "stdin accepts input exactly at the limit" {
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed([1, 2, 3, 4])
+        assert(stdin_ready_with(read_standard_input(4), [1, 2, 3, 4]))
+    }
+    let data = stdin_sample(STDIN_CHUNK_BYTES)
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed(data.view_of())
+        assert(stdin_ready_with(read_standard_input(STDIN_CHUNK_BYTES), data.view_of()))
+    }
+}
+
+test "stdin over the limit consumes one extra byte" {
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        assert(read_standard_input(4) is .TooLarge)
+        assert(std.sys.Stdio.Capture.stdin_left() == 5)
+    }
+    let data = stdin_sample(STDIN_CHUNK_BYTES + 10)
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed(data.view_of())
+        assert(read_standard_input(STDIN_CHUNK_BYTES) is .TooLarge)
+        assert(std.sys.Stdio.Capture.stdin_left() == 9)
+    }
+}
+
+test "stdin with no remaining budget rejects any data" {
+    provide { std.sys.Stdio.Capture, StdinOpenGate } {
+        std.sys.Stdio.Capture.feed([1, 2, 3])
+        assert(read_standard_input(0) is .TooLarge)
+        assert(std.sys.Stdio.Capture.stdin_left() == 2)
+    }
+}
+
+test "stdin is untouched when already cancelled" {
+    provide { std.sys.Stdio.Capture, StdinCancelledGate } {
+        std.sys.Stdio.Capture.feed([1, 2, 3])
+        assert(read_standard_input(10) is .Cancelled)
+        assert(std.sys.Stdio.Capture.stdin_left() == 3)
+    }
+}
+
+test "stdin read failure reports cancellation first" {
+    provide { StdinOpenGate } { assert(stdin_failure() is .Failed) }
+    provide { StdinCancelledGate } { assert(stdin_failure() is .Cancelled) }
+}

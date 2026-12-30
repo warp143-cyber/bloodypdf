@@ -1,0 +1,377 @@
+namespace bloodypdf
+
+priv const SAMPLES_MAX_PIXELS: u64 = 40000000
+
+/// `turns` counts clockwise quarter turns, 0 to 3, on top of the EXIF orientation.
+/// `crop` uses pixels of the upright, turned photo.
+/// No `quality` keeps the samples lossless.
+@derive(Copy)
+pub struct PhotoAdjust {
+    turns: u32 = 0
+    crop: Option<CropRect> = .None
+    grayscale: bool = false
+    dpi: Option<u32> = .None
+    max_edge: Option<u32> = .None
+    quality: Option<u32> = .None
+}
+
+/// Decodes a photo, applies its EXIF orientation once, then the turns and the crop.
+/// The result keeps full resolution, color and alpha, and needs no more orientation.
+/// Returns .None for unsupported or damaged photos, more than 3 turns or a bad crop.
+pub fn adjust_photo(data: [u8], options: PhotoAdjust) -> Option<image.Image> {
+    if options.turns > 3 { return .None }
+    let caps = image.Caps { max_pixels: SAMPLES_MAX_PIXELS }
+    let source = image.decode(data, caps) ?? return .None
+    upright_photo(mut source, jpeg_orientation(data), options.turns, options.crop)
+}
+
+/// Samples an adjusted photo for its placed size, then applies grayscale and encoding.
+/// Turns and crop are ignored here because `adjust_photo` has already applied them.
+/// The full image rectangle sets the density, including any part that is clipped.
+/// JPEG has no alpha, so a photo with transparency stays lossless despite `quality`.
+pub fn sheet_photo(photo: image.Image, placement: PhotoPlacement, options: PhotoAdjust) -> Option<SheetPhoto> {
+    let size = checked_sample_size(photo, placement, options) ?? return .None
+    let sampled = resampled_photo(photo, size) ?? return .None
+    finish_sheet_photo(mut sampled, options)
+}
+
+/// Matches `sheet_photo` but reuses the pixels when the sample size is unchanged.
+/// That empties `photo`, so callers must not use it afterwards.
+priv fn sheet_photo_owned(mut photo: image.Image, placement: PhotoPlacement, options: PhotoAdjust) -> Option<SheetPhoto> {
+    let size = checked_sample_size(photo, placement, options) ?? return .None
+    if size.width != photo.w || size.height != photo.h {
+        return sheet_photo(photo, placement, options)
+    }
+    let sampled = take_image(mut photo)
+    finish_sheet_photo(mut sampled, options)
+}
+
+/// Refuses a bad quality, pixel count or buffer before choosing the sample size.
+priv fn checked_sample_size(photo: image.Image, placement: PhotoPlacement, options: PhotoAdjust) -> Option<SampleSize> {
+    if options.quality is .Some(q) {
+        if q == 0 || q > 100 { return .None }
+    }
+    let count = photo.w.to_u64() * photo.h.to_u64()
+    if count == 0 || count > SAMPLES_MAX_PIXELS || photo.pixels.len() != count * 4 { return .None }
+    let size = sample_size(
+        photo.w,
+        photo.h,
+        placement.image.width,
+        placement.image.height,
+        options.dpi,
+        options.max_edge,
+    ) ?? return .None
+    .Some(size)
+}
+
+/// Applies grayscale and encoding in place, then moves the lossless pixels out.
+priv fn finish_sheet_photo(mut sampled: image.Image, options: PhotoAdjust) -> Option<SheetPhoto> {
+    let width = sampled.w
+    let height = sampled.h
+    if options.grayscale { grayscale_rgba(mut sampled.pixels) }
+    if options.quality is .Some(q) {
+        if samples_are_opaque(sampled.pixels) {
+            let encoded = three_channel_jpeg(sampled, q) ?? return .None
+            return .Some(SheetPhoto { bytes: encoded, width: width, height: height, jpeg: true })
+        }
+    }
+    let pixels = std.mem.take(mut sampled.pixels)
+    .Some(SheetPhoto { bytes: pixels, width: width, height: height, jpeg: false })
+}
+
+/// Moves the pixels out. The zero size left behind fails every later pixel check.
+priv fn take_image(mut source: image.Image) -> image.Image {
+    let width = source.w
+    let height = source.h
+    let pixels = std.mem.take(mut source.pixels)
+    source.w = 0
+    source.h = 0
+    image.Image { w: width, h: height, pixels: pixels }
+}
+
+priv fn keeps_whole_image(crop: Option<CropRect>, w: u32, h: u32) -> bool {
+    let .Some(area) = crop else { return true }
+    area.x == 0 && area.y == 0 && area.width == w && area.height == h
+}
+
+/// Mirrored orientations equal a left-right mirror followed by quarter turns.
+/// Success empties `source`: its pixels are reused or released.
+priv fn upright_photo(
+    mut source: image.Image,
+    orientation: u32,
+    turns: u32,
+    crop: Option<CropRect>,
+) -> Option<image.Image> {
+    let width = source.w
+    let height = source.h
+    let count = rgba_pixel_count(width, height) ?? return .None
+    if source.pixels.len() != count * 4 { return .None }
+    if orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7 {
+        mirror_rgba_rows(mut source.pixels, width)
+    }
+    let total = (orientation_turns(orientation) + turns) % 4
+    if total == 0 && keeps_whole_image(crop, width, height) {
+        return .Some(take_image(mut source))
+    }
+    let pixels = rotate_crop_rgba(source.pixels, width, height, total, crop) ?? return .None
+    source.pixels = []
+    source.w = 0
+    source.h = 0
+    if crop is .Some(area) {
+        return .Some(image.Image { w: area.width, h: area.height, pixels: pixels })
+    }
+    if total == 1 || total == 3 {
+        return .Some(image.Image { w: height, h: width, pixels: pixels })
+    }
+    .Some(image.Image { w: width, h: height, pixels: pixels })
+}
+
+/// Clockwise quarter turns that follow the optional mirror.
+priv fn orientation_turns(orientation: u32) -> u32 {
+    match orientation {
+        3 => 2
+        4 => 2
+        5 => 3
+        6 => 1
+        7 => 1
+        8 => 3
+        _ => 0
+    }
+}
+
+/// Swaps whole pixels from left to right within each row.
+priv fn mirror_rgba_rows(mut pixels: [u8], width: u32) {
+    let columns = width.to_u64()
+    if columns == 0 { return }
+    let stride = columns * 4
+    for y in 0..pixels.len() / stride {
+        for x in 0..columns / 2 {
+            let left = y * stride + x * 4
+            let right = y * stride + (columns - 1 - x) * 4
+            for channel in 0..4 {
+                let kept = pixels[left + channel]
+                pixels[left + channel] = pixels[right + channel]
+                pixels[right + channel] = kept
+            }
+        }
+    }
+}
+
+/// Copies unscaled photos, so lossless settings keep every sample.
+priv fn resampled_photo(photo: image.Image, size: SampleSize) -> Option<image.Image> {
+    if size.width == photo.w && size.height == photo.h {
+        let pixels = photo.pixels.slice(0, photo.pixels.len())
+        return .Some(image.Image { w: photo.w, h: photo.h, pixels: pixels })
+    }
+    let small = image.resize(photo, size.width, size.height) ?? return .None
+    .Some(small)
+}
+
+priv fn samples_are_opaque(pixels: [u8]) -> bool {
+    for i in 0..pixels.len() / 4 {
+        if pixels[i * 4 + 3] != 255 { return false }
+    }
+    true
+}
+
+/// The sheet writer declares RGB, so any other channel count is refused.
+priv fn three_channel_jpeg(photo: image.Image, quality: u32) -> Option<Vec<u8>> {
+    let encoded = image.jpeg_encode_420(photo, quality) ?? return .None
+    let caps = image.Caps { max_pixels: SAMPLES_MAX_PIXELS }
+    let header = image.probe(encoded, caps) ?? return .None
+    if header.channels != 3 { return .None }
+    .Some(encoded)
+}
+
+/// Each marker sets all four channels to different values. Markers stay below 50.
+priv fn samples_test_photo(markers: [u8], w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for i in 0..markers.len() {
+        pixels.push(markers[i])
+        pixels.push(markers[i] + 50)
+        pixels.push(markers[i] + 100)
+        pixels.push(markers[i] + 150)
+    }
+    image.Image { w: w, h: h, pixels: pixels }
+}
+
+priv fn samples_test_solid(w: u32, h: u32, value: u8) -> image.Image {
+    let count = w.to_u64() * h.to_u64() * 4
+    image.Image { w: w, h: h, pixels: Vec.filled<u8>(count, value) }
+}
+
+priv fn samples_test_placement(width: f64, height: f64) -> PhotoPlacement {
+    let rect = LayoutRect { x: 0.0, y: 0.0, width: width, height: height }
+    PhotoPlacement { media: LayoutSize { width: width, height: height }, image: rect, clip: rect }
+}
+
+/// Turns the 3 by 2 markers 1 to 6 upright and compares size and every channel.
+priv fn samples_test_upright(
+    orientation: u32,
+    turns: u32,
+    crop: Option<CropRect>,
+    w: u32,
+    h: u32,
+    expected: [u8],
+) -> bool {
+    let source = samples_test_photo([1, 2, 3, 4, 5, 6], 3, 2)
+    let actual = upright_photo(mut source, orientation, turns, crop) ?? return false
+    let wanted = samples_test_photo(expected, w, h)
+    actual.w == w && actual.h == h && actual.pixels == wanted.pixels
+}
+
+/// A 16 by 8 JPEG, black on the left and white on the right, tagged as EXIF orientation 6.
+priv fn samples_test_turned_jpeg() -> Vec<u8> {
+    let photo = samples_test_solid(16, 8, 255)
+    for y in 0..8 {
+        for x in 0..8 {
+            let at = (y * 16 + x) * 4
+            photo.pixels[at] = 0
+            photo.pixels[at + 1] = 0
+            photo.pixels[at + 2] = 0
+        }
+    }
+    let plain = image.jpeg_encode_420(photo, 100) ?? []
+    let out: Vec<u8> = [
+        0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22,
+        0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+        0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+        0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    // The new header already contains the start marker.
+    for i in 2..plain.len() { out.push(plain[i]) }
+    out
+}
+
+test "all eight EXIF orientations become upright" {
+    assert(samples_test_upright(1, 0, .None, 3, 2, [1, 2, 3, 4, 5, 6]))
+    assert(samples_test_upright(2, 0, .None, 3, 2, [3, 2, 1, 6, 5, 4]))
+    assert(samples_test_upright(3, 0, .None, 3, 2, [6, 5, 4, 3, 2, 1]))
+    assert(samples_test_upright(4, 0, .None, 3, 2, [4, 5, 6, 1, 2, 3]))
+    assert(samples_test_upright(5, 0, .None, 2, 3, [1, 4, 2, 5, 3, 6]))
+    assert(samples_test_upright(6, 0, .None, 2, 3, [4, 1, 5, 2, 6, 3]))
+    assert(samples_test_upright(7, 0, .None, 2, 3, [6, 3, 5, 2, 4, 1]))
+    assert(samples_test_upright(8, 0, .None, 2, 3, [3, 6, 2, 5, 1, 4]))
+}
+
+test "turns and crop follow the EXIF orientation" {
+    let corner = CropRect { x: 0, y: 0, width: 2, height: 1 }
+    assert(samples_test_upright(6, 1, .None, 3, 2, [6, 5, 4, 3, 2, 1]))
+    assert(samples_test_upright(6, 1, .Some(corner), 2, 1, [6, 5]))
+    assert(samples_test_upright(8, 1, .None, 3, 2, [1, 2, 3, 4, 5, 6]))
+    assert(samples_test_upright(2, 1, .None, 2, 3, [6, 3, 5, 2, 4, 1]))
+}
+
+test "adjusting a tagged JPEG turns it once and crops the result" {
+    let data = samples_test_turned_jpeg()
+    let .Some(whole) = adjust_photo(data, PhotoAdjust {}) else {
+        assert(false)
+        return
+    }
+    assert(whole.w == 8 && whole.h == 16)
+    // The black left half is now on top.
+    assert(whole.pixels[0] < 64)
+    assert(whole.pixels[(15 * 8 + 7) * 4] > 192)
+
+    let half = CropRect { x: 0, y: 0, width: 8, height: 8 }
+    let .Some(left) = adjust_photo(data, PhotoAdjust { turns: 1, crop: .Some(half) }) else {
+        assert(false)
+        return
+    }
+    assert(left.w == 8 && left.h == 8)
+    assert(left.pixels[0] > 192)
+    assert(left.pixels[63 * 4] > 192)
+}
+
+test "adjusting refuses bad input" {
+    let data = samples_test_turned_jpeg()
+    let outside = CropRect { x: 0, y: 0, width: 16, height: 8 }
+    assert(adjust_photo([], PhotoAdjust {}) is .None)
+    assert(adjust_photo([0xFF, 0xD8, 0xFF], PhotoAdjust {}) is .None)
+    assert(adjust_photo(data, PhotoAdjust { turns: 4 }) is .None)
+    assert(adjust_photo(data, PhotoAdjust { crop: .Some(outside) }) is .None)
+}
+
+test "A54 lossless settings change no samples" {
+    let photo = samples_test_photo([1, 2, 3, 4, 5, 6], 3, 2)
+    let .Some(sheet) = sheet_photo(photo, samples_test_placement(144.0, 96.0), PhotoAdjust {}) else {
+        assert(false)
+        return
+    }
+    assert(sheet.jpeg == false)
+    assert(sheet.width == 3 && sheet.height == 2)
+    assert(sheet.bytes == photo.pixels)
+}
+
+test "A56 resolution reduces large photos and never enlarges small ones" {
+    let placement = samples_test_placement(144.0, 144.0)
+    let options = PhotoAdjust { dpi: .Some(150) }
+    let .Some(large) = sheet_photo(samples_test_solid(600, 600, 255), placement, options) else {
+        assert(false)
+        return
+    }
+    assert(large.width == 300 && large.height == 300)
+    assert(large.bytes.len() == 360000)
+    let .Some(small) = sheet_photo(samples_test_solid(120, 120, 255), placement, options) else {
+        assert(false)
+        return
+    }
+    assert(small.width == 120 && small.height == 120)
+}
+
+test "A57 grayscale equalizes color and leaves the source alone" {
+    let photo = samples_test_photo([1, 20, 40], 3, 1)
+    let options = PhotoAdjust { grayscale: true }
+    let .Some(sheet) = sheet_photo(photo, samples_test_placement(72.0, 24.0), options) else {
+        assert(false)
+        return
+    }
+    assert(sheet.bytes.len() == 12)
+    for i in 0..3 {
+        let at = i * 4
+        assert(sheet.bytes[at] == sheet.bytes[at + 1])
+        assert(sheet.bytes[at + 1] == sheet.bytes[at + 2])
+        assert(sheet.bytes[at + 3] == photo.pixels[at + 3])
+    }
+    assert(photo.pixels[0] == 1 && photo.pixels[1] == 51)
+}
+
+test "quality encodes opaque photos as three-channel JPEG" {
+    let options = PhotoAdjust { grayscale: true, quality: .Some(80), max_edge: .Some(8) }
+    let .Some(sheet) = sheet_photo(samples_test_solid(16, 8, 255), samples_test_placement(144.0, 72.0), options) else {
+        assert(false)
+        return
+    }
+    assert(sheet.jpeg)
+    assert(sheet.width == 8 && sheet.height == 4)
+    let caps = image.Caps { max_pixels: SAMPLES_MAX_PIXELS }
+    let .Ok(decoded) = (try image.decode(sheet.bytes, caps)) else {
+        assert(false)
+        return
+    }
+    assert(decoded.w == 8 && decoded.h == 4)
+}
+
+test "transparent photos stay lossless when quality is set" {
+    let photo = samples_test_photo([1, 2, 3, 4, 5, 6], 3, 2)
+    let options = PhotoAdjust { quality: .Some(80) }
+    let .Some(sheet) = sheet_photo(photo, samples_test_placement(144.0, 96.0), options) else {
+        assert(false)
+        return
+    }
+    assert(sheet.jpeg == false)
+    assert(sheet.bytes == photo.pixels)
+}
+
+test "sampling refuses bad options and buffers" {
+    let photo = samples_test_solid(4, 4, 255)
+    let placement = samples_test_placement(72.0, 72.0)
+    let short = image.Image { w: 4, h: 4, pixels: Vec.filled<u8>(60, 255) }
+    assert(sheet_photo(photo, placement, PhotoAdjust { quality: .Some(0) }) is .None)
+    assert(sheet_photo(photo, placement, PhotoAdjust { quality: .Some(101) }) is .None)
+    assert(sheet_photo(photo, placement, PhotoAdjust { dpi: .Some(0) }) is .None)
+    assert(sheet_photo(photo, placement, PhotoAdjust { max_edge: .Some(0) }) is .None)
+    assert(sheet_photo(photo, samples_test_placement(0.0, 72.0), PhotoAdjust {}) is .None)
+    assert(sheet_photo(short, placement, PhotoAdjust {}) is .None)
+}

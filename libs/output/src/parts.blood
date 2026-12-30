@@ -1,0 +1,64 @@
+namespace output
+
+/// Accepts one to max_parts non-empty parts whose total size is at most max_bytes.
+priv fn parts_within(parts: [Vec<u8>], max_parts: u64, max_bytes: u64) -> bool {
+    if parts.len() == 0 || parts.len() > max_parts { return false }
+    let remaining: u64 = max_bytes
+    for i in 0..parts.len() {
+        let size = parts[i].len()
+        if size == 0 || size > remaining { return false }
+        remaining -= size
+    }
+    true
+}
+
+/// Maps a zero-based index to its one-based part file.
+priv fn part_path(dir: str, index: u64) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, "part-${index + 1}.pdf")
+}
+
+/// Publish all parts as one new directory, or publish nothing.
+/// Returns "invalid_parts" for an empty part, no parts, more than 1024 parts or more than 512 MiB.
+/// Other failure codes match save.
+pub fn save_parts(path: str, ids: [std.sys.FileId], parts: [Vec<u8>])
+    -> Option<str> needs { std.sys.Fs, Publication, CancelGate } {
+    if Publication.cancelled() != 0 { return .Some("cancelled") }
+    if !parts_within(parts, 1024, 536870912) { return .Some("invalid_parts") }
+    let occupied = std.sys.Fs.exists(path) ?? return .Some("write_failed")
+    if occupied { return .Some(collision(path, ids)) }
+    let dir = staging(path) ?? return .Some("write_failed")
+    let attempted: u64 = 0
+    let published = false
+    defer {
+        if !published {
+            for i in 0..attempted {
+                std.sys.Fs.remove(part_path(dir, i)) ?? ()
+            }
+            std.sys.Fs.remove(dir) ?? ()
+        }
+    }
+    for i in 0..parts.len() {
+        if CancelGate.cancelled() { return .Some("cancelled") }
+        // Count the attempt first so cleanup includes a partially written file.
+        attempted = i + 1
+        if !write_part(part_path(dir, i), parts[i]) { return .Some("write_failed") }
+    }
+    let from = std.bytes.of_str(dir)
+    let dest = std.bytes.of_str(path)
+    if CancelGate.cancelled() { return .Some("cancelled") }
+    let code = Publication.publish(from.view_of(), dest.view_of())
+    if code == 1 { return .Some(collision(path, ids)) }
+    if code != 0 { return .Some("write_failed") }
+    published = true
+    .None
+}
+
+test "chapter publication requires complete parts within both limits" {
+    let parts: Vec<Vec<u8>> = [[1, 2], [3]]
+    assert(parts_within(parts.view_of(), 2, 3))
+    assert(!parts_within(parts.view_of(), 2, 2))
+    assert(!parts_within(parts.view_of(), 1, 3))
+    assert(!parts_within([], 2, 3))
+    parts.push([])
+    assert(!parts_within(parts.view_of(), 3, 3))
+}

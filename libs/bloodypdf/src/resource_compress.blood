@@ -1,0 +1,328 @@
+namespace bloodypdf
+
+/// Largest raw stream that is compressed.
+priv const COMPRESS_MAX_STREAM: u64 = 67108864
+
+/// Most raw stream bytes that one pass compresses.
+priv const COMPRESS_MAX_TOTAL: u64 = 268435456
+
+/// Most arena nodes that one pass may add to the parsed document.
+priv const COMPRESS_MAX_NODES: u64 = 8000000
+
+/// Compresses raw page contents and image streams without changing their decoded bytes.
+/// `doc` is the parsed form of `data`, and `contents` holds the page content object numbers.
+/// `edits` must be empty and sized for that file. Its new bodies always make objects smaller.
+/// Streams beyond the size limits stay raw, as does everything after the node limit.
+priv fn compress_resource_streams(
+    data: [u8],
+    mut doc: pdf.Doc,
+    contents: Set<u64>,
+    mut edits: PartEdits,
+) fails { pdf.Error } {
+    compress_streams_within(data, mut doc, contents, mut edits, COMPRESS_MAX_STREAM, COMPRESS_MAX_TOTAL)?
+}
+
+priv fn compress_streams_within(
+    data: [u8],
+    mut doc: pdf.Doc,
+    contents: Set<u64>,
+    mut edits: PartEdits,
+    max_stream: u64,
+    max_total: u64,
+) fails { pdf.Error } {
+    // Bodies are rebuilt from `data`, which would discard earlier edits.
+    if edits.replacements.len() > 0 || !edits.extra.is_empty() {
+        fail .Unsupported { what: "compressing streams of an edited part" }
+    }
+    let sizes = compress_object_sizes(data, edits.total)?
+    let max_nodes = arena_nodes(doc) + COMPRESS_MAX_NODES
+    let left = max_total
+    let next: u32 = 1
+    while next.to_u64() < edits.total && arena_nodes(doc) <= max_nodes {
+        let num = next.to_u64()
+        let id = pdf.get_obj(data, mut doc, next)?
+        next += 1
+        let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, id) else { continue }
+        let in_file = match (data_src) {
+            .Main => true,
+            _ => false,
+        }
+        if !in_file || data_len == 0 || data_len > max_stream || data_len > left {
+            continue
+        }
+        if data_start > data.len() || data_len > data.len() - data_start {
+            fail .InvalidStream { obj_num: num }
+        }
+        if !compress_is_eligible(data, mut doc, dict, data_len, contents.contains(num))? {
+            continue
+        }
+        left -= data_len
+        let body = compress_body(data, doc, dict, data[data_start..data_start + data_len])?
+        let .Some(old_size) = sizes.lookup(num) else { fail .ObjectNotFound { obj_num: num } }
+        if compress_object_size(num, body.len()) < old_size {
+            put_body(mut edits, num, move body)?
+        }
+    }
+}
+
+/// Maps each object number to its full size in the file.
+priv fn compress_object_sizes(data: [u8], total: u64) -> Map<u64, u64> fails { pdf.Error } {
+    let spans = read_part_spans(data, total)?
+    let sizes: Map<u64, u64> = Map.new()
+    for i in 0..spans.len() {
+        sizes.insert(spans[i].num, spans[i].end - spans[i].start)
+    }
+    return sizes
+}
+
+/// Size of an object once `append_part_body` has written it.
+priv fn compress_object_size(num: u64, body_len: u64) -> u64 {
+    let head = "$num 0 obj\n"
+    let tail = "\nendobj\n"
+    return head.len() + body_len + tail.len()
+}
+
+/// Accepts page contents and images whose data is local, unfiltered and of the declared length.
+/// Any filter or parameter entry counts, even a null or empty one.
+priv fn compress_is_eligible(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+    data_len: u64,
+    is_contents: bool,
+) -> bool fails { pdf.Error } {
+    let refused: Vec<str> = ["Filter", "DecodeParms", "F", "FFilter", "FDecodeParms"]
+    for i in 0..refused.len() {
+        if resource_entry(data, doc, dict, refused[i]).is_some() {
+            return false
+        }
+    }
+    if !is_contents {
+        let .Some(subtype) = resource_entry(data, doc, dict, "Subtype") else { return false }
+        if !is_name(data, doc, subtype, "Image") {
+            return false
+        }
+    }
+    let .Some(entry) = resource_entry(data, doc, dict, "Length") else { return false }
+    let resolved: Option<pdf.ObjId> = match (try pdf.resolve_obj(data, mut doc, entry)) {
+        .Ok(id) => .Some(id),
+        .Err(error) => null_if_missing(move error)?,
+    }
+    let .Some(length) = resolved else { return false }
+    let .Int(declared) = pdf.arena_get(doc.arena, length) else { return false }
+    return declared >= 0 && declared.to_u64() == data_len
+}
+
+/// Writes the compressed stream with a direct length and every other original entry.
+priv fn compress_body(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, raw: [u8]) -> Vec<u8> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else {
+        fail .Unsupported { what: "stream without a dictionary" }
+    }
+    let packed = std.compress.deflate.deflate_zlib(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Length ${packed.len()} /Filter /FlateDecode")
+    let length_key = std.bytes.of_str("Length")
+    let entries = doc.arena.entries()
+    for i in 0..len.to_u64() {
+        let at = start.to_u64() + i
+        if pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), entries[at].key, length_key.view_of()) {
+            continue
+        }
+        out.push_str(" ")
+        copy_key(mut out, data, doc, entries[at].key)?
+        out.push_str(" ")
+        // The stream dictionary itself is the first nesting level.
+        part_value_write(mut out, data, doc, entries[at].val, 1)?
+    }
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(packed.view_of())
+    out.push_str("\nendstream")
+    return out.into_vec()
+}
+
+priv fn compress_test_stream(entries: str, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Length ${payload.len()} $entries >>\nstream\n")
+    out.push_bytes(payload)
+    out.push_str("\nendstream")
+    return out.into_vec()
+}
+
+/// A compressible stream with 400 payload bytes.
+priv fn compress_test_plain(entries: str) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.filled(400, 0x41)
+    return compress_test_stream(entries, payload.view_of())
+}
+
+/// Binary data that imitates PDF structure, followed by a compressible run.
+priv fn compress_test_payload() -> Vec<u8> {
+    let run: Vec<u8> = Vec.filled(400, 0x42)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_byte(255)
+    out.push_str("\r\n/Filter /FlateDecode\nendobj\n")
+    out.push_bytes(run.view_of())
+    out.push_str("\n")
+    return out.into_vec()
+}
+
+/// Runs the pass with the given content object numbers.
+priv fn compress_test_edits(
+    data: [u8],
+    contents: Vec<u64>,
+    max_stream: u64,
+    max_total: u64,
+) -> PartEdits fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let edits = part_test_edits(doc.declared_size)
+    let numbers: Set<u64> = Set.new()
+    for i in 0..contents.len() {
+        let _ = numbers.insert(contents[i])
+    }
+    compress_streams_within(data, mut doc, numbers, mut edits, max_stream, max_total)?
+    return edits
+}
+
+/// Lists the replaced objects in number order.
+priv fn compress_test_changed(edits: PartEdits) -> str {
+    let changed: Vec<str> = []
+    for num in 1..edits.total {
+        if edits.replacements.contains(num) {
+            changed.push("$num")
+        }
+    }
+    return std.text.join(changed, " ")
+}
+
+/// Reports whether object 4, an image with these entries, is compressed.
+priv fn compress_test_image(entries: str) -> bool fails { pdf.Error } {
+    let data = unused_test_part("", [compress_test_plain("/Subtype /Image $entries")])?
+    let edits = compress_test_edits(data.view_of(), [], COMPRESS_MAX_STREAM, COMPRESS_MAX_TOTAL)?
+    return edits.replacements.contains(4)
+}
+
+/// Checks that stream `num` declares its exact length and decodes to `expected`.
+priv fn compress_test_decodes(data: [u8], num: u32, expected: [u8]) -> bool fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let id = pdf.get_obj(data, mut doc, num)?
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else { return false }
+    let .Some(length) = resource_entry(data, doc, dict, "Length") else { return false }
+    let .Int(declared) = pdf.arena_get(doc.arena, length) else { return false }
+    if declared < 0 || declared.to_u64() != data_len {
+        return false
+    }
+    let raw = data[data_start..data_start + data_len]
+    let decoded = pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, 4096)?
+    return part_test_same(decoded.view_of(), expected)
+}
+
+test "stream compression is lossless and shrinks the file" {
+    let payload = compress_test_payload()
+    let data = unused_test_part("/Contents 4 0 R", [
+        compress_test_stream("", payload.view_of()),
+        compress_test_stream("/Type /XObject /Subtype /Image /Width 1", payload.view_of()),
+    ])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let edits = part_test_edits(doc.declared_size)
+    let contents: Set<u64> = Set.new()
+    let _ = contents.insert(4)
+    compress_resource_streams(data.view_of(), mut doc, contents, mut edits)?
+    assert(compress_test_changed(edits) == "4 5")
+
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    assert(rebuilt.len() < data.len())
+    assert(compress_test_decodes(rebuilt.view_of(), 4, payload.view_of())?)
+    assert(compress_test_decodes(rebuilt.view_of(), 5, payload.view_of())?)
+}
+
+test "stream compression keeps other dictionary entries" {
+    let payload: Vec<u8> = Vec.filled(400, 0x41)
+    let entries = "/Subtype /Image /SMask 9 0 R /Decode [1 0] /Extra << /Filter /None /Length 7 >>"
+    let data = unused_test_part("", [compress_test_stream(entries, payload.view_of())])?
+    let edits = compress_test_edits(data.view_of(), [], COMPRESS_MAX_STREAM, COMPRESS_MAX_TOTAL)?
+    let packed = std.compress.deflate.deflate_zlib(payload)
+    let expected = compress_test_stream("/Filter /FlateDecode $entries", packed.view_of())
+    let same = false
+    if edits.replacements.get_view(4) is .Some(body) {
+        same = part_test_same(body.view_of(), expected.view_of())
+    }
+    assert(same)
+}
+
+test "stream compression writes indirect lengths directly" {
+    let payload: Vec<u8> = Vec.filled(400, 0x41)
+    let stream = std.bytes.Bytes.new()
+    stream.push_str("<< /Length 5 0 R >>\nstream\n")
+    stream.push_bytes(payload.view_of())
+    stream.push_str("\nendstream")
+    let data = unused_test_part("/Contents 4 0 R", [stream.into_vec(), std.bytes.of_str("400")])?
+    let edits = compress_test_edits(data.view_of(), [4], COMPRESS_MAX_STREAM, COMPRESS_MAX_TOTAL)?
+    assert(compress_test_changed(edits) == "4")
+    let rebuilt = assemble_part(data.view_of(), edits)?
+    assert(compress_test_decodes(rebuilt.view_of(), 4, payload.view_of())?)
+}
+
+test "stream compression leaves filtered and external streams alone" {
+    assert(compress_test_image("")?)
+    assert(!compress_test_image("/Filter /FlateDecode")?)
+    assert(!compress_test_image("/Filter /DCTDecode")?)
+    assert(!compress_test_image("/Filter [/ASCIIHexDecode]")?)
+    assert(!compress_test_image("/Filter []")?)
+    assert(!compress_test_image("/DecodeParms << /Predictor 12 >>")?)
+    assert(!compress_test_image("/F (image.raw)")?)
+}
+
+test "stream compression ignores other objects" {
+    let data = unused_test_part("/Contents 4 0 R", [
+        compress_test_plain("/Filter /ASCIIHexDecode"),
+        compress_test_plain(""),
+        compress_test_plain("/Subtype /Form"),
+        compress_test_plain("/Subtype (Image)"),
+        std.bytes.of_str("<< /Subtype /Image >>"),
+    ])?
+    let edits = compress_test_edits(data.view_of(), [4, 8], COMPRESS_MAX_STREAM, COMPRESS_MAX_TOTAL)?
+    assert(compress_test_changed(edits) == "")
+}
+
+test "stream compression skips empty streams and streams that would grow" {
+    let data = unused_test_part("/Contents [4 0 R 5 0 R]", [
+        std.bytes.of_str("<< /Length 0 >>\nstream\n\nendstream"),
+        std.bytes.of_str("<< /Length 3 >>\nstream\nabc\nendstream"),
+    ])?
+    let edits = compress_test_edits(data.view_of(), [4, 5], COMPRESS_MAX_STREAM, COMPRESS_MAX_TOTAL)?
+    assert(compress_test_changed(edits) == "")
+}
+
+test "stream compression respects its size limits" {
+    let small: Vec<u8> = Vec.filled(300, 0x41)
+    let data = unused_test_part("/Contents [4 0 R 5 0 R 6 0 R]", [
+        compress_test_plain(""),
+        compress_test_plain(""),
+        compress_test_stream("", small.view_of()),
+    ])?
+    assert(compress_test_changed(compress_test_edits(data.view_of(), [4, 5, 6], 400, 1100)?) == "4 5 6")
+    assert(compress_test_changed(compress_test_edits(data.view_of(), [4, 5, 6], 399, 1100)?) == "6")
+    // A later stream may still fit after a larger one was skipped.
+    assert(compress_test_changed(compress_test_edits(data.view_of(), [4, 5, 6], 400, 799)?) == "4 6")
+    assert(compress_test_changed(compress_test_edits(data.view_of(), [4, 5, 6], 400, 0)?) == "")
+}
+
+test "stream compression rejects edits that do not match" {
+    let data = unused_test_part("/Contents 4 0 R", [compress_test_plain("")])?
+    let doc = pdf.parse_doc(data.view_of())?
+    let contents: Set<u64> = Set.new()
+    let used = part_test_edits(doc.declared_size)
+    put_body(mut used, 3, std.bytes.of_str("null"))?
+    let used_result = match (try compress_resource_streams(data.view_of(), mut doc, contents, mut used)) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(used_result == "unsupported")
+
+    let wrong_size = part_test_edits(doc.declared_size + 1)
+    let size_result = match (try compress_resource_streams(data.view_of(), mut doc, contents, mut wrong_size)) {
+        .Ok(_) => "accepted",
+        .Err(error) => part_test_error(error),
+    }
+    assert(size_result == "xref")
+}

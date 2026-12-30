@@ -1,0 +1,405 @@
+namespace bloodypdf
+
+/// Lookups and object loads allowed while rebuilding one form.
+priv const FIELD_STEPS: u64 = 1000000
+
+/// Longest AcroForm entry written to a catalog.
+priv const FIELD_OUTPUT: u64 = 8388608
+
+/// Arena growth allowed beyond what the document already holds.
+priv const FIELD_NEW_NODES: u64 = 8000000
+priv const FIELD_NEW_POOL: u64 = 67108864
+
+/// Fields found so far with the work still allowed.
+priv struct FieldScan {
+    priv steps: u64,
+    priv max_nodes: u64,
+    priv max_pool: u64,
+    /// Widgets and parent fields already followed to their root.
+    priv visited: Set<u32>,
+    /// Object numbers of the root fields in page order, without duplicates.
+    priv roots: Vec<u32>,
+    /// Object number of the first Helv font found in a widget appearance.
+    priv helv: Option<u32>,
+    /// False once a widget cannot be listed through object references.
+    priv supported: bool,
+}
+
+/// A loaded value that is not null. `num` is set when it was a reference.
+@derive(Copy)
+priv struct FieldNode {
+    priv num: Option<u32>,
+    priv id: pdf.ObjId,
+}
+
+/// Appends an AcroForm entry that lists the root field of every widget.
+/// `data` must be writer output, where every object has generation zero.
+/// Returns false and leaves `catalog` unchanged when there are no widgets or
+/// when any widget or parent field is not an indirect object.
+/// Fails on cyclic parents, malformed annotations and exceeded limits.
+priv fn append_fields(
+    mut catalog: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+) -> bool fails { pdf.Error } {
+    return append_fields_within(mut catalog, data, mut doc, pages, FIELD_STEPS, FIELD_OUTPUT)?
+}
+
+priv fn append_fields_within(
+    mut catalog: std.bytes.Bytes,
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    steps: u64,
+    max_output: u64,
+) -> bool fails { pdf.Error } {
+    let scan = scan_form(data, mut doc, pages, steps)?
+    if !scan.supported || scan.roots.is_empty() {
+        return false
+    }
+    let style = FieldStyle { entries: std.bytes.Bytes.new(), has_fonts: false }
+    let entry = field_form_entry(scan, style, max_output)?
+    catalog.push_bytes(entry.view_of())
+    return true
+}
+
+priv fn scan_form(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo], steps: u64) -> FieldScan fails { pdf.Error } {
+    let scan = FieldScan {
+        steps: steps,
+        max_nodes: annotation_arena_nodes(doc) + FIELD_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + FIELD_NEW_POOL,
+        visited: Set.new(),
+        roots: [],
+        helv: .None,
+        supported: true,
+    }
+    for i in 0..pages.len() {
+        field_scan_page(data, mut doc, mut scan, i + 1, pages[i].obj_num)?
+    }
+    return scan
+}
+
+/// Writes the complete entry, so a failure cannot leave a partial one behind.
+priv fn field_form_entry(scan: FieldScan, style: FieldStyle, max_output: u64) -> std.bytes.Bytes fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(" /AcroForm << /Fields [")
+    for i in 0..scan.roots.len() {
+        out.push_str(" ")
+        out.push_u64(scan.roots[i].to_u64())
+        out.push_str(" 0 R")
+        field_check_output(out, max_output)?
+    }
+    out.push_str(" ]")
+    out.push_bytes(style.entries.view_of())
+    if !style.has_fonts && scan.helv is .Some(font) {
+        // Fields without their own DA inherit this one. Size zero means automatic.
+        out.push_str(" /DR << /Font << /Helv ")
+        out.push_u64(font.to_u64())
+        out.push_str(" 0 R >> >> /DA (/Helv 0 Tf 0 g)")
+    }
+    out.push_str(" >>")
+    field_check_output(out, max_output)?
+    return out
+}
+
+priv fn field_check_output(out: std.bytes.Bytes, max_output: u64) fails { pdf.Error } {
+    if out.len() > max_output {
+        fail .LimitExceeded { what: "form field output" }
+    }
+}
+
+priv fn field_scan_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    number: u64,
+    obj_num: u32,
+) fails { pdf.Error } {
+    field_spend(doc, mut scan, 1)?
+    let page = pdf.get_obj(data, mut doc, obj_num)?
+    let .Some(annots) = field_child(data, mut doc, mut scan, page, "Annots")? else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, annots.id) else {
+        fail .InvalidPageTree { msg: "Annots on page $number is not an array" }
+    }
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let loaded = field_load(data, mut doc, mut scan, item)?
+        if loaded is .Some(annotation) {
+            if !is_dict(doc, annotation.id) {
+                fail .InvalidPageTree { msg: "an annotation on page $number is not a dictionary" }
+            }
+            field_scan_annotation(data, mut doc, mut scan, annotation)?
+        }
+    }
+}
+
+priv fn field_scan_annotation(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    annotation: FieldNode,
+) fails { pdf.Error } {
+    let .Some(subtype) = field_child(data, mut doc, mut scan, annotation.id, "Subtype")? else { return }
+    if !is_name(data, doc, subtype.id, "Widget") {
+        return
+    }
+    let .Some(num) = annotation.num else {
+        scan.supported = false
+        return
+    }
+    field_add_root(data, mut doc, mut scan, num, annotation.id)?
+    if scan.helv.is_none() {
+        scan.helv = field_find_helv(data, mut doc, mut scan, annotation.id)?
+    }
+}
+
+/// Follows Parent entries up from a widget and records a root not seen before.
+priv fn field_add_root(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    widget_num: u32,
+    widget: pdf.ObjId,
+) fails { pdf.Error } {
+    let path: Vec<u32> = []
+    let num = widget_num
+    let node = widget
+    for _ in 0..MAX_FIELD_DEPTH {
+        if !scan.visited.insert(num) {
+            if path.contains(num) {
+                fail .CycleDetected { obj_num: num.to_u64() }
+            }
+            // An earlier widget already recorded the root of this field.
+            return
+        }
+        path.push(num)
+        let .Some(parent) = field_child(data, mut doc, mut scan, node, "Parent")? else {
+            scan.roots.push(num)
+            return
+        }
+        let .Some(parent_num) = parent.num else {
+            scan.supported = false
+            return
+        }
+        if !is_dict(doc, parent.id) {
+            scan.supported = false
+            return
+        }
+        num = parent_num
+        node = parent.id
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Finds an indirect Helv font in the resources of the normal appearance.
+/// Appearances split into states, such as those of check boxes, are not searched.
+priv fn field_find_helv(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    widget: pdf.ObjId,
+) -> Option<u32> fails { pdf.Error } {
+    let .Some(appearance) = field_child(data, mut doc, mut scan, widget, "AP")? else { return .None }
+    let .Some(normal) = field_child(data, mut doc, mut scan, appearance.id, "N")? else { return .None }
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, normal.id) else { return .None }
+    let .Some(resources) = field_child(data, mut doc, mut scan, dict, "Resources")? else { return .None }
+    let .Some(fonts) = field_child(data, mut doc, mut scan, resources.id, "Font")? else { return .None }
+    let .Some(helv) = field_child(data, mut doc, mut scan, fonts.id, "Helv")? else { return .None }
+    if !is_dict(doc, helv.id) {
+        return .None
+    }
+    return helv.num
+}
+
+/// Loads the value of `key` and keeps the object number it was reached through.
+/// Null values and references to missing objects are absent.
+priv fn field_child(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    owner: pdf.ObjId,
+    key: str,
+) -> Option<FieldNode> fails { pdf.Error } {
+    let entries: u64 = match (pdf.arena_get(doc.arena, owner)) {
+        .Dict { len, .. } => len.to_u64(),
+        _ => 0,
+    }
+    // The search is linear, so oversized dictionaries cost more.
+    field_spend(doc, mut scan, 1 + entries / 32)?
+    if entries == 0 {
+        return .None
+    }
+    let name = std.bytes.of_str(key)
+    let found = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), owner, name.view_of())
+    let .Some(value) = found else { return .None }
+    return field_load(data, mut doc, mut scan, value)?
+}
+
+priv fn field_load(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut scan: FieldScan,
+    value: pdf.ObjId,
+) -> Option<FieldNode> fails { pdf.Error } {
+    let obj_num: Option<u32> = match (pdf.arena_get(doc.arena, value)) {
+        .Ref { num, .. } => .Some(num),
+        _ => .None,
+    }
+    let target: Option<pdf.ObjId> = .Some(value)
+    if obj_num is .Some(num) {
+        field_spend(doc, mut scan, 1)?
+        target = match (try pdf.get_obj(data, mut doc, num)) {
+            .Ok(id) => .Some(id),
+            .Err(error) => null_if_missing(move error)?,
+        }
+    }
+    let .Some(id) = drop_null(doc, target) else { return .None }
+    return .Some(FieldNode { num: obj_num, id: id })
+}
+
+/// Charges `cost` steps. The arena caps also bound repeated parsing of large objects.
+priv fn field_spend(doc: pdf.Doc, mut scan: FieldScan, cost: u64) fails { pdf.Error } {
+    let pool = pdf.arena_mark(doc.arena).pool
+    if cost > scan.steps || annotation_arena_nodes(doc) > scan.max_nodes || pool > scan.max_pool {
+        fail .LimitExceeded { what: "form field work" }
+    }
+    scan.steps -= cost
+}
+
+/// Returns the appended entry, or "none" when nothing was appended.
+priv fn field_entry_text(data: [u8], steps: u64, max_output: u64) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let catalog = std.bytes.Bytes.new()
+    let appended = append_fields_within(mut catalog, data, mut doc, pages.view_of(), steps, max_output)?
+    if !appended {
+        return if catalog.is_empty() { "none" } else { "changed catalog" }
+    }
+    return match (try catalog.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => "invalid text",
+    }
+}
+
+priv fn field_outcome_within(bytes: Vec<u8>, steps: u64, max_output: u64) -> str {
+    return match (try field_entry_text(bytes.view_of(), steps, max_output)) {
+        .Ok(text) => text,
+        .Err(error) => match (error) {
+            .CycleDetected { .. } => "cycle",
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageTree { .. } => "malformed",
+            _ => "other",
+        },
+    }
+}
+
+priv fn field_outcome(page: str, extras: Vec<str>) -> str {
+    return field_outcome_within(annotation_sample_pdf([page.clone()], extras), FIELD_STEPS, FIELD_OUTPUT)
+}
+
+/// Builds a widget below `length - 1` parent fields, starting at object 4.
+priv fn field_chain(length: u64) -> Vec<str> {
+    let extras: Vec<str> = []
+    for i in 1..length {
+        extras.push("<< /Subtype /Widget /Parent ${i + 4} 0 R >>")
+    }
+    extras.push("<< /Subtype /Widget /T (root) >>")
+    return extras
+}
+
+test "part fields append to an existing catalog" {
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R]"], ["<< /Subtype /Widget /FT /Tx /T (a) >>"])
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let pages = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let catalog = std.bytes.Bytes.new()
+    catalog.push_str("<< /Type /Catalog")
+    assert(append_fields(mut catalog, bytes.view_of(), mut doc, pages.view_of())?)
+    assert(catalog.to_str()? == "<< /Type /Catalog /AcroForm << /Fields [ 4 0 R ] >>")
+}
+
+test "part fields are absent without widgets" {
+    assert(field_outcome("", []) == "none")
+    assert(field_outcome("/Annots []", []) == "none")
+    assert(field_outcome("/Annots [null 99 0 R << /Subtype /Link >> << /T (a) >>]", []) == "none")
+}
+
+test "part fields list each root once in page order" {
+    let pages: Vec<str> = ["/Annots [5 0 R 6 0 R]", "/Annots 9 0 R"]
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+        "<< /Subtype /Widget /FT /Tx /T (single) >>",
+        "<< /T (inner) /Parent 8 0 R /Kids [5 0 R 10 0 R] >>",
+        "<< /T (outer) /FT /Tx /Kids [7 0 R] >>",
+        "[10 0 R 6 0 R]",
+        "<< /Subtype /Widget /Parent 7 0 R >>",
+    ]
+    let text = field_outcome_within(annotation_sample_pdf(pages, extras), FIELD_STEPS, FIELD_OUTPUT)
+    assert(text == " /AcroForm << /Fields [ 8 0 R 6 0 R ] >>")
+}
+
+test "part fields treat a missing parent as absent" {
+    let extras: Vec<str> = ["<< /Subtype /Widget /Parent 99 0 R >>", "<< /Subtype /Widget /Parent null >>"]
+    assert(field_outcome("/Annots [4 0 R 5 0 R]", extras) == " /AcroForm << /Fields [ 4 0 R 5 0 R ] >>")
+}
+
+test "part fields refuse direct widgets and unusable parents" {
+    let widget: Vec<str> = ["<< /Subtype /Widget /T (a) >>"]
+    assert(field_outcome("/Annots [4 0 R << /Subtype /Widget /T (b) >>]", widget) == "none")
+    let direct_parent: Vec<str> = ["<< /Subtype /Widget /Parent << /T (a) >> >>"]
+    assert(field_outcome("/Annots [4 0 R]", direct_parent) == "none")
+    let odd_parent: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "7"]
+    assert(field_outcome("/Annots [4 0 R]", odd_parent) == "none")
+}
+
+test "part fields recover an indirect Helv font" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /T (a) /DA (/Helv 12 Tf 0 g) /AP << /N 5 0 R >> >>",
+        "<< /Length 0 /Resources << /Font << /Helv 6 0 R >> >> >>\nstream\n\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    let expected = " /AcroForm << /Fields [ 4 0 R ] /DR << /Font << /Helv 6 0 R >> >> /DA (/Helv 0 Tf 0 g) >>"
+    assert(field_outcome("/Annots [4 0 R]", extras) == expected)
+}
+
+test "part fields omit fonts that cannot be referenced" {
+    let expected = " /AcroForm << /Fields [ 4 0 R ] >>"
+    let direct_font: Vec<str> = [
+        "<< /Subtype /Widget /T (a) /AP << /N 5 0 R >> >>",
+        "<< /Length 0 /Resources << /Font << /Helv << /Type /Font >> >> >> >>\nstream\n\nendstream",
+    ]
+    assert(field_outcome("/Annots [4 0 R]", direct_font) == expected)
+    let dangling_font: Vec<str> = [
+        "<< /Subtype /Widget /T (a) /AP << /N 5 0 R >> >>",
+        "<< /Length 0 /Resources << /Font << /Helv 99 0 R >> >> >>\nstream\n\nendstream",
+    ]
+    assert(field_outcome("/Annots [4 0 R]", dangling_font) == expected)
+    let states: Vec<str> = ["<< /Subtype /Widget /T (a) /AP << /N << /Off null >> >> >>"]
+    assert(field_outcome("/Annots [4 0 R]", states) == expected)
+}
+
+test "part fields reject cyclic parents" {
+    assert(field_outcome("/Annots [4 0 R]", ["<< /Subtype /Widget /Parent 4 0 R >>"]) == "cycle")
+    let pair: Vec<str> = ["<< /Subtype /Widget /Parent 5 0 R >>", "<< /T (b) /Parent 4 0 R >>"]
+    assert(field_outcome("/Annots [4 0 R]", pair) == "cycle")
+}
+
+test "part fields bound the parent chain" {
+    assert(field_outcome("/Annots [4 0 R]", field_chain(64)) == " /AcroForm << /Fields [ 67 0 R ] >>")
+    assert(field_outcome("/Annots [4 0 R]", field_chain(65)) == "depth")
+}
+
+test "part fields reject malformed annotations" {
+    assert(field_outcome("/Annots 7", []) == "malformed")
+    assert(field_outcome("/Annots [7]", []) == "malformed")
+}
+
+test "part fields bound work and output" {
+    let bytes = annotation_sample_pdf(["/Annots [4 0 R]"], ["<< /Subtype /Widget /T (a) >>"])
+    let expected = " /AcroForm << /Fields [ 4 0 R ] >>"
+    assert(field_outcome_within(bytes, 2, FIELD_OUTPUT) == "limit")
+    assert(field_outcome_within(bytes, FIELD_STEPS, expected.len()) == expected)
+    assert(field_outcome_within(bytes, FIELD_STEPS, expected.len() - 1) == "limit")
+}

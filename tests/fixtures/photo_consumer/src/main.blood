@@ -1,0 +1,213 @@
+namespace photo_consumer
+
+// Exit codes match the command-line reference.
+priv const LIMIT_MISSED: u8 = 2
+priv const INVALID_INPUT: u8 = 3
+priv const OUTPUT_ERROR: u8 = 4
+
+priv struct Input {
+    path: str
+    pages: Option<str>
+}
+
+priv struct Request {
+    output: str
+    inputs: Vec<Input>
+    target: Option<u64>
+    photos: bloodypdf.PhotoSettings
+}
+
+/// Applies the photo switch at `at` and returns how many values it took.
+priv fn read_photo_switch(mut flags: bloodypdf.PhotoFlags, args: [str], at: u64) -> Option<u64> {
+    let count = bloodypdf.photo_flag_arity(args[at]) ?? return .None
+    if at + count >= args.len() { return .None }
+    let value = if count == 0 { "" } else { args[at + 1].clone() }
+    if !bloodypdf.set_photo_flag(mut flags, args[at], value) { return .None }
+    .Some(count)
+}
+
+/// Expects OUTPUT, then inputs. Each `--pages LIST` applies only to the next input.
+/// Photo switches may appear anywhere after OUTPUT and apply to every photo.
+priv fn parse(args: [str]) -> Option<Request> {
+    if args.len() < 2 || args[0].is_empty() || args[0].starts_with("--") { return .None }
+    let inputs: Vec<Input> = Vec.new()
+    let target: Option<u64> = .None
+    let pages: Option<str> = .None
+    let flags = bloodypdf.PhotoFlags {}
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pages" {
+            if pages is .Some(_) || i + 1 >= args.len() { return .None }
+            i += 1
+            if args[i].is_empty() || args[i].starts_with("--") { return .None }
+            pages = .Some(args[i].clone())
+        } else if args[i] == "--target" {
+            if target is .Some(_) || i + 1 >= args.len() { return .None }
+            i += 1
+            let limit = bloodypdf.parse_limit(args[i]) ?? return .None
+            target = .Some(limit)
+        } else if args[i].starts_with("--") {
+            let count = read_photo_switch(mut flags, args, i) ?? return .None
+            i += count
+        } else {
+            if args[i].is_empty() { return .None }
+            inputs.push(Input { path: args[i].clone(), pages: pages.clone() })
+            pages = .None
+        }
+        i += 1
+    }
+    if inputs.is_empty() || pages is .Some(_) { return .None }
+    .Some(Request { output: args[0].clone(), inputs: inputs, target: target, photos: flags.settings })
+}
+
+priv fn load(input: Input, mut budget: photocodec.Budget) -> Option<bloodypdf.Source> needs { std.sys.Fs, photocodec.PhotoDecoder } {
+    let fd = std.sys.Fs.open(input.path, .ReadNonBlock) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, budget.remaining) ?? return .None
+    let .Ready { bytes, converted_photo } = photocodec.normalize(mut budget, raw.into_vec()) else { return .None }
+    .Some(bloodypdf.Source { name: input.path.clone(), bytes, converted_photo, selection: input.pages.clone() })
+}
+
+/// Writes to a new name only, then prints the byte count.
+priv fn save(path: str, bytes: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open(path, .CreateNew) ?? return OUTPUT_ERROR
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close(move fd) ?? return OUTPUT_ERROR
+    if !ok { return OUTPUT_ERROR }
+    let size = bytes.len()
+    std.sys.Stdio.write_out(std.bytes.of_str("$size")) ?? return OUTPUT_ERROR
+    0
+}
+
+priv fn run(request: Request) -> u8 needs { std.sys.Fs, std.sys.Stdio, photocodec.PhotoDecoder } {
+    let sources: Vec<bloodypdf.Source> = Vec.new()
+    let budget = photocodec.new_budget()
+    for i in 0..request.inputs.len() {
+        let source = load(request.inputs[i], mut budget) ?? return INVALID_INPUT
+        sources.push(source)
+    }
+    let result = bloodypdf.prepare(bloodypdf.Job {
+        sources: sources,
+        limit_bytes: request.target,
+        photos: request.photos.clone(),
+    })
+    match result {
+        .Ready { bytes, warnings, .. } => {
+            let status = save(request.output, bytes)
+            if status != 0 { return status }
+            report(warnings)
+        }
+        .LimitMissed { .. } => LIMIT_MISSED
+        .InvalidInput { .. } => INVALID_INPUT
+    }
+}
+
+/// Prints each shared warning unchanged on its own standard error line.
+priv fn report(warnings: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    for i in 0..warnings.len() {
+        std.sys.Stdio.eprintln(warnings[i])
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+    let request = parse(args) ?? return INVALID_INPUT
+    provide { photocodec.PhotoDecoder } { run(request) }
+}
+
+test "pages apply to the next input only" {
+    let parsed = parse(["out.pdf", "a.heic", "--pages", "2,1", "b.pdf", "c.webp", "--target", "2MB"])
+    let .Some(request) = parsed else {
+        assert(false)
+        return
+    }
+    assert(request.output == "out.pdf")
+    assert(request.target == .Some(2000000))
+    assert(request.inputs.len() == 3)
+    assert(request.inputs[0].path == "a.heic")
+    assert(request.inputs[0].pages is .None)
+    assert(request.inputs[1].path == "b.pdf")
+    assert(request.inputs[1].pages == .Some("2,1"))
+    assert(request.inputs[2].path == "c.webp")
+    assert(request.inputs[2].pages is .None)
+}
+
+test "photo switches mix with inputs, pages and target" {
+    let parsed = parse([
+        "out.pdf", "--paper", "120x120mm", "a.heic", "--pages", "2", "--grayscale", "b.pdf",
+        "--dpi", "150", "--target", "2MB", "c.webp", "--rotate", "90", "--per-sheet", "2", "--preset", "lossless",
+    ])
+    let .Some(request) = parsed else {
+        assert(false)
+        return
+    }
+    assert(request.target == .Some(2000000))
+    assert(request.inputs.len() == 3)
+    assert(request.inputs[0].path == "a.heic")
+    assert(request.inputs[0].pages is .None)
+    assert(request.inputs[1].path == "b.pdf")
+    assert(request.inputs[1].pages == .Some("2"))
+    assert(request.inputs[2].path == "c.webp")
+    assert(request.inputs[2].pages is .None)
+    assert(request.photos.layout is .Some(_))
+    assert(request.photos.per_sheet == 2)
+    assert(request.photos.dpi == .Some(150))
+    assert(request.photos.turns == 1)
+    assert(request.photos.grayscale)
+    assert(request.photos.preset is .Lossless)
+}
+
+test "the lossy preset reaches the shared settings" {
+    let .Some(request) = parse(["out.pdf", "a.jpg", "--preset", "lossy"]) else {
+        assert(false)
+        return
+    }
+    assert(request.photos.preset is .Lossy)
+    assert(request.inputs.len() == 1)
+    assert(parse(["out.pdf", "a.jpg", "--preset", "lossy", "--preset", "lossy"]) is .None)
+}
+
+test "no photo switches keeps the default settings" {
+    let .Some(request) = parse(["out.pdf", "a.jpg"]) else {
+        assert(false)
+        return
+    }
+    assert(request.photos.layout is .None)
+    assert(request.photos.dpi is .None)
+    assert(!request.photos.grayscale)
+    assert(!(request.photos.preset is .Lossy))
+}
+
+test "repeated and malformed photo switches are refused" {
+    assert(parse(["out.pdf", "a.jpg", "--dpi", "150", "--dpi", "150"]) is .None)
+    assert(parse(["out.pdf", "--grayscale", "a.jpg", "--grayscale"]) is .None)
+    assert(parse(["out.pdf", "a.jpg", "--dpi"]) is .None)
+    assert(parse(["out.pdf", "a.jpg", "--dpi", "0"]) is .None)
+    assert(parse(["out.pdf", "a.jpg", "--paper", ""]) is .None)
+    assert(parse(["out.pdf", "a.jpg", "--paper", "--grayscale"]) is .None)
+    assert(parse(["out.pdf", "a.jpg", "--fit", "cover"]) is .None)
+    assert(parse(["out.pdf", "a.jpg", "--crop", "0,0,10"]) is .None)
+    assert(parse(["out.pdf", "--grayscale"]) is .None)
+    assert(parse(["--grayscale", "out.pdf", "a.jpg"]) is .None)
+}
+
+test "missing and malformed arguments are refused" {
+    assert(parse([]) is .None)
+    assert(parse(["out.pdf"]) is .None)
+    assert(parse(["--target", "2MB", "a.heic"]) is .None)
+    assert(parse(["out.pdf", "--target", "2MB"]) is .None)
+    assert(parse(["out.pdf", "a.pdf", "--pages", "2"]) is .None)
+    assert(parse(["out.pdf", "a.pdf", "--target"]) is .None)
+    assert(parse(["out.pdf", "a.pdf", "--unknown"]) is .None)
+    assert(bloodypdf.parse_limit("0MB") is .None)
+    assert(bloodypdf.parse_limit("MB") is .None)
+    assert(bloodypdf.parse_limit("2") is .None)
+    assert(bloodypdf.parse_limit("18446744073709551615KB") is .None)
+}

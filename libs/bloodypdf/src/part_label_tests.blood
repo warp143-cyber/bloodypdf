@@ -1,0 +1,44 @@
+namespace bloodypdf
+
+test "part labels keep literal spaces in prefixes" {
+    assert(label_test_nums("0 << /P ( A  B ) >>", 1, 3) == " /PageLabels << /Nums [ 0 << /P <FEFF002000410020002000420020> >> ] >>")
+    assert(label_test_nums("0 << /P ( ) /S /D >>", 1, 3) == " /PageLabels << /Nums [ 0 << /P <FEFF0020> /S /D /St 1 >> ] >>")
+}
+
+test "part labels keep surrogate pairs in prefixes" {
+    let found = label_test_nums("0 << /P <FEFFD83DDE00> /S /D >>", 2, 3)
+    assert(found == " /PageLabels << /Nums [ 0 << /P <FEFFD83DDE00> /S /D /St 2 >> ] >>")
+}
+
+test "part labels number pages before the first run of a mixed nested tree" {
+    // The inner node holds a direct leaf followed by an indirect leaf.
+    let extra: Vec<str> = [
+        "<< /Kids [7 0 R] >>",
+        "<< /Limits [1 2] /Kids [<< /Limits [1 1] /Nums [1 << /S /r >>] >> 8 0 R] >>",
+        "<< /Limits [2 2] /Nums [2 << /S /A >>] >>",
+    ]
+    let found = label_test_summary("/PageLabels 6 0 R", extra, 1, 3)
+    assert(found == " /PageLabels << /Nums [ 0 << /S /D /St 1 >> 1 << /S /r /St 1 >> 2 << /S /A /St 1 >> ] >>")
+}
+
+test "part labels split where one child ends and the next begins" {
+    let extra: Vec<str> = [
+        "<< /Kids [7 0 R 8 0 R] >>",
+        "<< /Limits [0 1] /Nums [0 << /S /r >> 1 << /S /D /St 5 >>] >>",
+        "<< /Limits [2 2] /Nums [2 << /S /A >>] >>",
+    ]
+    let tree = "/PageLabels 6 0 R"
+    assert(label_test_summary(tree, extra, 1, 1) == " /PageLabels << /Nums [ 0 << /S /r /St 1 >> ] >>")
+    assert(label_test_summary(tree, extra, 2, 2) == " /PageLabels << /Nums [ 0 << /S /D /St 5 >> ] >>")
+    assert(label_test_summary(tree, extra, 2, 3) == " /PageLabels << /Nums [ 0 << /S /D /St 5 >> 1 << /S /A /St 1 >> ] >>")
+    assert(label_test_summary(tree, extra, 3, 3) == " /PageLabels << /Nums [ 0 << /S /A /St 1 >> ] >>")
+}
+
+test "part labels skip trees whose children share a boundary key" {
+    let extra: Vec<str> = [
+        "<< /Kids [7 0 R 8 0 R] >>",
+        "<< /Limits [0 1] /Nums [0 << /S /r >> 1 << /S /D >>] >>",
+        "<< /Limits [1 1] /Nums [1 << /S /A >>] >>",
+    ]
+    assert(label_test_summary("/PageLabels 6 0 R", extra, 1, 3) == "none")
+}

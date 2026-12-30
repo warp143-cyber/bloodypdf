@@ -1,0 +1,68 @@
+namespace bloodypdf
+
+test "job defaults preserve originals without a target" {
+    let job = Job { sources: Vec.new() }
+    assert job.streams is .Keep
+    assert job.quality_floor == 55
+    assert job.max_edge is .None
+    assert job.limit_bytes is .None
+}
+
+test "empty jobs refuse without returning bytes" {
+    let result = prepare(Job { sources: Vec.new() })
+    assert result is .InvalidInput { .. }
+}
+
+test "extension matching respects UTF8 and uppercase PDFs" {
+    assert is_pdf_name("帳單.PDF")
+    assert !is_pdf_name("日本")
+    assert !is_pdf_name("中文X")
+}
+
+test "page selections reject zero reversed empty and partially missing ranges" {
+    let specs: Vec<str> = ["0", "2-1", "", "1,3", "1-3", "1,,2"]
+    for i in 0..specs.len() {
+        assert (try pdf.parse_page_spec(specs[i], 2)) is .Err(_)
+    }
+}
+
+/// Page count of a two-up job with one photo per flag, or .None when refused.
+/// A true flag marks that run as `single_sheet`.
+priv fn job_test_two_up_pages(flags: [bool]) -> Option<u64> {
+    let sources: Vec<Source> = Vec.new()
+    let runs: Vec<SourceRun> = Vec.new()
+    for i in 0..flags.len() {
+        sources.push(Source { name: "photo.jpg", bytes: sample_jpeg(16, 8) })
+        runs.push(SourceRun { source: i, selection: .None, single_sheet: flags[i] })
+    }
+    let result = prepare_photos(sources.view_of(), runs.view_of(), .None, 55, .None, PhotoSettings { per_sheet: 2 })
+    let .Ready { page_count, .. } = result else { return .None }
+    .Some(page_count)
+}
+
+test "two unmarked photos share a sheet without a standalone photo" {
+    assert job_test_two_up_pages([false, false]) == .Some(1)
+}
+
+test "standalone photo first keeps the next photo off its sheet" {
+    assert job_test_two_up_pages([true, false]) == .Some(2)
+}
+
+test "standalone photo second never joins the previous photo" {
+    assert job_test_two_up_pages([false, true]) == .Some(2)
+}
+
+test "each standalone photo in a row gets its own sheet" {
+    assert job_test_two_up_pages([true, true]) == .Some(2)
+}
+
+test "standalone photo between unmarked photos makes three sheets" {
+    assert job_test_two_up_pages([false, true, false]) == .Some(3)
+}
+
+test "pairing resumes after a standalone photo" {
+    // Sheets: one photo, the standalone photo, then a pair.
+    assert job_test_two_up_pages([false, true, false, false]) == .Some(3)
+    // Sheets: a pair, the standalone photo, then a pair.
+    assert job_test_two_up_pages([false, false, true, false, false]) == .Some(3)
+}

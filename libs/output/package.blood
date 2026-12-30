@@ -1,0 +1,8 @@
+Package {
+    name: "output"
+    caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["bp_publish", "bp_watch_cancel", "bp_cancelled", "bp_stream_fd", "bp_begin_notice"]
+        common: Link { c_sources: ["publish.c"] }
+    }
+}
