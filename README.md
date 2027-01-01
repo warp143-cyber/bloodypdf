@@ -2,6 +2,8 @@
 
 # BloodyPDF
 
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
+
 **A bloody good PDF toolkit.** Built with [Blood](https://github.com/anomalyco/blood) by [warp143](https://github.com/warp143-cyber).
 
 Fill a PDF, check your answers and save a numbered copy offline. You can also combine photos and selected pages into one file that fits an upload limit. BloodyPDF keeps the originals intact.
