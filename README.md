@@ -6,7 +6,7 @@
 
 Combine photos and selected PDF pages into one file that fits an upload limit. BloodyPDF works offline, keeps the originals intact and checks the size of the finished PDF.
 
-**v0.3.0 · Source only.** [Build with Blood 0.0.28](docs/10-getting-started.md#build-from-source). You can build the CLI on its own. [Prebuilt downloads](ROADMAP.md#planned-downloads) are planned separately.
+**v0.3.1 · Source release.** [Build with Blood 0.0.28](docs/10-getting-started.md#build-from-source). You can build the CLI on its own. [Prebuilt downloads](ROADMAP.md#planned-downloads) are planned separately.
 
 ## Five pages under 2 MB
 
@@ -36,6 +36,17 @@ BloodyPDF adjusts the photos and measures the entire PDF. If it cannot fit, the 
 - The [command-line tool](docs/40-cli-reference.md) suits scripts.
 - The separate [reader](docs/40-cli-reference.md#build-the-reader) extracts text, tables and images and searches PDFs.
 - The [Blood library](docs/50-library-reference.md) adds the same document rules to [Blood](https://github.com/anomalyco/blood) applications.
+
+## Release progress
+
+| Version | Focus | Status |
+|---|---|---|
+| [v0.3.0](CHANGELOG.md#v030) | Prepare, arrange and read PDFs offline | Released |
+| v0.4 | Fill forms, number pages and sign copies | In verification |
+| v0.5 | Print HTML and CSS as PDF | In verification |
+| v0.6 | Connect other apps and distribute prebuilt tools | Planned |
+
+See the [roadmap through v1.0](ROADMAP.md#release-plan) for compression research, offline OCR and later milestones.
 
 ## Follow or contribute
 

@@ -1,6 +1,6 @@
 # Blood library reference
 
-This page describes the v0.3.0 library for Blood 0.0.28. Names, fields and behavior may still change.
+This page describes the v0.3.1 library for Blood 0.0.28. Names, fields and behavior may still change.
 
 ## Who should use it?
 

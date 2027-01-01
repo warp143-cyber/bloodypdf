@@ -96,7 +96,7 @@ priv fn row_groups(items: [Word], members: [u64]) -> Vec<Vec<u64>> {
     for i in 0..count {
         let place = keys[i] % count
         // Comparing with the topmost word prevents drift into the next row.
-        if places.len() > 0 && !shares_row(items[members[places[0]]].bounds, items[members[place]].bounds) {
+        if places.len() > 0 && !shares_row(items[members[places[0]]], items[members[place]]) {
             rows.push(left_to_right(items, members, places.view_of()))
             places.clear()
         }
@@ -135,11 +135,19 @@ priv fn bounded_place(coordinate: i64) -> i64 {
     return table_max(0 - limit, table_min(coordinate, limit))
 }
 
-/// Vertical overlap must cover half of the shorter word.
-priv fn shares_row(a: Rect, b: Rect) -> bool {
+/// Vertical overlap must cover half of the shorter word. A form blank
+/// can sit just below its label, without any overlapping ink.
+priv fn shares_row(anchor: Word, next: Word) -> bool {
+    let a = anchor.bounds
+    let b = next.bounds
     let overlap = table_min(a.bottom, b.bottom) - table_max(a.top, b.top)
     let shorter = table_min(a.bottom - a.top, b.bottom - b.top)
-    return overlap >= 0 && overlap * 2 >= shorter
+    if overlap >= 0 && overlap * 2 >= shorter { return true }
+    if anchor.line != next.line || (b.top - a.bottom) * 2 > a.bottom - a.top { return false }
+    for scalar in next.text.chars() {
+        if scalar != 95 { return false }
+    }
+    return !next.text.is_empty()
 }
 
 test "the same look gives the same text whatever the stored order" {

@@ -157,7 +157,10 @@ priv fn separate_fields(move bytes: Vec<u8>, mut warnings: Vec<str>) -> Vec<u8> 
     let doc = pdf.parse_doc(data)?
     let pages = pdf.collect_pages_strict(data, mut doc)?
     let fields = scan_form(data, mut doc, pages.view_of(), FIELD_STEPS)?
-    if !fields.supported || fields.roots.is_empty() { return bytes }
+    if !fields.supported {
+        fail .Unsupported { what: "cannot preserve fields across form sources" }
+    }
+    if fields.roots.is_empty() { return bytes }
     let edits = PartEdits { total: doc.declared_size, replacements: Map.new(), extra: [] }
     let changes = rename_fields(data, mut doc, fields.roots.view_of(), mut edits)?
     if changes == 0 { return bytes }
@@ -176,6 +179,9 @@ priv fn merge_fields(
     mut warnings: Vec<str>,
 ) fails { pdf.Error } {
     let fields = scan_form(data, mut doc, pages, FIELD_STEPS)?
+    if !fields.supported && !fields.roots.is_empty() {
+        fail .Unsupported { what: "unsupported widget alongside editable fields" }
+    }
     if !fields.supported || fields.roots.is_empty() { return }
     let style = FieldStyle { entries: std.bytes.Bytes.new(), has_fonts: false }
     if multiple_forms(forms) {

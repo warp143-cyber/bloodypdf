@@ -265,6 +265,18 @@ class ReaderTest(unittest.TestCase):
         self.assertLess(top, 72000)
         self.assertGreater(bottom, 71000)
 
+    def test_position_keeps_form_blanks_with_labels(self):
+        rows = ["Name ____ Date ____", "____ Date", "Signature", "____"]
+        data = b"".join(draw_text(72, 730 - i * 24, row) for i, row in enumerate(rows))
+        path = self.add_file("registration.pdf", build_pdf([data]))
+        for order in ("stored", "position"):
+            with self.subTest(order=order):
+                actual = self.read_text("text", path, "--order", order)
+                self.assertEqual(rows, actual.splitlines())
+                words = self.read_page("words", path, 1, "--order", order)["words"]
+                self.assertEqual([(i, word) for i, row in enumerate(rows, 1) for word in row.split()],
+                                 [(word["line"], word["text"]) for word in words])
+
     def test_region_selects_one_line(self):
         page = self.read_page(
             "words", self.report, PROSE_PAGE, "--region", "0,55000,612000,77000"

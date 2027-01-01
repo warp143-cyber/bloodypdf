@@ -227,11 +227,16 @@ priv fn kids_button_options(
     field: pdf.ObjId,
     kept: Vec<KeptKid>,
 ) -> Option<Vec<u8>> fails { pdf.Error } {
-    let .Some(kind) = kids_inherited(data, mut doc, mut scan, paths, field, "FT")? else { return .None }
+    let .Some(kind) = kids_inherited(data, mut doc, mut scan, paths.structure, field, "FT")? else { return .None }
     if !is_name(data, doc, kind.id, "Btn") {
         return .None
     }
-    let .Some(options) = kids_inherited(data, mut doc, mut scan, paths, field, "Opt")? else { return .None }
+    let .Some(options) = kids_inherited(data, mut doc, mut scan, paths.structure, field, "Opt")? else {
+        if !kids_has_subfield(data, mut doc, mut scan, paths, kept)? {
+            check_named_choices(data, mut doc, mut scan, paths.structure, field, kept)?
+        }
+        return .None
+    }
     let .Array { start, len } = pdf.arena_get(doc.arena, options.id) else { return .None }
     if kids_has_subfield(data, mut doc, mut scan, paths, kept)? {
         return .None
@@ -280,6 +285,41 @@ priv fn kids_has_subfield(
     return false
 }
 
+/// When a group loses widgets, each named selection and default must still
+/// belong to a retained widget. A complete group needs no reconstruction.
+priv fn check_named_choices(
+    data: [u8], mut doc: pdf.Doc, mut scan: FieldScan, structure: Set<u32>,
+    field: pdf.ObjId, kept: Vec<KeptKid>,
+) fails { pdf.Error } {
+    for key in ["V", "DV"] {
+        let .Some(value) = kids_inherited(data, mut doc, mut scan, structure, field, key)? else { continue }
+        if is_name(data, doc, value.id, "Off") { continue }
+        let .Name(span) = pdf.arena_get(doc.arena, value.id) else {
+            fail .Unsupported { what: "unrecognized button choice" }
+        }
+        let name = part_value_span(0, data, doc, span)?
+        check_button_choice(data, mut doc, mut scan, kept, name.view_of())?
+    }
+}
+
+priv fn check_button_choice(
+    data: [u8], mut doc: pdf.Doc, mut scan: FieldScan, kept: Vec<KeptKid>, name: [u8],
+) fails { pdf.Error } {
+    for i in 0..kept.len() {
+        field_spend(doc, mut scan, 1)?
+        let item = kept[i].id
+        let .Some(kid) = field_load(data, mut doc, mut scan, item)? else { continue }
+        let state = field_child(data, mut doc, mut scan, kid.id, "AS")?
+        if state is .Some(active) {
+            if pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), active.id, name) { return }
+        }
+        let .Some(ap) = field_child(data, mut doc, mut scan, kid.id, "AP")? else { continue }
+        let .Some(normal) = field_child(data, mut doc, mut scan, ap.id, "N")? else { continue }
+        if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), normal.id, name).is_some() { return }
+    }
+    fail .Unsupported { what: "button choice without its widget" }
+}
+
 /// Button states can be named after option positions, which change when kids are
 /// removed. Values and appearances are not renumbered, so any that may hold such
 /// a name are refused. Absent states and `Off` do not depend on a position.
@@ -291,8 +331,8 @@ priv fn kids_check_states(
     field: pdf.ObjId,
     kept: Vec<KeptKid>,
 ) fails { pdf.Error } {
-    let value = kids_inherited(data, mut doc, mut scan, paths, field, "V")?
-    let default_value = kids_inherited(data, mut doc, mut scan, paths, field, "DV")?
+    let value = kids_inherited(data, mut doc, mut scan, paths.structure, field, "V")?
+    let default_value = kids_inherited(data, mut doc, mut scan, paths.structure, field, "DV")?
     let positional = kids_is_active(data, doc, value) || kids_is_active(data, doc, default_value)
     for i in 0..kept.len() {
         let loaded = field_load(data, mut doc, mut scan, kept[i].id)?
@@ -323,7 +363,7 @@ priv fn kids_inherited(
     data: [u8],
     mut doc: pdf.Doc,
     mut scan: FieldScan,
-    paths: KidPaths,
+    structure: Set<u32>,
     field: pdf.ObjId,
     key: str,
 ) -> Option<FieldNode> fails { pdf.Error } {
@@ -335,7 +375,7 @@ priv fn kids_inherited(
         }
         let .Some(parent) = field_child(data, mut doc, mut scan, node, "Parent")? else { return .None }
         let .Some(parent_num) = parent.num else { return .None }
-        if paths.structure.contains(parent_num) || !is_dict(doc, parent.id) {
+        if structure.contains(parent_num) || !is_dict(doc, parent.id) {
             return .None
         }
         node = parent.id

@@ -1,6 +1,6 @@
 # Getting started
 
-BloodyPDF v0.3.0 comes as source code. Build the CLI or desktop app, then [assemble the Rumah Sela handover](11-five-page-upload.md) under 2 MB. The [submission exercise](#try-the-submission-exercise) below uses a separate set of generated test files.
+BloodyPDF v0.3.1 comes as source code. Build the CLI or desktop app, then [assemble the Rumah Sela handover](11-five-page-upload.md) under 2 MB. The [submission exercise](#try-the-submission-exercise) below uses a separate set of generated test files.
 
 ## Build from source
 
@@ -10,7 +10,7 @@ For Windows x64, follow [Blood's Windows setup guide](https://github.com/anomaly
 
 ### Command-line tool
 
-On macOS or Linux, build the CLI and check that it prints `bloodypdf 0.3.0`.
+On macOS or Linux, build the CLI and check that it prints `bloodypdf 0.3.1`.
 
 ```sh
 blood build cli.main --release --offline -o bloodypdf

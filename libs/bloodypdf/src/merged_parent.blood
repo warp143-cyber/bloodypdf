@@ -221,6 +221,11 @@ priv fn merged_family_write(
     for i in 0..family.fields.len() {
         let field = family.fields[i]
         let kids = merged_family_kids(data, mut doc, mut scan, family, i)?
+        // Only the nearest parent owns widgets. Ancestors list fields and
+        // supply inherited choices, which are checked at the widget level.
+        if family.checked.contains(i) {
+            check_cloned_buttons(data, mut doc, mut scan, family, i)?
+        }
         let parent: Option<u64> = .None
         if field.parent is .Some(index) {
             parent = .Some(family.fields[index].num)
@@ -230,6 +235,32 @@ priv fn merged_family_write(
         put_body(mut edits, field.num, move body)?
     }
     return written
+}
+
+/// Each copied page owns a separate field. Only the widgets on that page
+/// can represent its selection, even when the original group remains intact.
+priv fn check_cloned_buttons(
+    data: [u8], mut doc: pdf.Doc, mut scan: FieldScan, family: ParentFamily, index: u64,
+) fails { pdf.Error } {
+    let field = family.fields[index].source.id
+    let .Some(kids) = field_child(data, mut doc, mut scan, field, "Kids")? else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else { return }
+    if len.to_u64() <= (family.kid_counts.lookup(index) ?? 0) { return }
+    let structure: Set<u32> = Set.new()
+    let .Some(kind) = kids_inherited(data, mut doc, mut scan, structure, field, "FT")? else { return }
+    if !is_name(data, doc, kind.id, "Btn") { return }
+    let kept: Vec<KeptKid> = []
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let num = kids_reference(doc, item)
+        if family.kids.lookup(num) is .Some(kid) {
+            if kid.parent == index {
+                kept.push(KeptKid { num: num, id: item, position: i })
+            }
+        }
+    }
+    check_named_choices(data, mut doc, mut scan, structure, field, kept)?
 }
 
 /// Returns the cloned children of the field at `index` in the order of its Kids.

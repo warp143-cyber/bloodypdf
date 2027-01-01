@@ -1,6 +1,6 @@
 # Build dependencies and redistribution
 
-BloodyPDF v0.3.0 contains source code, build scripts, tests and project icons. The [project license](../LICENSE) covers BloodyPDF. External components keep their own licenses. The source archive contains neither compiled programs nor third-party libraries.
+BloodyPDF v0.3.1 contains source code, build scripts, tests and project icons. The [project license](../LICENSE) covers BloodyPDF. External components keep their own licenses. The source archive contains neither compiled programs nor third-party libraries.
 
 ## Choose what to install
 

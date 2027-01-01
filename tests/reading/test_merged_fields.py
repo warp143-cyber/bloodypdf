@@ -68,7 +68,8 @@ def form_pdf(number, name, value, group=None, defaults=PLAIN, entries=""):
         "<< /Type /Annot /Subtype /Widget /F 4 /Rect [10 10 90 30] /P 3 0 R"
         f" /FT /Tx /T ({name}) /V ({value}) {parent} {entries} >>"
     )
-    groups = [] if group is None else [f"<< /T ({group}) /Kids [{widget} 0 R] >>"]
+    group_name = f"/T ({group}) " if group else ""
+    groups = [] if group is None else [f"<< {group_name}/Kids [{widget} 0 R] >>"]
     return build_pdf(
         [
             defaults.catalog(field=6, font=4),
@@ -330,6 +331,53 @@ class MergedFieldsTest(unittest.TestCase):
             expected=[("Code", "first"), ("Code (3)", "second"), ("Code (2)", "third")],
             renamed=True,
         )
+
+    def test_unnamed_parent_contributes_no_name_segment(self):
+        self.check_merge(
+            {
+                "a.pdf": form_pdf(1, "Code", "first"),
+                "b.pdf": form_pdf(2, "Code", "second", group=""),
+            },
+            order=["a.pdf", "b.pdf"],
+            markers=[1, 2],
+            expected=[("Code", "first"), ("Code (2)", "second")],
+            renamed=True,
+        )
+
+    def test_unnamed_parent_reserves_child_name_in_either_order(self):
+        sources = {
+            "a.pdf": form_pdf(1, "Code", "first"),
+            "b.pdf": form_pdf(2, "Code", "second"),
+            "c.pdf": form_pdf(3, r"Code \(2\)", "third", group=""),
+        }
+        names = list(sources)
+        answers = [("Code", "first"), ("Code (3)", "second"), ("Code (2)", "third")]
+        for order in ([1, 2, 3], [3, 1, 2]):
+            with self.subTest(order=order):
+                (self.directory / OUTPUT).unlink(missing_ok=True)
+                self.check_merge(
+                    sources,
+                    order=[names[i - 1] for i in order],
+                    markers=order,
+                    expected=[answers[i - 1] for i in order],
+                    renamed=True,
+                )
+
+    def test_direct_widget_cannot_disable_another_form(self):
+        from test_field_split import direct_widget_pdf
+
+        files = {"Customer.pdf": form_pdf(1, "Customer", "Alicia"), "Office.pdf": direct_widget_pdf()}
+        for name, data in files.items():
+            (self.directory / name).write_bytes(data)
+        for order in (list(files), list(reversed(files))):
+            with self.subTest(order=order):
+                result = subprocess.run(
+                    [self.cli, "prepare", *order, "--output", "Merged-" + order[0], "--json"],
+                    cwd=self.directory, capture_output=True, timeout=TIMEOUT_SECONDS, check=False,
+                )
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["reason"], "unsupported_pdf")
+                self.assertEqual({p.name: p.read_bytes() for p in self.directory.iterdir()}, files)
 
     def test_nested_fields_are_renamed_at_the_root(self):
         self.check_merge(

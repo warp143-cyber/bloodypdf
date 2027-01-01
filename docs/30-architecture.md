@@ -1,6 +1,6 @@
 # Architecture
 
-BloodyPDF v0.3.0 uses Blood 0.0.28. The desktop app and CLI call the same Blood library. Equivalent inputs and settings should give the same page order, page sizes, output byte counts and warnings in every interface.
+BloodyPDF v0.3.1 uses Blood 0.0.28. The desktop app and CLI call the same Blood library. Equivalent inputs and settings should give the same page order, page sizes, output byte counts and warnings in every interface.
 
 | Component | Responsibility |
 |---|---|

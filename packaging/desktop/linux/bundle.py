@@ -22,7 +22,7 @@ archive = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(archive)
 
 PACKAGE = "bloodypdf-desktop"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 TARGET = "linux-x64"
 EXECUTABLE_PATH = f"usr/bin/{PACKAGE}"
 CLI_PATH = f"usr/bin/{archive.EXECUTABLES[TARGET]}"
@@ -193,7 +193,7 @@ def control(with_codecs):
         summary = "Prepare PDFs with HEIC and WebP photos on Ubuntu 26.04 x64 only."
     return f"""\
 Package: {PACKAGE}
-Version: {VERSION}
+Version: {VERSION.replace("-rc.", "~rc.")}
 Section: graphics
 Priority: optional
 Architecture: amd64

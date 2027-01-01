@@ -22,7 +22,7 @@ LICENSE = Path(__file__).resolve().parents[3] / "LICENSE"
 ICON = Path(__file__).resolve().parents[3] / "assets" / "bloodypdf.icns"
 BUNDLE_NAME = "BloodyPDF.app"
 IDENTIFIER = "org.bloodypdf.desktop"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 EXECUTABLE = "Contents/MacOS/BloodyPDF"
 # Not in Contents/MacOS, where the names collide on a case-insensitive volume.
 CLI_EXECUTABLE = "Contents/Helpers/bloodypdf"
@@ -70,8 +70,8 @@ def info_plist():
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "BloodyPDF",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": VERSION,
-        "CFBundleVersion": VERSION,
+        "CFBundleShortVersionString": VERSION.split("-")[0],
+        "CFBundleVersion": VERSION.replace("-rc.", "fc"),
         "NSHighResolutionCapable": True,
     }
 

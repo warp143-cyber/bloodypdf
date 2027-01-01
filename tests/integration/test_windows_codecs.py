@@ -156,7 +156,7 @@ class WindowsPhotoPackageTest(unittest.TestCase):
                 "photo_codecs": ["HEIC", "WebP"],
                 "revision": REVISION,
                 "target": "windows-x64",
-                "version": "0.3.0",
+                "version": "0.3.1",
             },
         )
 

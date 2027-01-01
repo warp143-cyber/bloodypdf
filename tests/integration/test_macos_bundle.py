@@ -125,7 +125,8 @@ class MacBundleTest(unittest.TestCase):
         self.assertEqual(info["CFBundleExecutable"], "BloodyPDF")
         self.assertEqual(info["CFBundleIconFile"], "bloodypdf.icns")
         self.assertEqual(info["CFBundlePackageType"], "APPL")
-        self.assertEqual(info["CFBundleShortVersionString"], "0.3.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.3.1")
+        self.assertEqual(info["CFBundleVersion"], "0.3.1")
         self.assertIs(info["NSHighResolutionCapable"], True)
         types = info["CFBundleDocumentTypes"]
         self.assertEqual(

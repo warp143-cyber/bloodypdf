@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.1
+
+This source release fixes a [form field naming conflict](docs/40-cli-reference.md#form-fields) when combining PDFs. In v0.3.0, a field under an unnamed parent could share its name with a field from another document. Some readers then showed the same answer twice. Rebuild affected copies from the original PDFs and check each answer after reopening the result.
+
+The command also rejects ambiguous dotted field names and stops before saving a renamed field that would be too long to reopen.
+
+Repeating a page now keeps inherited checkbox values in nested fields. Page selection refuses a radio choice that would lose its widget. Combining forms stops if an unsupported widget would discard another form’s editable fields.
+
+The reader keeps Latin references beside Hebrew and Arabic labels in reading order, attaches vowel marks to their letters for text search, and keeps underscore blanks with their labels in position order.
+
 ## v0.3.0
 
 This source-only version covers [stages 0 through 3](ROADMAP.md#phase-one). [Build the tools you need](docs/10-getting-started.md#build-from-source) with Blood 0.0.28.

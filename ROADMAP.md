@@ -1,6 +1,24 @@
 # BloodyPDF roadmap
 
-BloodyPDF v0.3.0 covers stages 0 through 3. [Build from source](docs/10-getting-started.md#build-from-source) to use the CLI, Blood library, desktop app or separate PDF reader. Stages 4 through 6 and [prebuilt downloads](#planned-downloads) are planned.
+[BloodyPDF v0.3.1](CHANGELOG.md#v031) fixes form handling and text reading order within the existing stages. [Build from source](docs/10-getting-started.md#build-from-source) to use the CLI, Blood library, desktop app or separate PDF reader.
+
+## Release plan
+
+BloodyPDF v0.3.0 covers stages 0 through 3. Later versions are targets and may change. **In verification** means we are testing a candidate before public release.
+
+| Stage | Version | Milestone | Status |
+|---|---|---|---|
+| 0–3 | v0.3.0 | [Prepare an upload](docs/11-five-page-upload.md), arrange pages, search and extract text offline | Released |
+| 4 | v0.4 | Fill and flatten forms, number pages, protect documents and sign copies | In verification |
+| 5 | v0.5 | Print HTML and CSS as PDF and attach invoice data | In verification |
+| 6 | v0.6 | Use BloodyPDF from other languages and install [prebuilt tools](#planned-downloads) | Planned |
+| 7 | v0.7 | Fit tighter file limits and check whether small print stays readable | Research |
+| 8 | v0.8 | Clean up scans and make text searchable with offline OCR | Planned |
+| 9 | v0.9 | Edit pages and add annotations | Planned |
+| 10 | v0.10 | Resume interrupted batches and restore earlier document versions | Planned |
+| 11 | v0.11 | Export structured data and check invoice totals | Planned |
+| 12 | v0.12 | Choose an optional AI model and control which content it receives | Planned |
+| 13 | v1.0 | Use the first stable release across supported platforms | Planned |
 
 ## First release
 
@@ -47,6 +65,6 @@ Ubuntu 26.04 LTS on ARM64 is also a phase-one target for the CLI and library. We
 
 ## Later possibilities
 
-Full OCR, editing existing paragraphs, Office conversion and a local REST API remain proposals. See [Contributing](CONTRIBUTING.md) to suggest a use case or a test.
+Editing existing paragraphs, Office conversion and a local REST API remain proposals. See [Contributing](CONTRIBUTING.md) to suggest a use case or a test.
 
 [Back to BloodyPDF](README.md)

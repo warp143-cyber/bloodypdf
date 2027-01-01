@@ -19,7 +19,7 @@ priv struct MergedNameWork {
     priv output_left: u64,
 }
 
-/// A root field with its original name, which is empty for a nameless field.
+/// A root or the first named field under an unnamed root.
 priv struct MergedRoot {
     priv num: u32,
     priv id: pdf.ObjId,
@@ -28,8 +28,8 @@ priv struct MergedRoot {
 
 /// Gives every root field in `roots` a distinct name and returns the number of
 /// renamed fields. The first field keeps its name and later ones are numbered,
-/// so the second `Code` becomes `Code (2)`. Fields below a root keep their
-/// partial names and follow the new name of the root.
+/// so the second `Code` becomes `Code (2)`. A named field starts the path
+/// when its ancestors have no name. Its descendants keep their partial names.
 /// `data` must be writer output, and no colliding root may have a pending edit.
 /// Fails when several roots are nameless, because a number cannot tell which
 /// field was meant. `edits` may be incomplete after a failure and must then be
@@ -63,7 +63,17 @@ priv fn rename_fields_within(
     let found = merged_names_read(data, mut doc, mut work, roots)?
     let reserved: Set<str> = Set.new()
     for i in 0..found.len() {
-        merged_names_reserve(mut work, found[i].name, mut reserved)?
+        merged_names_reserve_prefixes(mut work, found[i].name, mut reserved)?
+    }
+    // A dotted partial name can masquerade as a path through another
+    // root. Numbering the last segment would still leave that ambiguity.
+    for i in 0..found.len() {
+        if reserved.contains(found[i].name) {
+            fail .Unsupported { what: "ambiguous dotted form field name" }
+        }
+    }
+    for i in 0..found.len() {
+        let _ = reserved.insert(found[i].name.clone())
     }
 
     let serials: Map<str, u64> = Map.new()
@@ -120,10 +130,49 @@ priv fn merged_names_read(
                 fail .Unsupported { what: "form field that is not a dictionary" }
             }
             let name = merged_names_title(data, mut doc, mut work, id)?
+            let unnamed = name.is_empty()
             found.push(MergedRoot { num: num, id: id, name: move name })
+            if unnamed {
+                merged_names_children(data, mut doc, mut work, id, mut found, 1)?
+            }
         }
     }
     return found
+}
+
+/// Readers omit unnamed ancestors when joining field names. Reserve and
+/// rename each first named descendant as a root. Stop there so widgets
+/// sharing that field keep their common name and value.
+priv fn merged_names_children(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut work: MergedNameWork,
+    parent: pdf.ObjId,
+    mut found: Vec<MergedRoot>,
+    depth: u64,
+) fails { pdf.Error } {
+    let .Some(kids) = field_child(data, mut doc, mut work.scan, parent, "Kids")? else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else {
+        fail .Unsupported { what: "form field children without an array" }
+    }
+    if depth >= MAX_FIELD_DEPTH { fail .DepthLimitExceeded }
+    for i in 0..len.to_u64() {
+        field_spend(doc, mut work.scan, 1)?
+        let item = doc.arena.items()[start.to_u64() + i]
+        let .Some(child) = field_load(data, mut doc, mut work.scan, item)? else { continue }
+        let .Some(num) = child.num else {
+            fail .Unsupported { what: "direct form field child" }
+        }
+        if !is_dict(doc, child.id) || !work.scan.visited.insert(num) {
+            fail .Unsupported { what: "invalid or repeated form field child" }
+        }
+        let name = merged_names_title(data, mut doc, mut work, child.id)?
+        if name.is_empty() {
+            merged_names_children(data, mut doc, mut work, child.id, mut found, depth + 1)?
+        } else {
+            found.push(MergedRoot { num: num, id: child.id, name: move name })
+        }
+    }
 }
 
 /// Returns the partial name of a field, or an empty name when it has none.
@@ -152,17 +201,16 @@ priv fn merged_names_charge(mut work: MergedNameWork, size: u64) fails { pdf.Err
     work.text_left -= size
 }
 
-/// Reserves a name and each part of it that ends before a dot. A root can be
+/// Reserves every prefix that ends before a dot. A root can be
 /// named `A (2).b` in a malformed file, and a root renamed to `A (2)` with a
 /// child `b` would have the same full name.
-priv fn merged_names_reserve(mut work: MergedNameWork, name: str, mut reserved: Set<str>) fails { pdf.Error } {
+priv fn merged_names_reserve_prefixes(mut work: MergedNameWork, name: str, mut reserved: Set<str>) fails { pdf.Error } {
     for at in 0..name.len() {
         if name.byte(at) == '.' {
             merged_names_charge(mut work, at)?
             let _ = reserved.insert(name[0..at].clone())
         }
     }
-    let _ = reserved.insert(name.clone())
 }
 
 /// Returns `name` on its first use and a numbered variant on each later use.
@@ -203,7 +251,13 @@ priv fn merged_names_body(data: [u8], doc: pdf.Doc, field: pdf.ObjId, name: str)
         copy_key(mut out, data, doc, entries[at].key)?
         part_value_text(mut out, " ")?
         if kids_entry_is(data, doc, at, title_key.view_of()) {
+            let before = out.len()
             write_utf16(mut out, name)?
+            // The reader limits decoded bytes. Count the BOM and surrogate
+            // pairs in the actual hex string, excluding only the two brackets.
+            if out.len() - before > MAX_TEXT_BYTES * 2 + 2 {
+                fail .LimitExceeded { what: "renamed form field name" }
+            }
             titles += 1
         } else {
             copy_value(mut out, data, doc, entries[at].val)?
@@ -312,6 +366,24 @@ test "merged names skip the start of dotted names" {
     assert(merged_names_test_names(["(a.b)", "(a.b)"])? == "a.b|a.b (2)")
 }
 
+test "merged names reject dotted paths that overlap a named root" {
+    assert(merged_names_test_pair("<< /T (a.b) >>", "<< /T (a) >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /T (a) >>", "<< /T (a.b.c) >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /T (a.b) >>", "<< /T (a.c) >>")? == "0")
+}
+
+test "merged names bound encoded UTF16 including suffix and byte order mark" {
+    let fits = layer_name_repeated("x", 32763)
+    assert(merged_names_test_pair("<< /T ($fits) >>", "<< /T ($fits) >>")? == "1")
+    assert(merged_names_test_pair("<< /T (${fits}x) >>", "<< /T (${fits}x) >>")? == "limit")
+    // A supplementary character consumes two UTF-16 code units.
+    let prefix = layer_name_repeated("0078", 32761)
+    let exact = "<< /T <FEFF${prefix}D83DDE00> >>"
+    let excess = "<< /T <FEFF${prefix}0078D83DDE00> >>"
+    assert(merged_names_test_pair(exact, exact)? == "1")
+    assert(merged_names_test_pair(excess, excess)? == "limit")
+}
+
 test "merged names replace only the root name" {
     let extras: Vec<str> = [
         "<< /T (A) >>",
@@ -364,6 +436,28 @@ test "merged names accept one nameless root and refuse more" {
     assert(merged_names_test_pair("<< /T () >>", "<< /T <FEFF> >>")? == "unsupported")
     assert(merged_names_test_pair("<< /T null >>", "<< /T () >>")? == "unsupported")
     assert(merged_names_test_pair("<< /T 99 0 R >>", "<< /FT /Tx >>")? == "unsupported")
+}
+
+test "merged names skip unnamed ancestors and stop at a named field" {
+    let extras: Vec<str> = [
+        "<< /T (Code) >>",
+        "<< /Kids [6 0 R] >>",
+        "<< /Parent 5 0 R /Kids [7 0 R 8 0 R] >>",
+        "<< /Parent 6 0 R /T (Code) /Kids [9 0 R 10 0 R] >>",
+        "<< /Parent 6 0 R /T (Other) >>",
+        "<< /Parent 7 0 R /Subtype /Widget >>",
+        "<< /Parent 7 0 R /Subtype /Widget >>",
+    ]
+    let edits = part_test_edits(100)
+    assert(merged_names_test_run(extras, [4, 5], mut edits, merged_names_limits())? == "1")
+    assert(edits.replacements.len() == 1)
+    assert(edits.replacements.contains(7))
+}
+
+test "merged names refuse cycles and malformed children of unnamed fields" {
+    assert(merged_names_test_pair("<< /Kids [4 0 R] >>", "<< /T (A) >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /Kids 2 >>", "<< /T (A) >>")? == "unsupported")
+    assert(merged_names_test_pair("<< /Kids [<< /T (A) >>] >>", "<< /T (A) >>")? == "unsupported")
 }
 
 test "merged names refuse malformed roots" {

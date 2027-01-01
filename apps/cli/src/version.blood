@@ -1,4 +1,4 @@
 namespace cli
 
 /// Version of the program. The packages in packaging/desktop carry the same number.
-priv const VERSION: str = "0.3.0"
+priv const VERSION: str = "0.3.1"

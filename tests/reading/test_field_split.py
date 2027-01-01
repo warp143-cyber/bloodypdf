@@ -77,6 +77,45 @@ def button_pdf(field_state="", widget_state=""):
     )
 
 
+def delivery_pdf(state, inherited=False):
+    """Two named radio buttons share a field without a positional Opt array."""
+    appearance = "/Type /XObject /Subtype /Form /BBox [0 0 80 20] /Resources << >>"
+    selected = "Off" if "/V /Off" in state else "Pickup"
+    field_type = "/Parent 14 0 R" if inherited else "/FT /Btn"
+    parent = ["<< /FT /Btn /T (Order) /Kids [9 0 R] >>"] if inherited else []
+    return form_pdf(
+        ("10 0 R", "11 0 R"),
+        "/Fields [14 0 R]" if inherited else "/Fields [9 0 R]",
+        [
+            f"<< {field_type} /Ff 32768 /T (Delivery) {state} /Kids [10 0 R 11 0 R] >>",
+            widget("WidgetOne", 3, f"/Parent 9 0 R /AS /{selected} /AP << /N << /Off 12 0 R /Pickup 13 0 R >> >>"),
+            widget("WidgetTwo", 4, "/Parent 9 0 R /AS /Off /AP << /N << /Off 12 0 R /Courier 13 0 R >> >>"),
+            stream("1 1 14 14 re S", appearance),
+            stream("1 1 14 14 re S 4 4 8 8 re f", appearance),
+            *parent,
+        ],
+    )
+
+
+def sibling_buttons_pdf():
+    """Two separate checkboxes inherit their value and default from a common parent."""
+    appearance = "/Type /XObject /Subtype /Form /BBox [0 0 80 20] /Resources << >>"
+    states = "/AS /Pickup /AP << /N << /Off 12 0 R /Pickup 13 0 R >> >>"
+    return form_pdf(
+        ("10 0 R", "11 0 R"),
+        "/Fields [14 0 R]",
+        [
+            "<< /Parent 14 0 R /T (Delivery) /Kids [10 0 R] >>",
+            widget("WidgetOne", 3, f"/Parent 9 0 R {states}"),
+            widget("WidgetTwo", 4, f"/Parent 15 0 R {states}"),
+            stream("1 1 14 14 re S", appearance),
+            stream("1 1 14 14 re S 4 4 8 8 re f", appearance),
+            "<< /FT /Btn /T (Order) /Kids [9 0 R 15 0 R] /V /Pickup /DV /Pickup >>",
+            "<< /Parent 14 0 R /T (Billing) /Kids [11 0 R] >>",
+        ],
+    )
+
+
 def direct_widget_pdf():
     """The widget of page 1 is direct. The Kids of its parent list only the one of page 2."""
     return form_pdf(
@@ -187,6 +226,68 @@ class FieldSplitTest(unittest.TestCase):
                 self.assertEqual(self.local_widget(part)["Parent"], root)
                 options = [decode_text(part.get(item)) for item in part.get(field["Opt"])]
                 self.assertEqual(options, [option])
+
+    def test_named_radio_selection_cannot_outlive_its_widget(self):
+        for state in ("/V /Pickup", "/V /Off /DV /Pickup"):
+            with self.subTest(state=state):
+                self.refuse(delivery_pdf(state))
+
+    def test_prepare_cannot_orphan_a_selected_button(self):
+        named = delivery_pdf("/V /Pickup")
+        nested = delivery_pdf("/V /Pickup", inherited=True)
+        for source, pages, code in [
+            (button_pdf(field_state="/V /1"), "1,2", 0),
+            (named, "1,2", 0),
+            (named, "1", 0),
+            (named, "2", INVALID_INPUT),
+            (named, "1,2,2", INVALID_INPUT),
+            (nested, "1", 0),
+            (nested, "2", INVALID_INPUT),
+            (nested, "1,2,2", INVALID_INPUT),
+            (direct_widget_pdf(), "1,2", INVALID_INPUT),
+        ]:
+            with self.subTest(pages=pages, nested=source is nested), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                (folder / SOURCE).write_bytes(source)
+                output = folder / "Delivery.pdf"
+                result = subprocess.run(
+                    [cli_path(), "prepare", "--pages", pages, SOURCE, "--output", output, "--json"],
+                    cwd=folder, capture_output=True, timeout=TIMEOUT_SECONDS, check=False,
+                )
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertEqual(output.exists(), code == 0)
+                self.assertEqual((folder / SOURCE).read_bytes(), source)
+
+    def test_repeated_pages_keep_sibling_checkbox_values(self):
+        source = sibling_buttons_pdf()
+        for pages in ("1,2", "1,1,2", "1,2,2"):
+            with self.subTest(pages=pages), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                (folder / SOURCE).write_bytes(source)
+                output = folder / "Delivery.pdf"
+                result = subprocess.run(
+                    [cli_path(), "prepare", "--pages", pages, SOURCE, "--output", output, "--json"],
+                    cwd=folder, capture_output=True, timeout=TIMEOUT_SECONDS, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["outcome"], "saved")
+                doc = Document(output.read_bytes())
+                roots = doc.get(doc.get(doc.catalog["AcroForm"])["Fields"])
+                annotations = doc.annotations("Widget")
+                numbers = [int(n) for n in pages.split(",")]
+                self.assertEqual(page_markers(output.read_bytes()), [marker(n) for n in numbers])
+                self.assertEqual([n for n, _ in annotations], list(range(1, len(numbers) + 1)))
+                self.assertEqual(len({doc.get(a)["Parent"] for _, a in annotations}), len(numbers))
+                for number, (_, annotation) in zip(numbers, annotations):
+                    button = doc.get(annotation)
+                    field = doc.get(button["Parent"])
+                    self.assertEqual(decode_text(field["T"]), ("Delivery", "Billing")[number - 1])
+                    self.assertIn(field["Parent"], roots)
+                    parent = doc.get(field["Parent"])
+                    self.assertIn(button["Parent"], doc.get(parent["Kids"]))
+                    self.assertEqual(doc.get(field["Kids"]), [annotation])
+                    self.assertEqual((parent["V"], parent["DV"], button["AS"]), ("Pickup",) * 3)
+                    self.assertIn("Pickup", doc.get(doc.get(button["AP"])["N"]))
 
     def test_numeric_button_state_is_refused(self):
         # The state 1 is an index into Opt and Kids, which a split would renumber.

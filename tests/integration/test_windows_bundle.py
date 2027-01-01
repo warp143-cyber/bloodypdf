@@ -124,7 +124,7 @@ class WindowsBundleTest(unittest.TestCase):
                 "files": {name: digest(data) for name, data in expected.items()},
                 "revision": revision,
                 "target": "windows-x64",
-                "version": "0.3.0",
+                "version": "0.3.1",
             },
         )
 

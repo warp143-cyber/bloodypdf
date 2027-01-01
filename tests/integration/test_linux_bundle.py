@@ -145,7 +145,7 @@ class LinuxBundleTest(unittest.TestCase):
             line.split(": ", 1) for line in text.splitlines() if not line.startswith(" ")
         )
         self.assertEqual(fields["Package"], "bloodypdf-desktop")
-        self.assertEqual(fields["Version"], "0.3.0")
+        self.assertEqual(fields["Version"], "0.3.1")
         self.assertEqual(fields["Architecture"], "amd64")
         self.assertIn("BloodyPDF desktop and command-line PDF tools", fields["Description"])
         self.assertIn("Maintainer", fields)
@@ -184,7 +184,7 @@ class LinuxBundleTest(unittest.TestCase):
                 self.stdout.getvalue(), f"{digest}  {EXECUTABLE}\n{cli_digest}  {CLI}\n"
             )
             expected = {"executable": EXECUTABLE, "revision": revision, "sha256": digest}
-            expected.update(target="linux-x64", version="0.3.0")
+            expected.update(target="linux-x64", version="0.3.1")
             expected["cli"] = {"executable": CLI, "sha256": cli_digest}
             expected["pdfium"] = {"path": PDFIUM, "sha256": sha256(self.pdfium)}
             expected["notices"] = {"path": NOTICES, "sha256": sha256(self.notices)}

@@ -38,7 +38,7 @@ LEAN_DEPENDS = (
 CODEC_DEPENDS = ["libheif1 (>= 1.21.2)", "libwebp7 (>= 1.5.0)", "libheif-plugin-libde265"]
 LEAN_CONTROL = f"""\
 Package: bloodypdf-desktop
-Version: 0.3.0
+Version: 0.3.1
 Section: graphics
 Priority: optional
 Architecture: amd64
@@ -217,7 +217,7 @@ class LinuxCodecsTest(unittest.TestCase):
             "revision": REVISION,
             "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
             "target": "linux-x64",
-            "version": "0.3.0",
+            "version": "0.3.1",
             **extra,
         }
         return (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()

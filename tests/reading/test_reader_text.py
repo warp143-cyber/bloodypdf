@@ -284,6 +284,101 @@ class TurnedTextTest(ReaderCase):
 
 
 class RightToLeftTest(ReaderCase):
+    def test_vowels_stay_with_their_letters(self):
+        for name, text in (("hebrew", "שָׁלוֹם אָב"), ("short", "אַב ג"),
+                           ("arabic", "مَرْحَبًا"), ("greeting", "مَرْحَبًا بكم")):
+            path = self.root / f"{name}.pdf"
+            with pymupdf.open() as doc:
+                for angle in (0, 90, 180, 270):
+                    page = doc.new_page()
+                    html = f'<div dir="rtl" style="font: 22px sans-serif">{text}</div>'
+                    self.assertGreater(page.insert_htmlbox(pymupdf.Rect(25, 18, 540, 72), html)[0], 0)
+                    page.set_rotation(angle)
+                doc.save(path)
+            for order in ("stored", "position"):
+                with self.subTest(language=name, order=order):
+                    pages = self.run_reader("text", path, "--order", order).strip().split("\f")
+                    self.assertEqual(pages, [text] * 4)
+                    words = json.loads(self.run_reader("words", path, "--order", order))["pages"]
+                    self.assertEqual([[w["text"] for w in p["words"]] for p in words], [text.split()] * 4)
+            with self.subTest(language=name, query=text):
+                match = json.loads(self.run_reader("search", path, "--query", text))
+                self.assertEqual((match.get("page"), match.get("offset")), (1, 0))
+
+    def test_latin_labels_keep_their_rtl_translation(self):
+        for label in (b"Order 50 USD", b"SEE 12 SIGN"):
+            content = show(label, 20, 100) + show(b"cba", 150, 100, b"R")
+            with self.subTest(label=label):
+                self.assertEqual(self.text(content), label.decode() + " אבג")
+        lines = ["Chapter 2 שלום", "ABC 123 דוח", "Order 50 USD رقم"]
+        path = self.root / "labels.pdf"
+        with pymupdf.open() as doc:
+            for line in lines:
+                page = doc.new_page()
+                html = f'<div dir="ltr" style="font: 22px sans-serif">{line}</div>'
+                self.assertGreater(page.insert_htmlbox(pymupdf.Rect(25, 18, 540, 72), html)[0], 0)
+            doc.save(path)
+        self.assertEqual(self.run_reader("text", path).strip().split("\f"), lines)
+
+    def test_references_at_either_end_of_rtl_lines(self):
+        refs = ("ABC 123", "123 ABC", "50 USD", "USD 50", "ABC-123", "AB 12 34",
+                "ABC 123 DEF 456", "12.50 USD", "USD 12.50", "50 kg", "INV 2026-03", "ABC 12 DEF")
+        for name, first, last in (("he", "דוח", "סוף"), ("ar", "رقم", "هنا")):
+            for side, pattern in enumerate((first + " {}", "{} " + last)):
+                path = self.root / f"{name}-{side}.pdf"
+                lines = [pattern.format(ref) for ref in refs]
+                with pymupdf.open() as doc:
+                    for angle in (0, 90, 180, 270):
+                        for line in lines:
+                            page = doc.new_page()
+                            html = f'<div dir="rtl" style="font: 22px sans-serif">{line}</div>'
+                            self.assertGreater(page.insert_htmlbox(pymupdf.Rect(25, 18, 540, 72), html)[0], 0)
+                            page.set_rotation(angle)
+                    doc.save(path, deflate=True)
+                for order in ("stored", "position"):
+                    with self.subTest(name=name, side=side, order=order):
+                        pages = self.run_reader("text", path, "--order", order).strip().split("\f")
+                        self.assertEqual(pages, lines * 4)
+                        words = json.loads(self.run_reader("words", path, "--order", order))["pages"]
+                        self.assertEqual([[w["text"] for w in p["words"]] for p in words],
+                                         [line.split() for line in lines] * 4)
+                with self.subTest(name=name, side=side):
+                    hit = json.loads(self.run_reader("search", path, "--query", lines[2]))
+                    self.assertEqual((hit.get("page"), hit.get("offset")), (3, 0))
+
+    def test_latin_references_keep_their_digits_in_rtl_text(self):
+        # The two orders can look identical on an RTL line. Check both
+        # so a reader that always puts letters first cannot pass.
+        refs = [
+            "ABC-123", "AB123", "INV/024", "LOT.42", "ABC_123",
+            "ABC 123", "123 ABC", "50 USD", "USD 50",
+            "AB 12 34", "AB CD 123", "ABC 123 DEF 456",
+        ]
+        for language, pattern in (("he", "דוח {} סוף"), ("ar", "رقم {} هنا")):
+            path = self.root / f"{language}.pdf"
+            lines = [pattern.format(ref) for ref in refs]
+            with pymupdf.open() as doc:
+                for angle in (0, 90, 180, 270):
+                    page = doc.new_page()
+                    for i, line in enumerate(lines):
+                        box = pymupdf.Rect(25, 18 + i * 65, 540, 72 + i * 65)
+                        html = f'<div dir="rtl" style="font: 22px sans-serif">{line}</div>'
+                        self.assertGreater(page.insert_htmlbox(box, html)[0], 0)
+                    page.set_rotation(angle)
+                doc.save(path, deflate=True)
+            for order in ("stored", "position"):
+                with self.subTest(language=language, order=order):
+                    pages = self.run_reader("text", path, "--order", order).strip().split("\f")
+                    self.assertEqual([text.splitlines() for text in pages], [lines] * 4)
+                    words = json.loads(self.run_reader("words", path, "--order", order))["pages"]
+                    self.assertEqual([[w["text"] for w in p["words"]] for p in words],
+                                     [" ".join(lines).split()] * 4)
+            for ref in refs:
+                with self.subTest(language=language, query=ref):
+                    result = json.loads(self.run_reader("search", path, "--query", ref))
+                    self.assertEqual(result.get("page"), 1)
+                    self.assertEqual(result["offset"], "\n".join(lines).encode().index(ref.encode()))
+
     def test_text_stored_in_reading_order_is_not_reversed(self):
         for stored in ("abc", "abc def ghi", "abc 1,250 def", "abc 12 34 def", "abc 50% def",
                        "abc BIG CAT def ghi", "(abc) def", "abc def.", "a~bc d~e", "a2024 bcd"):

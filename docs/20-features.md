@@ -1,6 +1,6 @@
 # Feature catalogue
 
-This is the authoritative list of feature IDs, priorities and status. For the scope of v0.3.0, see the [changelog](../CHANGELOG.md).
+This is the authoritative list of feature IDs, priorities and status. For the scope of v0.3.1, see the [changelog](../CHANGELOG.md).
 
 **P0** is the minimum for phase one. It includes the offline submission workflow, document generation, extraction, editing and developer interfaces. **P1** identifies candidates for later releases. **P2** records ideas for discussion. See the [roadmap](../ROADMAP.md) for the sequence.
 

@@ -150,7 +150,8 @@ pub fn words(page: PageFacts, window: Option<Rect>) -> Vec<Word> {
         tangled: false,
         sideways: false,
     }
-    let glyphs = page.glyphs.view_of()
+    let marked = attached_marks(page.glyphs.view_of())
+    let glyphs = if marked.is_empty() { page.glyphs.view_of() } else { marked.view_of() }
     for i in 0..glyphs.len() { add_glyph(mut state, glyphs, i) }
     finish_line(mut state, glyphs, glyphs.len())
     let found = std.mem.take(mut state.found)
@@ -161,6 +162,117 @@ pub fn words(page: PageFacts, window: Option<Rect>) -> Vec<Word> {
         if intersects(found[i].bounds, area) { kept.push(found[i].clone()) }
     }
     kept
+}
+
+/// PDFium sometimes paints RTL vowel marks in a separate pass, inserting
+/// point-sized spaces before them. Keep the raw stream for chars. For words,
+/// attach a mark before it can start a new line or split its base letter.
+priv fn attached_marks(glyphs: [Glyph]) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < glyphs.len() {
+        if !is_mark(glyphs[at].scalar) {
+            at += 1
+            continue
+        }
+        let turn = glyphs[at].turn
+        let first = at
+        while first > copied && in_mark_run(glyphs, first - 1, turn) { first -= 1 }
+        at += 1
+        while at < glyphs.len() && in_mark_run(glyphs, at, turn) { at += 1 }
+        let run = glyphs[first..at]
+        let attached = mark_run(run, turn)
+        if attached.is_empty() { continue }
+        for n in copied..first { out.push(glyphs[n]) }
+        for n in 0..attached.len() { out.push(attached[n]) }
+        copied = at
+    }
+    if copied > 0 {
+        for n in copied..glyphs.len() { out.push(glyphs[n]) }
+    }
+    out
+}
+
+priv fn in_mark_run(glyphs: [Glyph], at: u64, turn: u64) -> bool {
+    let g = glyphs[at]
+    if g.scalar == 32 && !has_position(g.bounds) {
+        if at == 0 || at + 1 == glyphs.len() { return false }
+        let before = glyphs[at - 1]
+        let after = glyphs[at + 1]
+        return before.turn == turn && after.turn == turn
+            && (is_mark(before.scalar) || script_of(before.scalar) == .RightToLeft)
+            && (is_mark(after.scalar) || script_of(after.scalar) == .RightToLeft)
+    }
+    g.turn == turn && (is_mark(g.scalar) || script_of(g.scalar) == .RightToLeft)
+}
+
+/// Sweep bases and marks in reading order. The original order wins on a tie.
+/// If the marks cannot be placed confidently, leave this run untouched.
+priv fn mark_run(run: [Glyph], turn: u64) -> Vec<Glyph> {
+    let letters: Vec<u64> = []
+    let marks: Vec<u64> = []
+    for i in 0..run.len() {
+        if run[i].scalar == 32 { continue }
+        if !has_position(run[i].bounds) { return [] }
+        if is_mark(run[i].scalar) { marks.push(i) } else { letters.push(i) }
+    }
+    if letters.is_empty() { return [] }
+    let first = writing_frame(run[letters[0]].bounds, turn)
+    for i in 1..letters.len() {
+        let area = writing_frame(run[letters[i]].bounds, turn)
+        if area.top >= first.bottom || area.bottom <= first.top { return [] }
+    }
+    letters.sort_by { a, b => mark_order(run, turn, a, b) }
+    marks.sort_by { a, b => mark_order(run, turn, a, b) }
+    let out: Vec<Glyph> = []
+    let n: u64 = 0
+    for i in 0..letters.len() {
+        let letter = run[letters[i]]
+        let area = writing_frame(letter.bounds, turn)
+        // Rotations can move a generated space into a letter or omit it.
+        // Compare neighbouring base advances before attaching the marks.
+        if i > 0 {
+            let previous = run[letters[i - 1]]
+            let a = writing_frame(previous.advance, turn)
+            let b = writing_frame(letter.advance, turn)
+            let em = std.num.max(em_size(previous), em_size(letter))
+            if has_advance(a) && has_advance(b) && distance(a, b) * 6 > em
+                && distance(writing_frame(previous.bounds, turn), area) * 6 > em {
+                let separator = letter
+                separator.scalar = 32
+                out.push(separator)
+            }
+        }
+        let start = n
+        let bounds = letter.bounds
+        while n < marks.len() {
+            let mark = run[marks[n]]
+            let place = writing_frame(mark.bounds, turn)
+            if i + 1 < letters.len() && is_nearer(place, writing_frame(run[letters[i + 1]].bounds, turn), area) { break }
+            let em = em_size(letter)
+            let gap = std.num.max(area.top - place.bottom, place.top - area.bottom)
+            if gap * 2 > em || place.left + place.right < area.left * 2 - em / 5
+                || place.left + place.right > area.right * 2 + em / 5 { return [] }
+            bounds = union(bounds, mark.bounds)
+            n += 1
+        }
+        letter.bounds = bounds
+        out.push(letter)
+        // Marks belonging to one letter share its extent for line and gap checks.
+        for k in 0..n - start {
+            letter.scalar = run[marks[n - 1 - k]].scalar
+            out.push(letter)
+        }
+    }
+    out
+}
+
+priv fn mark_order(run: [Glyph], turn: u64, a: u64, b: u64) -> Ordering {
+    let left = writing_frame(run[a].bounds, turn)
+    let right = writing_frame(run[b].bounds, turn)
+    if left.left + left.right == right.left + right.right { return a.cmp(b) }
+    (right.left + right.right).cmp(left.left + left.right)
 }
 
 /// Joins words with one space inside a line and one newline between lines.
@@ -197,7 +309,9 @@ priv fn add_glyph(mut state: Assembly, glyphs: [Glyph], at: u64) {
     let advance = writing_frame(glyph.advance, glyph.turn)
     let em = em_size(glyph)
     if state.anchored && !state.broken {
-        if glyph.turn != state.turn || !shares_line(state, area, em) {
+        // An underscore sits below the baseline even inside an identifier.
+        let underscore = scalar == 95 || (at > 0 && glyphs[at - 1].scalar == 95)
+        if glyph.turn != state.turn || !shares_line(state, area, em, underscore) {
             finish_line(mut state, glyphs, at)
         } else if state.placed && has_gap(open_extent(state), state.advance, area, advance, std.num.max(em, state.last_em)) {
             finish_word(mut state, at)
@@ -292,7 +406,7 @@ priv fn writing_frame(area: Rect, turn: u64) -> Rect {
 /// Accepts a third of the shorter height as overlap with the latest word.
 /// A glyph that follows closely may also sit up to two fifths of an em above or below it,
 /// which keeps raised marks and quotes on their line.
-priv fn shares_line(state: Assembly, bounds: Rect, em: i64) -> bool {
+priv fn shares_line(state: Assembly, bounds: Rect, em: i64, underscore: bool) -> bool {
     let anchor = state.anchor
     let overlap = std.num.min(anchor.bottom, bounds.bottom) - std.num.max(anchor.top, bounds.top)
     let shorter = std.num.min(anchor.bottom - anchor.top, bounds.bottom - bounds.top)
@@ -301,7 +415,8 @@ priv fn shares_line(state: Assembly, bounds: Rect, em: i64) -> bool {
     let reach = std.num.max(em, state.last_em)
     let past_middle = bounds.left * 2 >= state.last.left + state.last.right
     let close = bounds.left - state.last.right <= reach
-    past_middle && close && (0 - overlap) * 5 <= reach * 2
+    let reverse = underscore && state.placed && bounds.right <= anchor.left && anchor.left - bounds.right <= reach / 3
+    ((past_middle && close) || reverse) && (0 - overlap) * 5 <= reach * 2
 }
 
 /// The next glyph follows the latest one or, stepping back, the start of the word.
@@ -356,12 +471,38 @@ priv fn settle_line(mut state: Assembly, glyphs: [Glyph]) {
     let order: Vec<u64> = Vec.with_capacity(count)
     if backward == 0 {
         settle_forward(mut state, glyphs, mut order, 0, count)
-    } else if backward > forward {
+    } else if backward > forward
+        || (backward == 1 && edge_reference(state.pieces.view_of(), glyphs))
+        || (state.pieces[0].script == .RightToLeft && state.pieces[count - 1].script == .RightToLeft) {
+        // A long Latin reference between RTL words can outnumber its surrounding text.
         settle_backward(mut state, glyphs, mut order, 0, count)
     } else {
         settle_mixed(mut state, glyphs, mut order)
     }
     apply_order(mut state, order.view_of())
+}
+
+/// A single RTL label may be outweighed by its Latin reference. PDFium
+/// inserts a point separator at that boundary. Preserve the ordinary space
+/// in a Latin label followed by an RTL translation.
+priv fn edge_reference(pieces: [Piece], glyphs: [Glyph]) -> bool {
+    let count = pieces.len()
+    if count < 2 { return false }
+    let starts = pieces[0].script == .RightToLeft
+    if !starts && pieces[count - 1].script != .RightToLeft { return false }
+    let boundary = if starts { 1 } else { count - 1 }
+    let a = pieces[boundary - 1]
+    let b = pieces[boundary]
+    if distance(a.area, b.area) > std.num.max(a.em, b.em) { return false }
+    let space = a.end
+    if pieces[boundary].first != space + 1 || !is_space(glyphs[space].scalar)
+        || has_position(glyphs[space].bounds) { return false }
+    for i in 0..count {
+        for j in pieces[i].first..pieces[i].end {
+            if is_between(glyphs[j].scalar, 48, 57) { return true }
+        }
+    }
+    false
 }
 
 /// Settles a line that has at least as many left to right words. PDFium keeps their order, so
@@ -401,7 +542,7 @@ priv fn settle_forward(mut state: Assembly, glyphs: [Glyph], mut order: Vec<u64>
 
 /// Settles a right to left run of words, and appends their order.
 priv fn settle_backward(mut state: Assembly, glyphs: [Glyph], mut order: Vec<u64>, first: u64, end: u64) {
-    let units = word_units(state.pieces.view_of(), first, end)
+    let units = word_units(state.pieces.view_of(), glyphs, state.turn, first, end)
     let turned = steps_right(units.view_of())
     let sorted = backward_order(units.view_of())
     for n in 0..units.len() {
@@ -427,16 +568,58 @@ priv fn settle_letters(mut state: Assembly, glyphs: [Glyph], index: u64, turned:
     rewrite(mut state, glyphs, index, letters.view_of(), sorted.view_of(), true)
 }
 
+/// A space inside a Latin reference has width along the writing direction.
+/// PDFium also inserts zero-width separators between independent RTL runs.
+/// Keep those in reading order, and never group across a column gap.
+priv fn reference_space(glyphs: [Glyph], turn: u64, number: Piece, prefix: Piece) -> bool {
+    if prefix.first != number.end + 1 { return false }
+    let gap = glyphs[number.end]
+    if !is_space(gap.scalar) { return false }
+    let space = writing_frame(gap.bounds, turn)
+    let em = std.num.max(number.em, prefix.em)
+    space.left < space.right && space.left >= prefix.area.left && space.right <= number.area.right
+        && distance(prefix.area, number.area) <= em
+}
+
 /// Groups each Latin phrase of a run with the numbers inside or after it. Other words stand alone.
-priv fn word_units(pieces: [Piece], first: u64, end: u64) -> Vec<Unit> {
+priv fn word_units(pieces: [Piece], glyphs: [Glyph], turn: u64, first: u64, end: u64) -> Vec<Unit> {
     let units: Vec<Unit> = []
+    let edge_label = (pieces[first].script == .RightToLeft) != (pieces[end - 1].script == .RightToLeft)
     let at = first
     while at < end {
         let stop = at + 1
         let area = pieces[at].area
+        // PDFium can deliver the numeric suffix before its Latin prefix.
+        // Order a spaced reference together but leave its two words intact.
+        if pieces[at].script == .Number {
+            while stop < end && pieces[stop].script == .Number
+                && lies_behind(pieces[stop].area, pieces[stop - 1].area)
+                && reference_space(glyphs, turn, pieces[stop - 1], pieces[stop]) {
+                area = joined(area, pieces[stop].area)
+                stop += 1
+            }
+            if stop < end && pieces[stop].script == .LeftToRight
+                && lies_behind(pieces[stop].area, pieces[stop - 1].area)
+                && (was_split(pieces[stop - 1], pieces[stop]) || reference_space(glyphs, turn, pieces[stop - 1], pieces[stop])) {
+                area = joined(area, pieces[stop].area)
+                units.push(Unit { first: at, base: stop, end: stop + 1, area: area, script: .LeftToRight })
+                at = stop + 1
+                continue
+            }
+            for i in at..stop {
+                units.push(Unit { first: i, base: i, end: i + 1, area: pieces[i].area, script: .Number })
+            }
+            at = stop
+            continue
+        }
         if pieces[at].script == .LeftToRight {
             let next = stop
             while next < end && pieces[next].script != .RightToLeft {
+                // A rotated page or a label at one edge can put the prefix first.
+                if (turn != 0 || edge_label) && next == at + 1 && pieces[next].script == .Number
+                    && (next + 1 == end || pieces[next + 1].script == .RightToLeft)
+                    && pieces[next].first == pieces[at].end + 1
+                    && !has_position(glyphs[pieces[at].end].bounds) { break }
                 next += 1
                 if pieces[next - 1].script != .Neutral { stop = next }
             }
@@ -1069,6 +1252,8 @@ test "right to left lines that step right are turned around" {
     assert(text_read_rightwards("fed cba") == hebrew("abc def"))
     assert(text_read_rightwards("fed 1,250 cba") == hebrew("abc 1,250 def"))
     assert(text_read_rightwards("ihg fed BIG CAT cba") == hebrew("abc BIG CAT def ghi"))
+    assert(text_read_rightwards("ihg fed cba BIG 12 CAT") == hebrew("BIG 12 CAT abc def ghi"))
+    assert(text_read_rightwards("fed BIG 12 cba") == hebrew("abc BIG 12 def"))
     // PDFium mirrors brackets that it reverses, and puts a mark before its letter.
     assert(text_read_rightwards("fed (cba)") == hebrew("(abc) def"))
     assert(text_read_rightwards("cb~a") == hebrew("a~bc"))

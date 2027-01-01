@@ -1,6 +1,6 @@
 # Command-line interface reference
 
-F-9003 covers a standalone program that calls the [Blood library](50-library-reference.md). This guide covers [building and running the v0.3.0 CLI](10-getting-started.md#build-from-source). Syntax, fields and exit codes may still change.
+F-9003 covers a standalone program that calls the [Blood library](50-library-reference.md). This guide covers [building and running the v0.3.1 CLI](10-getting-started.md#build-from-source). Syntax, fields and exit codes may still change.
 
 See [Read and inspect PDFs](#read-and-inspect-pdfs) for `inspect`, `chapters`, `annotations` and the separate `bloodypdf-read` commands.
 
@@ -63,9 +63,9 @@ Supported bookmarks are kept when their target page is selected. If `--pages` re
 
 ### Form fields
 
-Supported fields stay editable. When top-level field names repeat, the first keeps its name and later ones are numbered, so a second `Code` becomes `Code (2)`. Each renamed field has its own value, and filling one does not fill the other. Scripts or import tools that use the old name may need updating.
+Supported fields stay editable. When a parent has no name, its first named descendants count as top-level fields. When top-level field names repeat, the first keeps its name and later ones are numbered, so a second `Code` becomes `Code (2)` unless that name is already taken. In that case the command uses the next free number. Each renamed field has its own value, and filling one does not fill the other. Scripts or import tools that use the old name may need updating.
 
-The command keeps supported standard fonts, simple embedded Type 1C and TrueType fonts, and alignment from each input. Widgets for the same field on a repeated page stay linked to each other. Editing the copy leaves the original page unchanged. Check the fonts, values and behavior before relying on the result. Several top-level fields without a name cannot be told apart, so the command refuses them with exit code 3.
+The command keeps supported standard fonts, simple embedded Type 1C and TrueType fonts, and alignment from each input. Widgets for the same field on a repeated page stay linked to each other. Editing the copy leaves the original page unchanged. Check the fonts, values and behavior before relying on the result. If the inputs have more than one unnamed root field, the command refuses the merge with exit code 3, even when the children have different names. It also refuses a dotted field name that overlaps another root name, or a generated name that would exceed the 65,536-byte limit after UTF-16 encoding.
 
 ### Attachments
 
