@@ -215,6 +215,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (zoom_message(m, wp, lp)) return m == WM_SETCURSOR;
     switch (m) {
     case WM_COMMAND: if (lp || HIWORD(wp) != 1 || !key_held || !runs_once(LOWORD(wp))) on_command(wp, lp); return 0;
+    case WM_TIMER: if (wp == TOOLS_TIMER) { tools_poll(); return 0; } break;
     case WM_CLOSE: request_quit(); return 0;
     case WM_SETFOCUS: SetFocus(back && IsWindowEnabled(back) ? back : ui_item(ID_ADD)); return 0;
     case WM_ACTIVATE:
@@ -320,10 +321,12 @@ static int32_t take_event(void) {
 }
 
 static void ui_dispatch(MSG *m) {
-    HACCEL keys = GetFocus() == ui_item(ID_TARGET) ? ui.edit_keys : ui.keys;
+    HWND focus = GetFocus();
+    int editing = focus == ui_item(ID_TARGET) || focus == ui_item(ID_STATUS);
+    HACCEL keys = editing ? ui.edit_keys : ui.keys;
     key_held = (m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN) && (HIWORD(m->lParam) & KF_REPEAT);
     if (key_held && m->wParam == VK_RETURN && runs_once(GetDlgCtrlID(GetFocus()))) return;
-    if (m->message == WM_CHAR && m->hwnd == ui_item(ID_TARGET) && ui_select_all(m->hwnd, m->wParam)) return;
+    if (m->message == WM_CHAR && editing && m->hwnd == focus && ui_select_all(focus, m->wParam)) return;
     if (TranslateAcceleratorW(ui.window, keys, m) || IsDialogMessageW(ui.window, m)) return;
     TranslateMessage(m);
     DispatchMessageW(m);
@@ -392,8 +395,8 @@ void bp_ui_copy(uint8_t *out, size_t n) {
 }
 
 void bp_ui_update(uint64_t pages, uint64_t selected, uint64_t flags, const uint8_t *status, size_t n) {
-    int bytes = status ? (int)min(n, (size_t)1023) : 0, chars;
-    WCHAR text[1024];
+    WCHAR small[1024], *text = small;
+    int chars = 0;
     if (!ui.window) return;
     drag_stop(); /* ui_refresh selects the new page below. */
     ui.pages = (int)min(pages, (uint64_t)INT_MAX - 1);
@@ -401,9 +404,19 @@ void bp_ui_update(uint64_t pages, uint64_t selected, uint64_t flags, const uint8
     ui.flags = flags;
     preview_render();
     ui_refresh();
-    chars = bytes ? MultiByteToWideChar(CP_UTF8, 0, (const char *)status, bytes, text, 1023) : 0;
-    text[chars] = 0;
-    ui_set_status(text);
+    /* A failed import can include many paths. Convert the complete UTF-8 message
+       so a file name or a later failure is never cut at an arbitrary byte. */
+    if (status && n) {
+        if (n >= sizeof small / sizeof small[0]) text = n < INT_MAX ? malloc((n + 1) * sizeof *text) : NULL;
+        if (text) chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)status, (int)n, text, (int)n);
+    }
+    if (status && n && !chars) {
+        ui_set_status(L"Could not display the full report. Try fewer files at a time.");
+    } else {
+        text[chars] = 0;
+        ui_set_status(text);
+    }
+    if (text != small) free(text);
     if (!ui.flush) return;
     /* The write may start next and block painting, so show the pending state now. */
     RedrawWindow(ui.window, NULL, NULL, RDW_UPDATENOW | RDW_ALLCHILDREN);
@@ -417,6 +430,7 @@ void bp_ui_preview(const uint8_t *pdf, size_t n) {
 
 void bp_ui_close(void) {
     UiEvent *e;
+    tools_detach();
     if (ui.window) DestroyWindow(ui.window);
     if (ui.keys) DestroyAcceleratorTable(ui.keys);
     if (ui.edit_keys) DestroyAcceleratorTable(ui.edit_keys);

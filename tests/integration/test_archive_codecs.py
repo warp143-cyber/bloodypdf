@@ -92,6 +92,9 @@ def macho(needed, payload="", kind=LC_LOAD_DYLIB, rpaths=()):
     versions = struct.pack("<3I", 2, 0x10000, 0x10000)
     commands = [command(LC_RPATH, b"", path) for path in rpaths]
     commands += [command(item, versions, name) for item, name in zip(kinds, needed)]
+    # The executable segment covers the header, commands and fixture payload.
+    size = 32 + sum(map(len, commands)) + 72 + len(payload.encode())
+    commands.append(struct.pack("<II16s4Q4I", 0x19, 72, b"__TEXT", 0, size, 0, size, 7, 5, 0, 0))
     body = b"".join(commands)
     header = struct.pack(
         "<8I", 0xFEEDFACF, 0x0100000C, 0, 2, len(commands), len(body), 0, 0
@@ -147,7 +150,7 @@ def malformed_macho(target):
     return {
         "truncated commands": valid[: MACHO_COMMAND + 10],
         "commands out of file": patched(valid, MACHO_SIZE, UNMAPPED),
-        "more commands than space": patched(valid, MACHO_COUNT, len(LEAN[target]) + 1),
+        "more commands than space": patched(valid, MACHO_COUNT, len(LEAN[target]) + 2),
         "empty command": patched(valid, MACHO_COMMAND + 4, 0),
         "command out of table": patched(valid, MACHO_COMMAND + 4, UNMAPPED),
         "library name out of command": patched(valid, MACHO_COMMAND + 8, UNMAPPED),

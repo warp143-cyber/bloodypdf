@@ -158,7 +158,7 @@ priv fn turned_photo(mut source: image.Image, orientation: u32, adjust: PhotoAdj
 priv fn render_sheet(sources: [Source], a: u64, b: Option<u64>, settings: PhotoSettings,
                       quality: Option<u32>, edge: Option<u32>) -> Result {
     let first = adjust_for(sources[a], settings, quality, edge)
-    let left_turn = jpeg_orientation(sources[a].bytes.view_of())
+    let left_turn = photo_orientation(sources[a].bytes.view_of())
     let left_raw = decode_photo(sources[a].bytes.view_of()) ?? return invalid(sources[a].name, "decode_failed")
     if crop_outside(left_raw.w, left_raw.h, left_turn, first) { return invalid(sources[a].name, "invalid_crop") }
     first = without_full_crop(left_raw.w, left_raw.h, left_turn, first)
@@ -167,7 +167,7 @@ priv fn render_sheet(sources: [Source], a: u64, b: Option<u64>, settings: PhotoS
     let pair: Option<PairPlacement> = .None
     if b is .Some(index) {
         let second = adjust_for(sources[index], settings, quality, edge)
-        let turn = jpeg_orientation(sources[index].bytes.view_of())
+        let turn = photo_orientation(sources[index].bytes.view_of())
         let raw = decode_photo(sources[index].bytes.view_of()) ?? return invalid(sources[index].name, "decode_failed")
         if crop_outside(raw.w, raw.h, turn, second) { return invalid(sources[index].name, "invalid_crop") }
         second = without_full_crop(raw.w, raw.h, turn, second)

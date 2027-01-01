@@ -166,6 +166,9 @@ priv fn check_attachment_sizes(files: Vec<EmbeddedItem>) fails { pdf.Error } {
     let text_bytes: u64 = 0
     for i in 0..files.len() {
         stream_bytes = add_attachment_bytes(stream_bytes, files[i].stream.len(), max_book_bytes())?
+        if files[i].unicode_stream is .Some(other) {
+            stream_bytes = add_attachment_bytes(stream_bytes, other.len(), max_book_bytes())?
+        }
         text_bytes = add_attachment_bytes(text_bytes, files[i].name.len(), PART_VALUE_MAX_BYTES)?
         text_bytes = add_attachment_bytes(text_bytes, files[i].file.len(), PART_VALUE_MAX_BYTES)?
         text_bytes = add_attachment_bytes(text_bytes, files[i].unicode_file.len(), PART_VALUE_MAX_BYTES)?
@@ -189,6 +192,10 @@ priv fn add_attachment(
     let copied = std.bytes.Bytes.with_capacity(file.stream.len())
     copied.push_bytes(file.stream.view_of())
     let stream = add_body(mut edits, copied.into_vec())?
+    let unicode_stream = stream
+    if file.unicode_stream is .Some(other) {
+        unicode_stream = add_body(mut edits, other.clone())?
+    }
 
     let spec = std.bytes.Bytes.new()
     part_value_text(mut spec, "<< /Type /Filespec /F ")?
@@ -199,7 +206,7 @@ priv fn add_attachment(
         part_value_text(mut spec, " /Desc ")?
         write_utf16(mut spec, file.description)?
     }
-    part_value_text(mut spec, " /EF << /F $stream 0 R /UF $stream 0 R >> >>")?
+    part_value_text(mut spec, " /EF << /F $stream 0 R /UF $unicode_stream 0 R >> >>")?
     return add_body(mut edits, spec.into_vec())?
 }
 

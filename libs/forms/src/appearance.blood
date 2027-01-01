@@ -1,0 +1,798 @@
+namespace forms
+
+/// Smallest and largest accepted widget edge, in points.
+priv const APPEARANCE_MIN_EDGE: f64 = 0.01
+priv const APPEARANCE_MAX_EDGE: f64 = 14400.0
+
+/// Input bytes allowed for one line. No accepted widget is wide enough for more.
+priv const APPEARANCE_MAX_TEXT: u64 = 65536
+
+/// Longest spelling accepted for one decimal number.
+priv const APPEARANCE_MAX_DECIMAL: u64 = 256
+
+/// Smallest font size drawn, and the largest one that automatic sizing picks.
+priv const APPEARANCE_MIN_SIZE: f64 = 4.0
+priv const APPEARANCE_AUTO_SIZE: f64 = 12.0
+
+/// Space kept between the border and the text on the left and right.
+priv const APPEARANCE_PADDING: f64 = 2.0
+
+/// Vertical glyph extents for a font size of one. They cover all supported fonts.
+/// Accented capitals reach higher than every other supported character.
+priv const APPEARANCE_ASCENT: f64 = 0.79
+priv const APPEARANCE_ACCENT_ASCENT: f64 = 0.97
+priv const APPEARANCE_DESCENT: f64 = 0.25
+
+/// Absorbs f64 rounding when text exactly fills its room.
+priv const APPEARANCE_SLACK: f64 = 0.001
+
+/// Size and decoration of one widget. An empty color paints nothing.
+priv struct AppearanceFrame {
+    priv width: f64,
+    priv height: f64,
+    priv border: f64,
+    priv border_color: Vec<f64>,
+    priv background: Vec<f64>,
+}
+
+/// Font size and baseline start of the line.
+@derive(Copy)
+priv struct AppearanceLine {
+    priv size: f64,
+    priv x: f64,
+    priv y: f64,
+}
+
+/// Builds the complete body of a normal appearance stream that shows `text` on one line.
+/// Choice fields pass the display label. List appearances instead show the rows that fit
+/// from option `top` and highlight option `selected`. Other fields ignore both.
+/// Text that cannot be encoded or does not fit fails instead of being changed or clipped.
+priv fn text_appearance(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: Widget,
+    font: FormFont,
+    text: str,
+    selected: u64 = 0,
+    top: u64 = 0,
+) -> Vec<u8> fails { pdf.Error } {
+    if validate_is_toggle(widget) || !validate_is_supported(widget) {
+        fail .Unsupported { what: "text appearance for this field type" }
+    }
+    if font.number == 0 {
+        fail .InvalidPageTree { msg: "a form font has no object number" }
+    }
+    let frame = appearance_frame(data, mut doc, widget)?
+    let content = appearance_decoration(frame)?
+    if widget.field.kind == "list" {
+        content.push(list_rows(frame, font, widget.field.choices.view_of(), selected, top)?)
+    } else {
+        let codes = appearance_encode(text, font.compatible.view_of())?
+        content.push(appearance_text(frame, font, codes.view_of(), false)?)
+    }
+
+    let width = form_number(frame.width)?
+    let height = form_number(frame.height)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Type /XObject /Subtype /Form /BBox [0 0 ${width} ${height}]")
+    out.push_str(" /Resources << /Font << /F0 ${font.number} 0 R")
+    // With no form-level /DR, the next edit must resolve the original /DA name here.
+    if font.resource != "F0" {
+        out.push_str(" ")
+        form_name(mut out, font.resource)?
+        out.push_str(" ${font.number} 0 R")
+    }
+    out.push_str(" >> >>")
+    out.push_str(" /Length ${content.len()} >>\nstream\n")
+    out.push_str(content)
+    out.push_str("\nendstream")
+    return out.into_vec()
+}
+
+/// Reads the size, colors and border of a widget.
+priv fn appearance_frame(data: [u8], mut doc: pdf.Doc, widget: Widget) -> AppearanceFrame fails { pdf.Error } {
+    if widget.field.bounds.len() != 4 {
+        fail .InvalidPageTree { msg: "a widget Rect does not have four numbers" }
+    }
+    let width = widget.field.bounds[2] - widget.field.bounds[0]
+    let height = widget.field.bounds[3] - widget.field.bounds[1]
+    if !appearance_is_edge(width) || !appearance_is_edge(height) {
+        fail .InvalidPageTree { msg: "a widget Rect has an impossible size" }
+    }
+    let background: Vec<f64> = []
+    let border_color: Vec<f64> = []
+    if choice_lookup(data, mut doc, widget.dict, "MK")? is .Some(style) {
+        if !choice_is_dict(doc, style) {
+            fail .InvalidPageTree { msg: "a widget MK is not a dictionary" }
+        }
+        appearance_check_rotation(data, mut doc, style)?
+        background = appearance_color(data, mut doc, style, "BG")?
+        border_color = appearance_color(data, mut doc, style, "BC")?
+    }
+    let border: f64 = 0.0
+    if !border_color.is_empty() {
+        border = appearance_border(data, mut doc, widget.dict)?
+    }
+    // The negated test also rejects a value that is not a number.
+    if !(border >= 0.0 && border * 2.0 < width && border * 2.0 < height) {
+        fail .InvalidPageTree { msg: "a widget border does not fit its Rect" }
+    }
+    return AppearanceFrame {
+        width: width,
+        height: height,
+        border: border,
+        border_color: border_color,
+        background: background,
+    }
+}
+
+priv fn appearance_is_edge(length: f64) -> bool {
+    return length >= APPEARANCE_MIN_EDGE && length <= APPEARANCE_MAX_EDGE
+}
+
+/// Refuses turned widgets, because their text would need a turned coordinate system.
+priv fn appearance_check_rotation(data: [u8], mut doc: pdf.Doc, style: pdf.ObjId) fails { pdf.Error } {
+    let entry = choice_lookup(data, mut doc, style, "R")?
+    let .Some(id) = entry else { return }
+    let upright = match (pdf.arena_get(doc.arena, id)) {
+        .Int(turn) => turn % 360 == 0,
+        _ => fail .InvalidPageTree { msg: "a widget rotation is not an integer" },
+    }
+    if !upright {
+        fail .Unsupported { what: "rotated form widget" }
+    }
+}
+
+/// Reads a gray or RGB color. A missing or empty array is transparent.
+priv fn appearance_color(
+    data: [u8],
+    mut doc: pdf.Doc,
+    style: pdf.ObjId,
+    key: str,
+) -> Vec<f64> fails { pdf.Error } {
+    let color: Vec<f64> = []
+    let entry = choice_lookup(data, mut doc, style, key)?
+    let .Some(id) = entry else { return color }
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "a widget color is not an array" }
+    }
+    if len == 4 {
+        fail .Unsupported { what: "CMYK form widget color" }
+    }
+    if len != 0 && len != 1 && len != 3 {
+        fail .InvalidPageTree { msg: "a widget color has a wrong number of components" }
+    }
+    for i in 0..len.to_u64() {
+        let part = appearance_element(data, mut doc, start.to_u64() + i)?
+        if !(part >= 0.0 && part <= 1.0) {
+            fail .InvalidPageTree { msg: "a widget color component is out of range" }
+        }
+        color.push(part)
+    }
+    return color
+}
+
+/// Reads the border width from `BS`, or from `Border` when `BS` is absent.
+priv fn appearance_border(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> f64 fails { pdf.Error } {
+    if choice_lookup(data, mut doc, dict, "BS")? is .Some(style) {
+        if !choice_is_dict(doc, style) {
+            fail .InvalidPageTree { msg: "a widget BS is not a dictionary" }
+        }
+        let width: f64 = 1.0
+        if choice_lookup(data, mut doc, style, "W")? is .Some(id) {
+            width = appearance_number(data, mut doc, id)?
+        }
+        if width != 0.0 {
+            appearance_check_solid(data, mut doc, style)?
+        }
+        return width
+    }
+    let entry = choice_lookup(data, mut doc, dict, "Border")?
+    let .Some(id) = entry else { return 1.0 }
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "a widget Border is not an array" }
+    }
+    if len < 3 {
+        fail .InvalidPageTree { msg: "a widget Border has too few entries" }
+    }
+    let width = appearance_element(data, mut doc, start.to_u64() + 2)?
+    if len > 3 && width != 0.0 {
+        fail .Unsupported { what: "dashed form widget border" }
+    }
+    return width
+}
+
+/// Accepts only solid borders, which are also the default.
+priv fn appearance_check_solid(data: [u8], mut doc: pdf.Doc, style: pdf.ObjId) fails { pdf.Error } {
+    let entry = choice_lookup(data, mut doc, style, "S")?
+    let .Some(id) = entry else { return }
+    let .Name(span) = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "a widget border style is not a name" }
+    }
+    if pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span) != "S" {
+        fail .Unsupported { what: "form widget border style" }
+    }
+}
+
+/// Reads one number from the arena's shared array storage.
+priv fn appearance_element(data: [u8], mut doc: pdf.Doc, index: u64) -> f64 fails { pdf.Error } {
+    let id = choice_element(data, mut doc, index)?
+    return appearance_number(data, mut doc, id)?
+}
+
+/// Reads an already resolved number.
+priv fn appearance_number(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> f64 fails { pdf.Error } {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Int(whole) => whole.to_f64(),
+        .Real(span) => appearance_decimal(data, doc, span)?,
+        _ => fail .InvalidPageTree { msg: "a widget style value is not a number" },
+    }
+}
+
+priv fn appearance_decimal(data: [u8], doc: pdf.Doc, span: pdf.ByteSpan) -> f64 fails { pdf.Error } {
+    if span.len > APPEARANCE_MAX_DECIMAL {
+        fail .LimitExceeded { what: "widget style number" }
+    }
+    let raw = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    let .Some(text) = choice_decimal_text(raw) else {
+        fail .InvalidPageTree { msg: "a widget style contains a malformed number" }
+    }
+    return match (try std.num.parse_f64(text)) {
+        .Ok(number) => number,
+        .Err(_) => fail .InvalidPageTree { msg: "a widget style contains a malformed number" },
+    }
+}
+
+/// Converts text to WinAnsi. The accepted characters have the same code in Unicode.
+priv fn appearance_encode(text: str, compatible: [bool] = []) -> Vec<u8> fails { pdf.Error } {
+    if text.len() > APPEARANCE_MAX_TEXT {
+        fail .LimitExceeded { what: "form text" }
+    }
+    let codes: Vec<u8> = []
+    for c in text.chars() {
+        if !validate_is_printable(c) {
+            fail .Unsupported { what: "form text character" }
+        }
+        if compatible.len() != 0 && !compatible[c.to_u64()] {
+            fail .Unsupported { what: "form font glyph incompatible with WinAnsi" }
+        }
+        codes.push(c.to_u8())
+    }
+    return codes
+}
+
+/// Paints the background and then the border, which lies fully inside the widget.
+priv fn appearance_decoration(frame: AppearanceFrame) -> str fails { pdf.Error } {
+    let out = ""
+    if !frame.background.is_empty() {
+        let width = form_number(frame.width)?
+        let height = form_number(frame.height)?
+        out.push("q\n")
+        out.push(appearance_paint(frame.background.view_of(), "g", "rg")?)
+        out.push("0 0 ${width} ${height} re\nf\nQ\n")
+    }
+    if !frame.border_color.is_empty() && frame.border > 0.0 {
+        let line = form_number(frame.border)?
+        let edge = form_number(frame.border / 2.0)?
+        let width = form_number(frame.width - frame.border)?
+        let height = form_number(frame.height - frame.border)?
+        out.push("q\n")
+        out.push(appearance_paint(frame.border_color.view_of(), "G", "RG")?)
+        out.push("${line} w\n${edge} ${edge} ${width} ${height} re\nS\nQ\n")
+    }
+    return out
+}
+
+/// Writes a color with the operator that matches its component count.
+priv fn appearance_paint(color: [f64], gray: str, rgb: str) -> str fails { pdf.Error } {
+    let out = ""
+    for i in 0..color.len() {
+        out.push(form_number(color[i])?)
+        out.push(" ")
+    }
+    if color.len() == 1 {
+        out.push(gray)
+    } else {
+        out.push(rgb)
+    }
+    out.push("\n")
+    return out
+}
+
+/// Check the actual color selected by the default appearance against a solid fill.
+/// A transparent background depends on the underlying page. Device CMYK uses a
+/// simple subtractive approximation because the viewer chooses the color profile.
+priv fn appearance_contrasts(color: str, background: [f64]) -> bool {
+    if background.is_empty() { return true }
+    // form_font_operator emits one normalized gray, RGB or CMYK instruction.
+    let parts = color.split(" ")
+    let channels: Vec<f64> = []
+    for i in 0..parts.len() - 1 {
+        let .Some(component) = form_font_decimal(parts[i]) else { return false }
+        channels.push(component)
+    }
+    if channels.len() != 1 && channels.len() != 3 && channels.len() != 4 { return false }
+    // Reject colors within one 8-bit step in every channel.
+    for i in 0..3 {
+        let bg = if background.len() == 1 { background[0] } else { background[i] }
+        let fg = if channels.len() == 1 { channels[0] } else { channels[i] }
+        if channels.len() == 4 {
+            fg = 1.0 - fg - channels[3]
+            if fg < 0.0 { fg = 0.0 }
+        }
+        if (fg - bg) * 255.0 > 1.0 || (bg - fg) * 255.0 > 1.0 { return true }
+    }
+    return false
+}
+
+/// Writes the marked text section that viewers replace when the field is edited.
+priv fn appearance_text(
+    frame: AppearanceFrame,
+    font: FormFont,
+    codes: [u8],
+    at_top: bool,
+) -> str fails { pdf.Error } {
+    // Checked before the empty case, so an unsupported font never passes.
+    let widths = appearance_widths(font.base)?
+    if font.alignment > 2 {
+        fail .InvalidPageTree { msg: "a form field has an unknown text alignment" }
+    }
+    if codes.len() == 0 {
+        return "/Tx BMC\nEMC"
+    }
+    if !appearance_contrasts(font.color, frame.background.view_of()) {
+        fail .Unsupported { what: "form text indistinguishable from its background" }
+    }
+    let line = appearance_line(frame, font, widths.view_of(), codes, at_top)?
+    let size = form_number(line.size)?
+    let x = form_number(line.x)?
+    let y = form_number(line.y)?
+    let shown = appearance_hex(codes)
+    return "/Tx BMC\nq\nBT\n/F0 ${size} Tf\n${font.color}\n${x} ${y} Td\n<${shown}> Tj\nET\nQ\nEMC"
+}
+
+/// Picks the font size and position. A fixed font size is never changed.
+priv fn appearance_line(
+    frame: AppearanceFrame,
+    font: FormFont,
+    widths: [u64],
+    codes: [u8],
+    at_top: bool,
+) -> AppearanceLine fails { pdf.Error } {
+    let inset = frame.border + APPEARANCE_PADDING
+    let room_x = frame.width - inset * 2.0
+    let room_y = frame.height - frame.border * 2.0
+    if !(room_x > 0.0 && room_y > 0.0) {
+        fail .LimitExceeded { what: "form text space" }
+    }
+    let ascent = appearance_ascent(codes)
+    let tall = ascent + APPEARANCE_DESCENT
+    let wide = appearance_units(widths, codes).to_f64() / 1000.0
+    let size = font.size
+    if size == 0.0 {
+        size = appearance_auto_size(room_x / wide, room_y / tall)
+    }
+    if !(size >= APPEARANCE_MIN_SIZE) {
+        fail .LimitExceeded { what: "minimum form text size" }
+    }
+    let spare = room_x - size * wide
+    if spare < -APPEARANCE_SLACK || size * tall > room_y + APPEARANCE_SLACK {
+        fail .LimitExceeded { what: "form text space" }
+    }
+    let x = inset
+    if font.alignment == 1 {
+        x = inset + spare / 2.0
+    } else if font.alignment == 2 {
+        x = inset + spare
+    }
+    // Accents lower the baseline only when they would otherwise cross the border.
+    let highest = frame.height - frame.border - size * ascent
+    let middle = (frame.height - size * (APPEARANCE_ASCENT + APPEARANCE_DESCENT)) / 2.0
+    let y = middle + size * APPEARANCE_DESCENT
+    if at_top || y > highest {
+        y = highest
+    }
+    return AppearanceLine { size: size, x: x, y: y }
+}
+
+/// Rounds down to hundredths, so the written size still fits. Both limits are positive.
+priv fn appearance_auto_size(by_width: f64, by_height: f64) -> f64 {
+    let size = APPEARANCE_AUTO_SIZE
+    if by_width < size {
+        size = by_width
+    }
+    if by_height < size {
+        size = by_height
+    }
+    return (size * 100.0).to_u64().to_f64() / 100.0
+}
+
+priv fn appearance_ascent(codes: [u8]) -> f64 {
+    for i in 0..codes.len() {
+        if codes[i] >= 192 && codes[i] <= 222 {
+            return APPEARANCE_ACCENT_ASCENT
+        }
+    }
+    return APPEARANCE_ASCENT
+}
+
+/// Adds the advance widths in thousandths of the font size.
+/// The table skips the codes from 127 to 159, which the encoder never returns.
+priv fn appearance_units(widths: [u64], codes: [u8]) -> u64 {
+    let total: u64 = 0
+    for i in 0..codes.len() {
+        let code = codes[i].to_u64()
+        let slot = if code < 127 { code - 32 } else { code - 65 }
+        total += widths[slot]
+    }
+    return total
+}
+
+/// Hex strings need no escapes for parentheses, backslashes or accents.
+priv fn appearance_hex(codes: [u8]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..codes.len() {
+        let high = codes[i].to_u64() / 16
+        let low = codes[i].to_u64() % 16
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    return out
+}
+
+/// Returns the advance widths of a standard font for codes 32 to 126 and 160 to 255.
+priv fn appearance_widths(base: str) -> Vec<u64> fails { pdf.Error } {
+    if base == "Helvetica" || base == "Helvetica-Oblique" {
+        return appearance_helvetica()
+    }
+    if base == "Helvetica-Bold" || base == "Helvetica-BoldOblique" {
+        return appearance_helvetica_bold()
+    }
+    if base == "Times-Roman" {
+        return appearance_times()
+    }
+    if base == "Times-Bold" {
+        return appearance_times_bold()
+    }
+    if base == "Times-Italic" {
+        return appearance_times_italic()
+    }
+    if base == "Times-BoldItalic" {
+        return appearance_times_bold_italic()
+    }
+    if base == "Courier" || base == "Courier-Bold" || base == "Courier-Oblique" || base == "Courier-BoldOblique" {
+        return Vec.filled<u64>(191, 600)
+    }
+    fail .Unsupported { what: "form font" }
+}
+
+// Each table row starts at code 32, 48, 64, 80, 96, 112, 160, 176, 192, 208, 224 or 240.
+
+priv fn appearance_helvetica() -> Vec<u64> {
+    return [
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+        333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+        278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+        400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+        667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+        722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+        556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+    ]
+}
+
+priv fn appearance_helvetica_bold() -> Vec<u64> {
+    return [
+        278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+        975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+        333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+        611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+        278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+        400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+        722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+        722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+        556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+        611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+    ]
+}
+
+priv fn appearance_times() -> Vec<u64> {
+    return [
+        250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278,
+        500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444,
+        921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+        556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500,
+        333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
+        500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+        250, 333, 500, 500, 500, 500, 200, 500, 333, 760, 276, 500, 564, 333, 760, 333,
+        400, 564, 300, 300, 333, 500, 453, 250, 333, 300, 310, 500, 750, 750, 750, 444,
+        722, 722, 722, 722, 722, 722, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+        722, 722, 722, 722, 722, 722, 722, 564, 722, 722, 722, 722, 722, 722, 556, 500,
+        444, 444, 444, 444, 444, 444, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+        500, 500, 500, 500, 500, 500, 500, 564, 500, 500, 500, 500, 500, 500, 500, 500,
+    ]
+}
+
+priv fn appearance_times_bold() -> Vec<u64> {
+    return [
+        250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+        500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+        930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+        611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500,
+        333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500,
+        556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+        250, 333, 500, 500, 500, 500, 220, 500, 333, 747, 300, 500, 570, 333, 747, 333,
+        400, 570, 300, 300, 333, 556, 540, 250, 333, 300, 330, 500, 750, 750, 750, 500,
+        722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 389, 389, 389, 389,
+        722, 722, 778, 778, 778, 778, 778, 570, 778, 722, 722, 722, 722, 722, 611, 556,
+        500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+        500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 500, 556, 500,
+    ]
+}
+
+priv fn appearance_times_italic() -> Vec<u64> {
+    return [
+        250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278,
+        500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500,
+        920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722,
+        611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422, 500,
+        333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500,
+        500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541,
+        250, 389, 500, 500, 500, 500, 275, 500, 333, 760, 276, 500, 675, 333, 760, 333,
+        400, 675, 300, 300, 333, 500, 523, 250, 333, 300, 310, 500, 750, 750, 750, 500,
+        611, 611, 611, 611, 611, 611, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+        722, 667, 722, 722, 722, 722, 722, 675, 722, 722, 722, 722, 722, 556, 611, 500,
+        500, 500, 500, 500, 500, 500, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+        500, 500, 500, 500, 500, 500, 500, 675, 500, 500, 500, 500, 500, 444, 500, 444,
+    ]
+}
+
+priv fn appearance_times_bold_italic() -> Vec<u64> {
+    return [
+        250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+        500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+        832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722,
+        611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570, 500,
+        333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500,
+        500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570,
+        250, 389, 500, 500, 500, 500, 220, 500, 333, 747, 266, 500, 606, 333, 747, 333,
+        400, 570, 300, 300, 333, 576, 500, 250, 333, 300, 300, 500, 750, 750, 750, 500,
+        667, 667, 667, 667, 667, 667, 944, 667, 667, 667, 667, 667, 389, 389, 389, 389,
+        722, 722, 722, 722, 722, 722, 722, 570, 722, 722, 722, 722, 722, 611, 611, 500,
+        500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+        500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444,
+    ]
+}
+
+priv fn appearance_test_font(base: str, size: f64, alignment: u64) -> FormFont {
+    return FormFont { compatible: [], resource: "F0", color: "0 g", number: 9, base: base.clone(), size: size, alignment: alignment }
+}
+
+/// Draws a widget of the given size whose dictionary also holds `entries`.
+priv fn appearance_test_draw(
+    entries: str,
+    kind: str,
+    width: f64,
+    height: f64,
+    font: FormFont,
+    text: str,
+) -> str fails { pdf.Error } {
+    let bytes = choice_sample_pdf("<< /Subtype /Widget ${entries} >>", "0.5")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let widget = validate_sample("a", kind, 4, [text.clone()])?
+    widget.dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    widget.field.bounds = [10.0, 20.0, 10.0 + width, 20.0 + height]
+    let drawn = text_appearance(bytes.view_of(), mut doc, widget, font, text)?
+    return std.text.from_utf8_slice(drawn.view_of()) ?? "not text"
+}
+
+/// Draws a 100 by 20 text field in Courier at size 10, or names the kind of failure.
+priv fn appearance_test_style(entries: str) -> str {
+    return appearance_test_outcome(entries, "text", 100.0, 20.0, appearance_test_font("Courier", 10.0, 0), "abcd")
+}
+
+priv fn appearance_test_outcome(
+    entries: str,
+    kind: str,
+    width: f64,
+    height: f64,
+    font: FormFont,
+    text: str,
+) -> str {
+    return match (try appearance_test_draw(entries, kind, width, height, font, text)) {
+        .Ok(_) => "drawn",
+        .Err(error) => match (error) {
+            .InvalidPageTree { .. } => "malformed",
+            .LimitExceeded { .. } => "limit",
+            .Unsupported { .. } => "unsupported",
+            _ => "other",
+        },
+    }
+}
+
+priv fn appearance_test_text(text: str) -> str {
+    return appearance_test_outcome("", "text", 100.0, 20.0, appearance_test_font("Helvetica", 0.0, 0), text)
+}
+
+test "appearance is a complete form stream with its own font" {
+    let font = appearance_test_font("Helvetica", 10.0, 0)
+    let drawn = appearance_test_draw("", "text", 100.0, 20.0, font, "Hi")?
+    let width = form_number(100.0)?
+    let height = form_number(20.0)?
+    assert(drawn.starts_with("<< /Type /XObject /Subtype /Form /BBox [0 0 ${width} ${height}]"))
+    assert(drawn.contains("/Resources << /Font << /F0 9 0 R >> >>"))
+    assert(drawn.contains("/F0 ${form_number(10.0)?} Tf\n0 g\n"))
+    assert(drawn.contains("<4869> Tj"))
+    assert(drawn.ends_with("\nendstream"))
+    let start = (drawn.find("stream\n")?) + 7
+    let length = drawn.len() - start - 10
+    assert(drawn.contains("/Length ${length} >>\nstream\n"))
+}
+
+test "appearance encodes accents and delimiters as WinAnsi" {
+    let font = appearance_test_font("Times-Roman", 0.0, 0)
+    let drawn = appearance_test_draw("", "combo", 100.0, 20.0, font, "(é)\\ÿ")?
+    assert(drawn.contains("<28E9295CFF> Tj"))
+}
+
+test "appearance refuses characters it cannot show" {
+    assert(appearance_test_text("é") == "drawn")
+    assert(appearance_test_text("Ā") == "unsupported")
+    assert(appearance_test_text("€") == "unsupported")
+    assert(appearance_test_text("a\nb") == "unsupported")
+}
+
+test "appearance bounds the text length" {
+    assert(appearance_encode(choice_repeat("a", APPEARANCE_MAX_TEXT))?.len() == APPEARANCE_MAX_TEXT)
+    assert(appearance_test_text(choice_repeat("a", APPEARANCE_MAX_TEXT + 1)) == "limit")
+}
+
+test "appearance of empty text keeps only the decoration" {
+    let font = appearance_test_font("Helvetica", 0.0, 0)
+    let drawn = appearance_test_draw("/MK << /BG [1] >>", "text", 100.0, 20.0, font, "")?
+    assert(drawn.contains("re\nf\nQ\n/Tx BMC\nEMC\nendstream"))
+    assert(!drawn.contains("Tj"))
+}
+
+test "appearance aligns text horizontally" {
+    // Four Courier characters at size 10 are 24 points wide in 96 points of room.
+    let left = appearance_test_draw("", "text", 100.0, 20.0, appearance_test_font("Courier", 10.0, 0), "abcd")?
+    let center = appearance_test_draw("", "text", 100.0, 20.0, appearance_test_font("Courier", 10.0, 1), "abcd")?
+    let right = appearance_test_draw("", "text", 100.0, 20.0, appearance_test_font("Courier", 10.0, 2), "abcd")?
+    assert(left.contains("0 g\n${form_number(2.0)?} "))
+    assert(center.contains("0 g\n${form_number(38.0)?} "))
+    assert(right.contains("0 g\n${form_number(74.0)?} "))
+    let unknown = appearance_test_font("Courier", 10.0, 3)
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, unknown, "abcd") == "malformed")
+}
+
+test "appearance picks an automatic size that fits" {
+    let auto = appearance_test_font("Courier", 0.0, 0)
+    let roomy = appearance_test_draw("", "text", 100.0, 20.0, auto, "abcd")?
+    assert(roomy.contains("/F0 ${form_number(12.0)?} Tf"))
+    // Twenty characters are twelve times the font size wide.
+    let narrow = appearance_test_draw("", "text", 100.0, 20.0, auto, choice_repeat("a", 20))?
+    assert(narrow.contains("/F0 ${form_number(8.0)?} Tf"))
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, auto, choice_repeat("a", 41)) == "limit")
+    assert(appearance_test_outcome("", "text", 100.0, 4.0, auto, "a") == "limit")
+    assert(appearance_test_outcome("", "text", 4.0, 20.0, auto, "a") == "limit")
+}
+
+test "appearance never changes a fixed size" {
+    let fixed = appearance_test_font("Courier", 10.0, 0)
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, fixed, choice_repeat("a", 16)) == "drawn")
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, fixed, choice_repeat("a", 17)) == "limit")
+    assert(appearance_test_outcome("", "text", 100.0, 10.0, fixed, "a") == "limit")
+    let tiny = appearance_test_font("Courier", 3.0, 0)
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, tiny, "a") == "limit")
+    let negative = appearance_test_font("Courier", -10.0, 0)
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, negative, "a") == "limit")
+}
+
+test "appearance leaves room for accented capitals" {
+    let fixed = appearance_test_font("Helvetica", 10.0, 0)
+    assert(appearance_test_outcome("", "text", 100.0, 11.0, fixed, "A") == "drawn")
+    assert(appearance_test_outcome("", "text", 100.0, 11.0, fixed, "Å") == "limit")
+}
+
+test "appearance starts a list at the top" {
+    let frame = AppearanceFrame { width: 100.0, height: 60.0, border: 0.0, border_color: [], background: [] }
+    let font = appearance_test_font("Courier", 10.0, 0)
+    let widths = appearance_widths("Courier")?
+    let codes = appearance_encode("a")?
+    let top = appearance_line(frame, font, widths.view_of(), codes.view_of(), true)?
+    let middle = appearance_line(frame, font, widths.view_of(), codes.view_of(), false)?
+    assert(top.y > 52.0 && top.y < 52.2)
+    assert(middle.y > 27.2 && middle.y < 27.4)
+}
+
+test "appearance keeps background and border colors" {
+    let font = appearance_test_font("Courier", 10.0, 0)
+    let entries = "/MK << /BG [1 5 0 R 0] /BC [0] >> /BS << /W 2 /S /S >>"
+    let drawn = appearance_test_draw(entries, "text", 100.0, 20.0, font, "a")?
+    let one = form_number(1.0)?
+    let half = form_number(0.5)?
+    let zero = form_number(0.0)?
+    assert(drawn.contains("q\n${one} ${half} ${zero} rg\n"))
+    assert(drawn.contains("q\n${zero} G\n${form_number(2.0)?} w\n${one} ${one} "))
+}
+
+test "appearance compares text to a painted background" {
+    assert(!appearance_contrasts("0 g", [0.0, 0.0, 0.0]))
+    assert(!appearance_contrasts("1 1 1 rg", [1.0]))
+    assert(!appearance_contrasts("0 0 0 1 k", [0.0]))
+    assert(appearance_contrasts("0 g", [1.0]))
+    assert(appearance_contrasts("1 g", [0.0]))
+    assert(appearance_contrasts("1 g", []))
+}
+
+test "appearance draws a border only when it is visible" {
+    let font = appearance_test_font("Courier", 10.0, 0)
+    let plain = appearance_test_draw("/BS << /W 2 >>", "text", 100.0, 20.0, font, "a")?
+    assert(!plain.contains("re\nS\n"))
+    let hidden = appearance_test_draw("/MK << /BC [0] >> /BS << /W 0 >>", "text", 100.0, 20.0, font, "a")?
+    assert(!hidden.contains("re\nS\n"))
+    let old = appearance_test_draw("/MK << /BC [0] >> /Border [0 0 0]", "text", 100.0, 20.0, font, "a")?
+    assert(!old.contains("re\nS\n"))
+    let unstyled = appearance_test_draw("/MK << /BC [0] >>", "text", 100.0, 20.0, font, "a")?
+    assert(unstyled.contains("${form_number(1.0)?} w\n"))
+}
+
+test "appearance refuses unsupported styles" {
+    assert(appearance_test_style("/MK << /R 0 /BG [] >>") == "drawn")
+    assert(appearance_test_style("/MK << /R 90 >>") == "unsupported")
+    assert(appearance_test_style("/MK << /BG [0 0 0 1] >>") == "unsupported")
+    assert(appearance_test_style("/MK << /BC [0] >> /BS << /S /D >>") == "unsupported")
+    assert(appearance_test_style("/MK << /BC [0] >> /Border [0 0 1 [3]]") == "unsupported")
+}
+
+test "appearance refuses malformed styles" {
+    assert(appearance_test_style("/MK 7") == "malformed")
+    assert(appearance_test_style("/MK << /BG 1 >>") == "malformed")
+    assert(appearance_test_style("/MK << /BG [0 1] >>") == "malformed")
+    assert(appearance_test_style("/MK << /BG [1.5] >>") == "malformed")
+    assert(appearance_test_style("/MK << /BG [(a)] >>") == "malformed")
+    assert(appearance_test_style("/MK << /BC [0] >> /BS << /W -1 >>") == "malformed")
+    assert(appearance_test_style("/MK << /BC [0] >> /BS << /W 10 >>") == "malformed")
+    assert(appearance_test_style("/MK << /BC [0] >> /Border [0 0]") == "malformed")
+}
+
+test "appearance refuses impossible rectangles" {
+    let font = appearance_test_font("Courier", 10.0, 0)
+    assert(appearance_test_outcome("", "text", 0.0, 20.0, font, "") == "malformed")
+    assert(appearance_test_outcome("", "text", 100.0, -20.0, font, "") == "malformed")
+    assert(appearance_test_outcome("", "text", 14500.0, 20.0, font, "") == "malformed")
+}
+
+test "appearance refuses other fields and fonts" {
+    let font = appearance_test_font("Courier", 10.0, 0)
+    assert(appearance_test_outcome("", "list", 100.0, 20.0, font, "a") == "drawn")
+    assert(appearance_test_outcome("", "checkbox", 100.0, 20.0, font, "a") == "unsupported")
+    assert(appearance_test_outcome("", "signature", 100.0, 20.0, font, "a") == "unsupported")
+    let symbol = appearance_test_font("Symbol", 10.0, 0)
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, symbol, "") == "unsupported")
+    let missing = FormFont { compatible: [], resource: "F0", color: "0 g", number: 0, base: "Courier", size: 10.0, alignment: 0 }
+    assert(appearance_test_outcome("", "text", 100.0, 20.0, missing, "a") == "malformed")
+}
+
+test "appearance width tables cover every supported code" {
+    let bases: Vec<str> = [
+        "Helvetica", "Helvetica-Bold", "Times-Roman", "Times-Bold",
+        "Times-Italic", "Times-BoldItalic", "Courier",
+    ]
+    for i in 0..bases.len() {
+        assert(appearance_widths(bases[i])?.len() == 191)
+    }
+    let helvetica = appearance_widths("Helvetica")?
+    let ends: Vec<u8> = [32, 126, 160, 255]
+    let sample = appearance_encode("AWié")?
+    assert(appearance_units(helvetica.view_of(), ends.view_of()) == 1640)
+    assert(appearance_units(helvetica.view_of(), sample.view_of()) == 2389)
+}

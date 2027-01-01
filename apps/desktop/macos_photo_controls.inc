@@ -287,7 +287,7 @@ static NSString *BPPhotoCrop(NSString *text) {
     if (!self.controls[key].enabled || !value.length) {
         return @"";
     }
-    if ([value isEqualToString:BPPhotoCustom]) {
+    if ([key isEqualToString:@"--paper"] && [value isEqualToString:BPPhotoCustom]) {
         NSString *width = [self entryFor:BPPhotoWidth];
         NSString *height = width ? [self entryFor:BPPhotoHeight] : nil;
         return height ? [NSString stringWithFormat:@"%@x%@mm", width, height] : nil;

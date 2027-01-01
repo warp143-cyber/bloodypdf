@@ -56,7 +56,7 @@ def hebrew(text):
     )
 
 
-def build_pdf(content, rotate=0, form=b"", properties=b"", catalog=b""):
+def build_pdf(content, rotate=0, form=b"", properties=b"", catalog=b"", other_image=False):
     fonts = [
         b"<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding %s >>" % pair
         for pair in ((b"Helvetica", b""), (b"Times-Roman", b""), (b"Courier", b""),
@@ -66,6 +66,8 @@ def build_pdf(content, rotate=0, form=b"", properties=b"", catalog=b""):
         b"/Font << /H 5 0 R /T 6 0 R /C 7 0 R /R 8 0 R >> /XObject << /Im 10 0 R /Fm 11 0 R >>"
         b" /ExtGState << /Clear << /ca 0 /CA 0 >> >> /Properties << %s >>" % properties
     )
+    if other_image:
+        resources = resources.replace(b"/Im 10 0 R", b"/Im 10 0 R /Other 13 0 R")
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R %s >>" % catalog,
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
@@ -80,6 +82,10 @@ def build_pdf(content, rotate=0, form=b"", properties=b"", catalog=b""):
                b" /Font << /H 5 0 R >> /XObject << /Im 10 0 R >> >>" % (WIDTH, HEIGHT), form),
         b"<< /Type /OCG /Name (Notes) >>",
     ]
+    if other_image:
+        objects.append(stream(
+            b"/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray"
+            b" /BitsPerComponent 8", b"\x33"))
     output = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
     offsets = []
     for number, body in enumerate(objects, start=1):
@@ -579,8 +585,8 @@ class HiddenLayerTest(FactsCase):
         self.assertEqual("", self.text(content, **self.LAYERS))
 
     def test_image_numbers_and_extraction_agree(self):
-        small = b"q 40 0 0 40 20 20 cm /Im Do Q\n"
-        path = self.save(self.hide(IMAGE) + small, **self.LAYERS)
+        small = b"q 40 0 0 40 20 20 cm /Other Do Q\n"
+        path = self.save(self.hide(IMAGE) + small, other_image=True, **self.LAYERS)
         self.assertEqual([{"ordinal": 1, "bounds": [20000, 240000, 60000, 280000]}],
                          self.page("images", path)["images"])
         for number, code in ((1, 0), (2, 3)):
@@ -590,6 +596,15 @@ class HiddenLayerTest(FactsCase):
                 capture_output=True, timeout=TIMEOUT_SECONDS, check=False,
             )
             self.assertEqual(code, result.returncode, result.stderr)
+            target = self.root / f"{number}.png"
+            if code == 0:
+                self.assertTrue(target.is_file(), "extraction reported success without creating an image")
+                picture = pymupdf.Pixmap(target.read_bytes())
+                self.assertEqual((picture.width, picture.height), (1, 1))
+                self.assertEqual(picture.pixel(0, 0)[:3], (51, 51, 51))
+            else:
+                self.assertIn(b"image_missing", result.stderr)
+                self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

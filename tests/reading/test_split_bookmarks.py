@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from test_inspection import (
     TIMEOUT_SECONDS,
@@ -185,25 +186,38 @@ class SplitBookmarksTest(unittest.TestCase):
         self.assertIsNone(added.pop(output), "the output is not a directory")
         return result, added
 
-    def reject(self, *args):
-        """Checks that a call fails without changing any file, and returns its output."""
+    def reject(self, *args, status=3):
+        """Require the expected exit status and no changes, even on failure."""
         before = self.snapshot()
         result = self.run_cli(*args)
-        output = result.stdout + result.stderr
-        self.assertGreater(result.returncode, 0, output)
-        self.assertNotEqual(output.strip(), "")
         self.assertEqual(self.snapshot(), before, "a rejected split changed its directory")
-        if "--json" in args:
-            error = json.loads(result.stdout or result.stderr)
-            self.assertIsInstance(error, dict)
-            self.assertNotEqual(error.get("outcome"), "saved")
-        return output
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
 
-    def reject_split(self, name, output=OUTPUT):
-        """Checks both output modes and returns the JSON error."""
+    def reject_split(self, name, reason, *, target=None):
+        """Check both reports. A target names an output error instead of an input error."""
+        if target is None:
+            status, outcome, path, output = 3, "invalid_input", name, OUTPUT
+        else:
+            status, outcome, path, output = 4, "output_error", target, target
         args = ("split", name, "--bookmarks", "--output-dir", output)
-        self.reject(*args)
-        return self.reject(*args, "--json")
+        plain = self.reject(*args, status=status)
+        self.assertEqual(plain.stdout, "")
+        self.assertEqual(plain.stderr, f"{reason} {path}\n")
+        report = self.reject(*args, "--json", status=status)
+        self.assertEqual(report.stderr, "")
+        self.assertEqual(
+            json.loads(report.stdout), {"outcome": outcome, "reason": reason, "path": path},
+            "wrong split diagnostic",
+        )
+
+    def test_split_requires_specific_json_error(self):
+        plain = subprocess.CompletedProcess([], 3, "", "file_missing missing.pdf\n")
+        for error in ({}, {"outcome": "invalid_input", "reason": "other", "path": "missing.pdf"}):
+            report = subprocess.CompletedProcess([], 3, json.dumps(error), "")
+            with self.subTest(error=error), patch.object(self, "run_cli", side_effect=[plain, report]):
+                with self.assertRaisesRegex(AssertionError, "wrong split diagnostic"):
+                    self.reject_split("missing.pdf", "file_missing")
 
     def check_parts(self, files):
         self.assertEqual(set(files), {f"{OUTPUT}/{part['file']}" for part in PARTS})
@@ -269,12 +283,37 @@ class SplitBookmarksTest(unittest.TestCase):
         self.write(b"keep this file", "file")
         for target in ("empty", "used", "file", name):
             with self.subTest(target=target):
-                self.reject_split(name, target)
+                reason = "source_alias" if target == name else "already_exists"
+                self.reject_split(name, reason, target=target)
 
     def test_a_second_split_keeps_the_first(self):
         name = self.write(chapter_pdf(PAGE_COUNT, BOOKMARKS))
         self.split(name)
-        self.reject_split(name)
+        self.reject_split(name, "already_exists", target=OUTPUT)
+
+    def test_bookmark_destination_requires_live_page_and_valid_view(self):
+        name = self.write(bookmark_pdf("/Dest [3 0 R /Fit]"))
+        self.assertEqual(self.read_json("chapters", name)["chapters"][0]["first"], 1)
+        self.split(name, "--json", output="good")
+        for target, reason in (
+            ("[3 1 R /Fit]", "bookmark target is not a document page"),
+            ("[3 0 R]", "invalid bookmark view"),
+            ("[3 0 R /Other]", "invalid bookmark view"),
+            ("[3 0 R /XYZ null 0]", "invalid bookmark view"),
+            ("[3 0 R /FitR 0 0 null 100]", "invalid bookmark view"),
+            ("[3 0 R /FitH (top)]", "invalid bookmark view"),
+        ):
+            for action in (f"/Dest {target}", f"/A << /S /GoTo /D {target} >>"):
+                with self.subTest(action=action):
+                    self.write(bookmark_pdf(action))
+                    before = self.snapshot()
+                    for args in (("chapters", name), ("split", name, "--bookmarks", "--output-dir", OUTPUT)):
+                        result = self.run_cli(*args, "--json")
+                        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                        report = json.loads(result.stdout or result.stderr)
+                        self.assertEqual(report["outcome"], "invalid_input")
+                        self.assertEqual(report["reason"], f"unsupported PDF, {reason}")
+                        self.assertEqual(self.snapshot(), before)
 
     def test_unusable_outlines_leave_no_output(self):
         cases = {
@@ -285,18 +324,18 @@ class SplitBookmarksTest(unittest.TestCase):
         }
         for reason, data in cases.items():
             with self.subTest(reason=reason):
-                self.assertIn(reason, self.reject_split(self.write(data)))
+                self.reject_split(self.write(data), f"unsupported PDF, {reason}")
 
     def test_unusable_input_leaves_no_output(self):
         self.write(b"not a pdf", "garbage.pdf")
-        for name in ("missing.pdf", "garbage.pdf"):
+        for name, reason in (("missing.pdf", "file_missing"), ("garbage.pdf", "invalid PDF header")):
             with self.subTest(name=name):
-                self.reject_split(name)
+                self.reject_split(name, reason)
 
     def test_too_many_parts_leave_no_output(self):
         count = MAX_PARTS + 1
         bookmarks = [(f"Chapter {number}", number) for number in range(1, count + 1)]
-        self.reject_split(self.write(chapter_pdf(count, bookmarks)))
+        self.reject_split(self.write(chapter_pdf(count, bookmarks)), "limit exceeded, bookmark parts")
 
     def test_bad_arguments_leave_no_output(self):
         name = self.write(chapter_pdf(PAGE_COUNT, BOOKMARKS))
@@ -310,7 +349,9 @@ class SplitBookmarksTest(unittest.TestCase):
         )
         for shape in shapes:
             with self.subTest(args=shape):
-                self.reject("split", *shape)
+                result = self.reject("split", *shape)
+                self.assertEqual(result.stdout, "")
+                self.assertTrue(result.stderr.startswith("Usage: bloodypdf "), result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,158 @@
+namespace forms
+
+priv const ANSWER_BYTES: u64 = 1048576
+priv const ANSWER_ENTRIES: u64 = 4096
+priv const ANSWER_NAME_BYTES: u64 = 4096
+
+// Decodes one nonempty flat JSON object of strings and refuses repeated names.
+// The generic Map decoder keeps the last duplicate, so members are scanned here.
+pub fn answers(data: [u8]) -> Option<Map<str, str>> {
+    if data.len() > ANSWER_BYTES || !std.bytes.is_valid_utf8(data) { return .None }
+    let at: u64 = 0
+    if !take_answer_byte(data, mut at, '{') { return .None }
+    let result: Map<str, str> = Map.new()
+    let more = true
+    while more {
+        if result.len() >= ANSWER_ENTRIES { return .None }
+        let name = take_answer_string(data, mut at) ?? return .None
+        if name.is_empty() || name.len() > ANSWER_NAME_BYTES { return .None }
+        if result.contains(name) { return .None }
+        if !take_answer_byte(data, mut at, ':') { return .None }
+        let value = take_answer_string(data, mut at) ?? return .None
+        result.insert(move name, move value)
+        more = take_answer_byte(data, mut at, ',')
+    }
+    if !take_answer_byte(data, mut at, '}') { return .None }
+    skip_answer_space(data, mut at)
+    if at != data.len() { return .None }
+    .Some(result)
+}
+
+priv fn skip_answer_space(data: [u8], mut at: u64) {
+    while at < data.len() && (data[at] == ' ' || data[at] == '\t' || data[at] == '\n' || data[at] == '\r') {
+        at += 1
+    }
+}
+
+priv fn take_answer_byte(data: [u8], mut at: u64, expected: u8) -> bool {
+    skip_answer_space(data, mut at)
+    if at >= data.len() || data[at] != expected { return false }
+    at += 1
+    true
+}
+
+priv fn take_answer_string(data: [u8], mut at: u64) -> Option<str> {
+    skip_answer_space(data, mut at)
+    if at >= data.len() || data[at] != '"' { return .None }
+    let start = at
+    let value = std.json.get_str(data, mut at) ?? return .None
+    // Require a consumed closing quote before trusting the new position.
+    if at < start + 2 || at > data.len() || data[at - 1] != '"' { return .None }
+    // JSON requires control characters to be escaped.
+    for i in start..at {
+        if data[i] < 32 { return .None }
+    }
+    .Some(value)
+}
+
+test "answers accepts flat strings with whitespace and escapes" {
+    let text = " \t\r\n{ \"form.name\" : \"A\\n\\\"B\\\"\" , \"caf\\u00e9\":\"\", \"c\":\"{,}:\" } \n"
+    let result = answers(std.bytes.of_str(text)) ?? Map.new()
+    assert(result.len() == 3)
+    assert((result.lookup("form.name") ?? "missing") == "A\n\"B\"")
+    assert((result.lookup("café") ?? "missing") == "")
+    assert((result.lookup("c") ?? "missing") == "{,}:")
+}
+
+test "answers refuses duplicate names including escaped spellings" {
+    let cases: Vec<str> = [
+        "{\"a\":\"1\",\"a\":\"2\"}",
+        "{\"a\":\"1\",\"a\":\"1\"}",
+        "{\"a\":\"1\",\"\\u0061\":\"2\"}",
+        "{\"\\u0061\":\"1\",\"b\":\"2\",\"a\":\"3\"}",
+    ]
+    for i in 0..cases.len() {
+        assert(answers(std.bytes.of_str(cases[i])).is_none())
+    }
+}
+
+test "answers refuses empty objects, empty names and other shapes" {
+    let cases: Vec<str> = [
+        "",
+        " ",
+        "{}",
+        "{ }",
+        "{\"\":\"a\"}",
+        "[]",
+        "\"a\"",
+        "null",
+        "{\"a\":null}",
+        "{\"a\":1}",
+        "{\"a\":true}",
+        "{\"a\":[\"b\"]}",
+        "{\"a\":{\"b\":\"c\"}}",
+    ]
+    for i in 0..cases.len() {
+        assert(answers(std.bytes.of_str(cases[i])).is_none())
+    }
+}
+
+test "answers refuses malformed syntax and extra content" {
+    let cases: Vec<str> = [
+        "{",
+        "{\"a\"",
+        "{\"a\"}",
+        "{\"a\":",
+        "{\"a\":\"b\"",
+        "{\"a\":\"b",
+        "{\"a\":\"b\\",
+        "{\"a\":\"b\",}",
+        "{,\"a\":\"b\"}",
+        "{\"a\":\"b\",,\"c\":\"d\"}",
+        "{\"a\":\"b\" \"c\":\"d\"}",
+        "{\"a\" \"b\"}",
+        "{a:\"b\"}",
+        "{'a':'b'}",
+        "{\"a\":\"\\x\"}",
+        "{\"a\":\"\\u12\"}",
+        "{\"a\":\"\t\"}",
+        "{\"a\":\"\n\"}",
+        "{\"a\":\"b\"} x",
+        "{\"a\":\"b\"}{\"c\":\"d\"}",
+        "{\"a\":\"b\"}}",
+    ]
+    for i in 0..cases.len() {
+        assert(answers(std.bytes.of_str(cases[i])).is_none())
+    }
+}
+
+test "answers refuses invalid UTF-8" {
+    // The bytes spell an object whose value is the single byte 255.
+    assert(answers([123, 34, 97, 34, 58, 34, 255, 34, 125]).is_none())
+}
+
+test "answers bounds the entry count" {
+    let text = "{\"k0\":\"\""
+    for i in 1..ANSWER_ENTRIES { text.push(",\"k$i\":\"\"") }
+    let accepted = answers(std.bytes.of_str("$text}")) ?? Map.new()
+    assert(accepted.len() == ANSWER_ENTRIES)
+    assert(answers(std.bytes.of_str("$text,\"extra\":\"\"}")).is_none())
+}
+
+test "answers bounds the decoded name length" {
+    let name = ""
+    for i in 0..ANSWER_NAME_BYTES { name.push("n") }
+    let accepted = answers(std.bytes.of_str("{\"$name\":\"v\"}")) ?? Map.new()
+    assert((accepted.lookup(name) ?? "missing") == "v")
+    assert(answers(std.bytes.of_str("{\"${name}n\":\"v\"}")).is_none())
+}
+
+test "answers bounds the input size" {
+    let text = "{\"a\":\"b\"}"
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    for i in text.len()..ANSWER_BYTES { data.push_byte(' ') }
+    assert(answers(data).is_some())
+    data.push_byte(' ')
+    assert(answers(data).is_none())
+}

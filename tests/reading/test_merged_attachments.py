@@ -200,6 +200,60 @@ class MergedAttachmentsTest(unittest.TestCase):
             for content in (item.encoded, item.payload):
                 self.assertNotIn(content, data)
 
+    def test_file_and_unicode_streams_keep_their_own_bytes(self):
+        original = attached_pdf(NOTE, ZEBRA)
+        for separate in (False, True):
+            with self.subTest(separate=separate):
+                data = original
+                if separate:
+                    # The first file has a raw /F and a compressed /UF.
+                    data = data.replace(b"/UF 6 0 R", b"/UF 8 0 R")
+                    self.assertNotEqual(data, original)
+                warnings, prepared = self.prepare({FIRST: data})
+                self.assertEqual(warnings, [])
+                doc = Document(prepared)
+                names = doc.get(doc.catalog["Names"])
+                leaf, = doc.leaves(names["EmbeddedFiles"])
+                pairs = doc.get(doc.get(leaf)["Names"])
+                self.assertEqual(len(pairs), 4)
+                spec = doc.get(pairs[1])
+                streams = doc.get(spec["EF"])
+                self.assertEqual(stream_data(prepared, doc, streams["F"]), RAW_PAYLOAD)
+                other = stream_data(prepared, doc, streams["UF"])
+                if separate:
+                    self.assertEqual(other, ZEBRA.encoded)
+                    self.assertEqual(doc.get(streams["UF"]).get("Filter"), "FlateDecode")
+                    self.assertEqual(zlib.decompress(other), FLATE_PAYLOAD)
+                else:
+                    self.assertEqual(streams["UF"], streams["F"])
+                    self.assertEqual(other, RAW_PAYLOAD)
+
+        # A secondary version that cannot be copied must not be replaced with the first.
+        bad = original.replace(b"/UF 6 0 R", b"/UF 8 0 R").replace(b"/FlateDecode", b"/BogusDecode")
+        warnings, prepared = self.prepare({FIRST: bad})
+        self.assertIn("some document attachments are omitted", warnings)
+        self.check_no_attachments(prepared, [NOTE, ZEBRA])
+
+    def test_page_associated_file_is_reported_without_annotations(self):
+        for entry in ("", "/AF []", "/AF [5 0 R]"):
+            with self.subTest(entry=entry):
+                data = build_pdf([
+                    "<< /Type /Catalog /Pages 2 0 R >>",
+                    "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                    page(entry), page(),
+                    "<< /Type /Filespec /F (note.txt) /AFRelationship /Data /EF << /F 6 0 R >> >>",
+                    "<< /Type /EmbeddedFile /Length 4 >>\nstream\nNote\nendstream",
+                ]).replace(b"%PDF-1.7", b"%PDF-2.0")
+                directory, _ = self.run_cli({FIRST: data}, "prepare", FIRST, "--output", OUTPUT)
+                for name in (FIRST, OUTPUT):
+                    result = subprocess.run(
+                        [self.cli, "inspect", name, "--json"], cwd=directory,
+                        timeout=TIMEOUT_SECONDS, capture_output=True, check=True,
+                    )
+                    inventory = json.loads(result.stdout)["inventory"]
+                    self.assertFalse(inventory["annotations"])
+                    self.assertEqual(inventory["attachments"], entry == "/AF [5 0 R]")
+
     def test_fixture_is_read_back_exactly(self):
         attachments = [NOTE, ZEBRA]
         self.assertEqual(read_attachments(attached_pdf(*attachments)), attachments)

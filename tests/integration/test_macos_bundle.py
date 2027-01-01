@@ -1,4 +1,7 @@
-"""Mac bundle checks. Synthetic binaries are only copied and hashed, never launched."""
+"""Mac bundle checks. Synthetic binaries are only copied and hashed, never launched.
+
+The Document Tools check compiles and launches a small program without a window.
+"""
 
 import contextlib
 import hashlib
@@ -34,6 +37,36 @@ FILES = {
     "Contents/Resources/bloodypdf.icns",
     "Contents/Resources/provenance.json",
 }
+# Runs the real Document Tools lookup. Prints errors instead of showing an alert.
+TOOLS_PROBE = """
+#import <AppKit/AppKit.h>
+#include <sys/stat.h>
+@interface BPController : NSObject
+@property BOOL toolsOpen;
+@property BOOL quitting;
+@property(strong) NSWindow *window;
+- (void)toolsError:(NSString *)message;
+- (void)openDocumentTools:(id)sender;
+@end
+@implementation BPController
+- (BOOL)canReceiveFiles { return YES; }
+- (BOOL)isStaleMenuClick:(NSEvent *)event { return NO; }
+#include "macos_tools.inc"
+@end
+@interface Probe : BPController
+@end
+@implementation Probe
+- (void)toolsError:(NSString *)message { printf("error: %s", message.UTF8String); }
+@end
+int main(void) {
+    @autoreleasepool {
+        Probe *probe = [[Probe alloc] init];
+        [probe openDocumentTools:nil];
+        while (probe.toolsOpen) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    }
+    return 0;
+}
+"""
 
 
 def mach_o(cpu=ARM64, kind=EXECUTE, order="<"):
@@ -125,8 +158,8 @@ class MacBundleTest(unittest.TestCase):
         self.assertEqual(info["CFBundleExecutable"], "BloodyPDF")
         self.assertEqual(info["CFBundleIconFile"], "bloodypdf.icns")
         self.assertEqual(info["CFBundlePackageType"], "APPL")
-        self.assertEqual(info["CFBundleShortVersionString"], "0.3.1")
-        self.assertEqual(info["CFBundleVersion"], "0.3.1")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.4.0")
+        self.assertEqual(info["CFBundleVersion"], "0.4.0")
         self.assertIs(info["NSHighResolutionCapable"], True)
         types = info["CFBundleDocumentTypes"]
         self.assertEqual(
@@ -175,6 +208,80 @@ class MacBundleTest(unittest.TestCase):
             with self.subTest(size=size):
                 self.assertGreaterEqual(int(span), size * 0.75, "red tile is too small")
 
+    @unittest.skipUnless(
+        sys.platform == "darwin" and platform.machine() == "arm64" and shutil.which("clang"),
+        "needs clang on an arm64 Mac",
+    )
+    def test_document_tools_finds_cli(self):
+        source = self.write_binary("probe.m", TOOLS_PROBE.encode())
+        probe = self.root / "probe"
+        command = ["clang", "-arch", "arm64", "-fobjc-arc", "-I", ROOT / "apps/desktop"]
+        command += ["-framework", "AppKit", source, "-o", probe]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Stands in for Python: prints the path that follows --cli.
+        python = self.write_binary("python", b"#!/bin/sh\nprintf '%s' \"$5\"\n")
+        python.chmod(0o755)
+
+        def add_cli(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.cli, path)
+            path.chmod(0o755)
+            return path
+
+        def check(desktop, expected, override=None):
+            environment = {
+                key: value for key, value in os.environ.items() if key != "BLOODYPDF_CLI"
+            }
+            environment["BLOODYPDF_PYTHON"] = str(python)
+            if override:
+                environment["BLOODYPDF_CLI"] = str(override)
+            result = subprocess.run(
+                [desktop], env=environment, capture_output=True, text=True, timeout=30
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if expected is None:
+                self.assertIn("error: Set BLOODYPDF_CLI", result.stdout)
+            else:
+                self.assertEqual(Path(result.stdout).resolve(), expected.resolve())
+
+        self.assertEqual(self.run_main(binary=probe), 0, self.stderr.getvalue())
+        packaged = self.output / "Contents/MacOS/BloodyPDF"
+        helper = self.output / "Contents/Helpers/bloodypdf"
+        override = add_cli(self.root / "override/bloodypdf")
+        # Files outside the app, and in the parent of the source build, are never used.
+        for name in ("bloodypdf", "cli/bloodypdf", "Helpers/bloodypdf"):
+            add_cli(self.root / name)
+        built = self.root / "build/BloodyPDF"
+        built.parent.mkdir()
+        shutil.copy(probe, built)
+
+        with self.subTest("package"):
+            check(packaged, helper)
+        with self.subTest("package override"):
+            check(packaged, override, override)
+        with self.subTest("invalid override is not replaced"):
+            check(packaged, None, self.root / "absent")
+        with self.subTest("override is the desktop"):
+            check(packaged, None, packaged)
+        with self.subTest("package helper comes before cli"):
+            inner = add_cli(packaged.parent / "cli/bloodypdf")
+            check(packaged, helper)
+            shutil.rmtree(inner.parent)
+        with self.subTest("package helper is the desktop"):
+            helper.unlink()
+            os.link(packaged, helper)
+            check(packaged, None)
+        with self.subTest("package without helper"):
+            helper.unlink()
+            check(packaged, None)
+        with self.subTest("source build without cli"):
+            check(built, None)
+        with self.subTest("source build"):
+            check(built, add_cli(built.parent / "cli/bloodypdf"))
+        with self.subTest("source build override"):
+            check(built, override, override)
+
     @unittest.skipUnless(os.name == "posix", "needs POSIX modes")
     def test_modes_ignore_umask(self):
         previous = os.umask(0o077)
@@ -187,6 +294,20 @@ class MacBundleTest(unittest.TestCase):
                 program = path.name in ("BloodyPDF", "bloodypdf")
                 expected = 0o755 if path.is_dir() or program else 0o644
                 self.assertEqual(path.stat().st_mode & 0o777, expected)
+
+    def test_duplicate_desktop_and_cli_are_refused(self):
+        copy = self.write_binary("copy", self.binary.read_bytes())
+        for cli in (self.binary, copy):
+            with self.subTest(cli=cli.name):
+                self.output = self.root / (cli.name + " test") / "BloodyPDF.app"
+                self.output.parent.mkdir()
+                before = {p: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+                self.assertEqual(self.run_main(cli=cli), 1)
+                self.assertIn("cli is the same executable as binary", self.stderr.getvalue())
+                self.assertFalse(self.output.exists())
+                self.assertEqual({p: p.read_bytes() for p in self.root.iterdir() if p.is_file()}, before)
+        self.assertEqual(self.run_main(), 0, self.stderr.getvalue())
+        self.assert_bundle(self.binary, self.cli, NEW)
 
     def test_invalid_input_writes_nothing(self):
         cases = {

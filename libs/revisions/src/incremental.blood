@@ -26,6 +26,8 @@ pub struct Edits {
     priv next: u32,
     priv changes: Vec<Change>,
     priv seen: Set<u32>,
+    /// Numbers beyond the declared size that an object of the original file uses.
+    priv taken: Set<u32>,
     /// Sum of all pending body lengths.
     priv total: u64,
 }
@@ -36,7 +38,8 @@ pub fn pending(edits: Edits) -> [Change] {
 }
 
 /// Starts an update without changes for a parsed file.
-pub fn start_edits(doc: pdf.Doc) -> Edits fails { pdf.Error } {
+/// New objects skip the numbers of objects beyond the declared size.
+pub fn start_edits(data: [u8], doc: pdf.Doc) -> Edits fails { pdf.Error } {
     if doc.declared_size == 0 {
         fail .InvalidTrailer
     }
@@ -45,7 +48,10 @@ pub fn start_edits(doc: pdf.Doc) -> Edits fails { pdf.Error } {
     }
     let changes: Vec<Change> = []
     let seen: Set<u32> = Set.new()
-    return Edits { next: doc.declared_size.to_u32(), changes, seen, total: 0 }
+    let first = doc.declared_size.to_u32()
+    let edits = Edits { next: first, changes, seen, taken: revision_taken(data, first), total: 0 }
+    revision_skip_taken(mut edits)
+    return edits
 }
 
 /// Replaces an object of the original file. Each object can change only once.
@@ -68,13 +74,69 @@ pub fn new_object(mut edits: Edits, move body: Vec<u8>) -> u32 fails { pdf.Error
     }
     revision_store(mut edits, number, move body)?
     edits.next = number + 1
+    revision_skip_taken(mut edits)
     return number
+}
+
+/// Moves the next new object past numbers that are in use.
+priv fn revision_skip_taken(mut edits: Edits) {
+    while edits.taken.contains(edits.next) { edits.next += 1 }
+}
+
+/// Collects the numbers from `first` in object headers such as `12 0 obj`.
+/// A trailer can declare a size below its highest object number. Stream data can
+/// imitate a header, which only leaves that number unused.
+priv fn revision_taken(data: [u8], first: u32) -> Set<u32> {
+    let taken: Set<u32> = Set.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let found = std.bytes.find(data, at, data.len(), "obj")
+        if found == data.len() { break }
+        at = found + 3
+        let generation = revision_number_before(data, found)
+        if generation.start == generation.end { continue }
+        let number = revision_number_before(data, generation.start)
+        if number.end == generation.start { continue }
+        let value: u32 = 0
+        for i in number.start..number.end {
+            if value <= REVISION_MAX_OBJECT { value = value * 10 + (data[i] - '0').to_u32() }
+        }
+        if number.start < number.end && value >= first { taken.insert(value) }
+    }
+    return taken
+}
+
+@derive(Copy)
+priv struct RevisionDigits {
+    priv start: u64,
+    priv end: u64,
+}
+
+/// The digits before `at`, after skipping white space. Without digits the range is empty.
+priv fn revision_number_before(data: [u8], at: u64) -> RevisionDigits {
+    let end = at
+    while end > 0 && (data[end - 1] == 0 || data[end - 1] == 9 || data[end - 1] == 10 || data[end - 1] == 12
+        || data[end - 1] == 13 || data[end - 1] == 32) {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && data[start - 1] >= '0' && data[start - 1] <= '9' { start -= 1 }
+    return RevisionDigits { start, end }
+}
+
+/// Refuses to replace an object in an object stream beyond the declared size.
+priv fn revision_check_free(data: [u8], mut doc: pdf.Doc, number: u32) fails { pdf.Error } {
+    if number.to_u64() < doc.declared_size { return }
+    let existing = pdf.get_obj(data, mut doc, number)?
+    if !(pdf.arena_get(doc.arena, existing) is .Null) {
+        fail .Unsupported { what: "objects beyond the declared document size" }
+    }
 }
 
 /// Returns the original bytes followed by one incremental update.
 /// `data` and `doc` must describe the file that `edits` was started from.
 /// Without changes the result is an exact copy.
-pub fn finish_edits(data: [u8], doc: pdf.Doc, edits: Edits) -> Vec<u8> fails { pdf.Error } {
+pub fn finish_edits(data: [u8], mut doc: pdf.Doc, edits: Edits) -> Vec<u8> fails { pdf.Error } {
     let previous = revision_previous(data)?
     revision_room(data.len(), edits.total, REVISION_MAX_FILE, "updated PDF bytes")?
     let out = std.bytes.Bytes.with_capacity(data.len() + edits.total)
@@ -91,6 +153,7 @@ pub fn finish_edits(data: [u8], doc: pdf.Doc, edits: Edits) -> Vec<u8> fails { p
     let offsets: Map<u32, u64> = Map.new()
     for i in 0..edits.changes.len() {
         let number = edits.changes[i].number
+        if !edits.taken.contains(number) { revision_check_free(data, mut doc, number)? }
         numbers.push(number)
         offsets.insert(number, out.len())
         revision_text(mut out, "$number 0 obj\n")?
@@ -106,6 +169,7 @@ pub fn finish_edits(data: [u8], doc: pdf.Doc, edits: Edits) -> Vec<u8> fails { p
         revision_trailer(mut out, doc, edits.next, previous, ids.view_of())?
     } else {
         if !doc.has_xref_stream { fail .InvalidXref { at: previous } }
+        revision_check_free(data, mut doc, edits.next)?
         revision_stream(mut out, doc, edits.next, previous, numbers, offsets, ids.view_of())?
     }
     revision_text(mut out, "startxref\n$xref\n%%EOF\n")?
@@ -365,7 +429,7 @@ priv fn revision_test_add(mut edits: Edits, body: str) -> str {
 }
 
 priv fn revision_test_start(doc: pdf.Doc) -> str {
-    return match (try start_edits(doc)) {
+    return match (try start_edits([], doc)) {
         .Ok(_) => "started",
         .Err(error) => revision_test_error(error),
     }
@@ -381,10 +445,10 @@ priv fn revision_test_room(used: u64, extra: u64) -> str {
 test "revisions preserve the original bytes and stay readable" {
     let data = revision_test_file()
     let doc = pdf.parse_doc(data.view_of())?
-    let edits = start_edits(doc)?
+    let edits = start_edits(data.view_of(), doc)?
     assert(new_object(mut edits, std.bytes.of_str("(added)"))? == 6)
     replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
-    let first = finish_edits(data.view_of(), doc, edits)?
+    let first = finish_edits(data.view_of(), mut doc, edits)?
 
     assert(revision_at(first.view_of(), 0, data.view_of()))
     assert(revision_test_string(first.view_of(), 4)? == "new")
@@ -394,10 +458,10 @@ test "revisions preserve the original bytes and stay readable" {
     assert(first_doc.info_ref.is_some())
     assert(pdf.quick_page_count(first.view_of(), mut first_doc)? == 1)
 
-    let later = start_edits(first_doc)?
+    let later = start_edits(first.view_of(), first_doc)?
     replace_object(mut later, 4, std.bytes.of_str("(newest)"))?
     assert(new_object(mut later, std.bytes.of_str("(more)"))? == 7)
-    let second = finish_edits(first.view_of(), first_doc, later)?
+    let second = finish_edits(first.view_of(), mut first_doc, later)?
 
     assert(revision_at(second.view_of(), 0, first.view_of()))
     assert(revision_test_string(second.view_of(), 4)? == "newest")
@@ -412,9 +476,9 @@ test "revisions append the exact classic layout" {
     let data = revision_test_file()
     let doc = pdf.parse_doc(data.view_of())?
     let previous = revision_previous(data.view_of())?
-    let edits = start_edits(doc)?
+    let edits = start_edits(data.view_of(), doc)?
     replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
-    let updated = finish_edits(data.view_of(), doc, edits)?
+    let updated = finish_edits(data.view_of(), mut doc, edits)?
 
     let object = "4 0 obj\n(new)\nendobj\n"
     let start = data.len() + 1
@@ -437,10 +501,10 @@ test "revisions keep binary bodies that imitate PDF structure" {
     body.push_str("\nendobj\nstartxref\n1\n%%EOF\nxref\n")
     body.push_str("\nendstream")
     let expected = body.into_vec()
-    let edits = start_edits(doc)?
+    let edits = start_edits(data.view_of(), doc)?
     let number = new_object(mut edits, expected.clone())?
     replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
-    let updated = finish_edits(data.view_of(), doc, edits)?
+    let updated = finish_edits(data.view_of(), mut doc, edits)?
     let at = data.len() + 1 + "$number 0 obj\n".len()
     assert(revision_at(updated.view_of(), at, expected.view_of()))
     assert(revision_test_string(updated.view_of(), 4)? == "new")
@@ -449,9 +513,61 @@ test "revisions keep binary bodies that imitate PDF structure" {
 test "revisions without changes copy the file" {
     let data = revision_test_file()
     let doc = pdf.parse_doc(data.view_of())?
-    let copied = finish_edits(data.view_of(), doc, start_edits(doc)?)?
+    let edits = start_edits(data.view_of(), doc)?
+    let copied = finish_edits(data.view_of(), mut doc, edits)?
     assert(copied.len() == data.len())
     assert(revision_at(copied.view_of(), 0, data.view_of()))
+}
+
+test "revisions number new objects after undeclared ones" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    doc.declared_size = 4
+    let edits = start_edits(data.view_of(), doc)?
+    replace_object(mut edits, 4, std.bytes.of_str("(new)"))?
+    assert(new_object(mut edits, std.bytes.of_str("(added)"))? == 6)
+    let updated = finish_edits(data.view_of(), mut doc, edits)?
+    assert(revision_test_string(updated.view_of(), 4)? == "new")
+    assert(revision_test_string(updated.view_of(), 6)? == "added")
+}
+
+priv fn revision_taken_from(text: str, first: u32) -> str {
+    let found: Vec<str> = []
+    let taken = revision_taken(std.bytes.of_str(text).view_of(), first)
+    for number in 0u32..60u32 { if taken.contains(number) { found.push("$number") } }
+    return std.text.join(found, " ")
+}
+
+test "revisions collect object numbers beyond the declared size" {
+    assert(revision_taken_from("1 0 obj\nnull\nendobj\n12 0 obj\nendobj 7 0 obj", 7) == "7 12")
+    assert(revision_taken_from("9\r\n 0\tobj 00000010 0 obj", 9) == "9 10")
+    assert(revision_taken_from("40 0 R endobj 99999999999 0 obj obj 5 obj", 2) == "")
+    assert(revision_taken_from("", 1) == "")
+}
+
+test "revisions use the free numbers between undeclared objects" {
+    let data = revision_test_file()
+    data.append_cloned(std.bytes.of_str("\n% 7 0 obj 5000000 0 obj\n"))
+    let doc = pdf.parse_doc(revision_test_file().view_of())?
+    let edits = start_edits(data.view_of(), doc)?
+    assert(new_object(mut edits, std.bytes.of_str("null"))? == 6)
+    assert(new_object(mut edits, std.bytes.of_str("null"))? == 8)
+    assert(edits.next == 9)
+}
+
+test "revisions refuse a number that the file already uses" {
+    let data = revision_test_file()
+    let doc = pdf.parse_doc(data.view_of())?
+    doc.declared_size = 4
+    let edits = start_edits(data.view_of(), doc)?
+    edits.taken = Set.new()
+    edits.next = 4
+    assert(new_object(mut edits, std.bytes.of_str("null"))? == 4)
+    let refused = match (try finish_edits(data.view_of(), mut doc, edits)) {
+        .Ok(_) => false,
+        .Err(error) => error is .Unsupported,
+    }
+    assert(refused)
 }
 
 test "revision tables group consecutive objects" {
@@ -470,7 +586,7 @@ test "revision tables group consecutive objects" {
 test "revisions refuse unsafe object changes" {
     let data = revision_test_file()
     let doc = pdf.parse_doc(data.view_of())?
-    let edits = start_edits(doc)?
+    let edits = start_edits(data.view_of(), doc)?
     assert(revision_test_replace(mut edits, 0, "null") == "missing")
     assert(revision_test_replace(mut edits, 6, "null") == "missing")
     assert(revision_test_replace(mut edits, 4, "") == "object")
@@ -486,7 +602,7 @@ test "revisions refuse unsafe object changes" {
 test "revisions bound sizes and object numbers" {
     let data = revision_test_file()
     let doc = pdf.parse_doc(data.view_of())?
-    let edits = start_edits(doc)?
+    let edits = start_edits(data.view_of(), doc)?
     edits.total = REVISION_MAX_PENDING - 4
     assert(revision_test_replace(mut edits, 3, "false") == "limit")
     assert(revision_test_replace(mut edits, 3, "null") == "stored")
@@ -497,7 +613,7 @@ test "revisions bound sizes and object numbers" {
     assert(revision_test_room(REVISION_MAX_FILE + 1, 0) == "limit")
 
     doc.declared_size = REVISION_MAX_OBJECT.to_u64()
-    let full = start_edits(doc)?
+    let full = start_edits(data.view_of(), doc)?
     assert(revision_test_add(mut full, "null") == "$REVISION_MAX_OBJECT")
     assert(revision_test_add(mut full, "null") == "limit")
     doc.declared_size = REVISION_MAX_OBJECT.to_u64() + 2

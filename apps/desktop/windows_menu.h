@@ -24,6 +24,7 @@ static const UiMenuRow ui_menu_rows[] = {
     UI_MENU_ROW(ID_SAVE, L"&Save a copy\tCtrl+S"),
     UI_MENU_LINE,
     UI_MENU_ROW(ID_PHOTO, L"P&hoto settings\x2026\tCtrl+Shift+P"),
+    UI_MENU_ROW(ID_TOOLS, L"Document &Tools\x2026"),
     UI_MENU_LINE,
     UI_MENU_ROW(ID_JPEG, L"Export page as &JPEG"),
     UI_MENU_ROW(ID_PNG, L"Export page as &PNG"),

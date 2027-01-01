@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.0
+
+This source release adds [Document Tools](docs/12-document-tools.md) to the desktop and the `forms` and `security` commands to the CLI. [Build with Blood 0.0.30](docs/10-getting-started.md). No installers are included.
+
+- Inspect supported AcroForm fields, validate values, fill a copy and flatten the visible answers. Try the [two-page onboarding example](examples/onboarding/README.md).
+- Add headers, footers and numbers to cropped or rotated pages. Label text supports printable ASCII.
+- Password-protect a copy, check access or use the owner password to save an unencrypted copy. Remove the document information dictionary and catalog XMP. Sign a separate copy with a local PKCS#12 certificate.
+- Install the optional Python provider for the security commands. The companion window also requires Tk. It opens a PDF from disk and saves new files independently of unsaved changes in the main editor.
+
+Document Tools warns about signature restrictions, XFA and field actions before editing. Use `forms inspect INPUT --check-fill` with an input PDF for the same check in the CLI. Validation now checks text fit and font compatibility by building a copy in memory. Flattening keeps revision history. Metadata removal and flattening are unsuitable for redaction. Testing used disposable signing certificates.
+
+This version includes the form merging, page selection and reading order fixes from [v0.3.1](#v031). Page selection also refuses to drop a marked radio button or checkbox when no remaining button of the same field shows that mark. Earlier versions could save a copy with the answer no longer visible, for example when two buttons shared a value.
+
 ## v0.3.1
 
 This source release fixes a [form field naming conflict](docs/40-cli-reference.md#form-fields) when combining PDFs. In v0.3.0, a field under an unnamed parent could share its name with a field from another document. Some readers then showed the same answer twice. Rebuild affected copies from the original PDFs and check each answer after reopening the result.

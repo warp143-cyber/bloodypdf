@@ -1,4 +1,8 @@
-"""Windows ZIP checks. Synthetic PE images are only copied and hashed, never launched."""
+"""Windows ZIP checks. Synthetic PE images are only copied and hashed, never launched.
+
+The Document Tools check compiles the real lookup against a few fake Windows calls,
+so it runs on any host with a C compiler.
+"""
 
 import contextlib
 import hashlib
@@ -6,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -42,6 +47,90 @@ MEMBERS = [
     "THIRD_PARTY_NOTICES.txt",
     "provenance.json",
 ]
+COMPILER = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+# Usage: probe <BLOODYPDF_CLI, or - if unset> [<file ID>=<path>]...
+# The desktop is C:\App\BloodyPDF.exe with file ID 1. Prints the command or error.
+TOOLS_PROBE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+typedef wchar_t WCHAR;
+typedef unsigned int DWORD;
+typedef void *HANDLE;
+typedef struct { DWORD dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;
+typedef struct { DWORD cb; } STARTUPINFOW;
+typedef struct { HANDLE hProcess, hThread; } PROCESS_INFORMATION;
+enum { ZOOM_TIMER = 1, WAIT_TIMEOUT = 258, FILE_READ_ATTRIBUTES = 128, FILE_SHARE_READ = 1,
+       FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4, OPEN_EXISTING = 3,
+       FILE_ATTRIBUTE_NORMAL = 128, CREATE_NO_WINDOW = 0x08000000, FALSE = 0 };
+#define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
+#define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
+static struct { HANDLE window; } ui;
+static char **arguments;
+
+static void print(const WCHAR *text) { while (*text) putchar((char)*text++); }
+static void ui_set_status(const WCHAR *text) { printf("error: "); print(text); }
+static int same(const WCHAR *wide, const char *text) {
+    while (*text && *wide == (WCHAR)*text) wide++, text++;
+    return !*text && !*wide;
+}
+static DWORD copy(const char *text, WCHAR *buffer, DWORD size) {
+    DWORD length = (DWORD)strlen(text);
+    if (!buffer || size <= length) return length + 1;
+    for (DWORD i = 0; i <= length; i++) buffer[i] = (WCHAR)text[i];
+    return length;
+}
+static DWORD GetModuleFileNameW(HANDLE module, WCHAR *buffer, DWORD size) {
+    (void)module;
+    return copy("C:\\App\\BloodyPDF.exe", buffer, size);
+}
+static DWORD GetEnvironmentVariableW(const WCHAR *name, WCHAR *buffer, DWORD size) {
+    if (same(name, "BLOODYPDF_PYTHON")) return copy("C:\\Python\\python.exe", buffer, size);
+    if (!same(name, "BLOODYPDF_CLI") || !strcmp(arguments[1], "-")) return 0;
+    return copy(arguments[1], buffer, size);
+}
+static HANDLE CreateFileW(const WCHAR *path, DWORD access, DWORD share, void *security,
+                          DWORD mode, DWORD flags, HANDLE model) {
+    (void)access; (void)share; (void)security; (void)mode; (void)flags; (void)model;
+    if (same(path, "C:\\App\\BloodyPDF.exe")) return (HANDLE)(intptr_t)1;
+    if (same(path, "C:\\Python\\python.exe")) return (HANDLE)(intptr_t)2;
+    for (char **file = arguments + 2; *file; file++)
+        if (same(path, strchr(*file, '=') + 1)) return (HANDLE)(intptr_t)atoi(*file);
+    return INVALID_HANDLE_VALUE;
+}
+static int GetFileInformationByHandle(HANDLE file, BY_HANDLE_FILE_INFORMATION *info) {
+    memset(info, 0, sizeof *info);
+    info->nFileIndexLow = (DWORD)(intptr_t)file;
+    return 1;
+}
+static int CreateProcessW(const WCHAR *program, WCHAR *command, void *a, void *b, int inherit,
+                          DWORD flags, void *environment, const WCHAR *folder,
+                          STARTUPINFOW *startup, PROCESS_INFORMATION *process) {
+    (void)program; (void)a; (void)b; (void)inherit; (void)flags; (void)environment;
+    (void)folder; (void)startup;
+    print(command);
+    process->hProcess = process->hThread = (HANDLE)(intptr_t)9;
+    return 1;
+}
+static int CloseHandle(HANDLE handle) { (void)handle; return 1; }
+static int SetTimer(HANDLE window, int id, int delay, void *call) {
+    (void)window; (void)id; (void)delay; (void)call;
+    return 1;
+}
+static int KillTimer(HANDLE window, int id) { (void)window; (void)id; return 1; }
+static DWORD WaitForSingleObject(HANDLE handle, DWORD delay) { (void)handle; (void)delay; return 0; }
+static int GetExitCodeProcess(HANDLE handle, DWORD *code) { (void)handle; *code = 0; return 1; }
+#include "windows_tools.h"
+
+int main(int count, char **values) {
+    if (count < 2) return 2;
+    arguments = values;
+    tools_open();
+    return 0;
+}
+"""
 
 
 def pe(flags=PROGRAM, subsystem=GUI, machine=X64, magic=0x20B, size=112):
@@ -95,12 +184,19 @@ class WindowsBundleTest(unittest.TestCase):
 
     def assert_refused(self, message="", **changes):
         """The command fails with a message and changes nothing on disk."""
-        before = set(self.root.rglob("*"))
+        def snapshot():
+            return {
+                path: ("link", os.readlink(path)) if path.is_symlink() else
+                ("file", path.read_bytes()) if path.is_file() else ("directory", None)
+                for path in self.root.rglob("*")
+            }
+
+        before = snapshot()
         self.assertEqual(self.run_main(**changes), 1)
         self.assertTrue(self.stderr.getvalue().startswith("bundle: "))
         self.assertIn(message, self.stderr.getvalue())
         self.assertEqual(self.stdout.getvalue(), "")
-        self.assertEqual(set(self.root.rglob("*")), before)
+        self.assertEqual(snapshot(), before)
 
     def assert_package(self, binary, revision, output=None, cli=None):
         expected = {
@@ -124,7 +220,7 @@ class WindowsBundleTest(unittest.TestCase):
                 "files": {name: digest(data) for name, data in expected.items()},
                 "revision": revision,
                 "target": "windows-x64",
-                "version": "0.3.1",
+                "version": "0.4.0",
             },
         )
 
@@ -137,6 +233,43 @@ class WindowsBundleTest(unittest.TestCase):
         expected = f"{digest(self.output.read_bytes())}  {self.output.name}\n"
         self.assertEqual(result.stdout, expected)
         self.assert_package(self.binary, NEW)
+
+    @unittest.skipUnless(COMPILER, "needs a C compiler")
+    def test_document_tools_finds_cli(self):
+        source = self.write("probe.c", TOOLS_PROBE.encode())
+        probe = self.root / "probe.exe"
+        command = [COMPILER, "-std=c11", "-I", str(ROOT / "apps/desktop")]
+        command += [str(source), "-o", str(probe)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        packaged = "C:\\App\\" + MEMBERS[1].replace("/", "\\")
+        built = r"C:\App\cli\bloodypdf.exe"
+        other = r"D:\Tools\bloodypdf.exe"
+        outside = [r"3=C:\bin\bloodypdf.exe", r"4=C:\cli\bloodypdf.exe"]
+        # Each case: BLOODYPDF_CLI, files with their IDs, expected path. ID 1 is the desktop.
+        cases = {
+            "package": ("-", [f"5={packaged}"], packaged),
+            "source build": ("-", [f"5={built}"], built),
+            "package comes first": ("-", [f"5={built}", f"6={packaged}"], packaged),
+            "package path is the desktop": ("-", [f"1={packaged}"], None),
+            "source path is the desktop": ("-", [f"1={built}"], None),
+            "only outside files": ("-", [], None),
+            "override": (other, [f"5={packaged}", f"6={other}"], other),
+            "missing override": (other, [f"5={packaged}"], None),
+            "override is the desktop": (other, [f"5={packaged}", f"1={other}"], None),
+        }
+        for label, (override, files, expected) in cases.items():
+            with self.subTest(label):
+                result = subprocess.run(
+                    [str(probe), override, *files, *outside],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if expected is None:
+                    self.assertTrue(result.stdout.startswith("error: Set BLOODYPDF_CLI"))
+                else:
+                    launched = r'"C:\Python\python.exe" -I -m bloodypdf_protection.desktop'
+                    self.assertEqual(result.stdout, f'{launched} --cli "{expected}"')
 
     def test_same_inputs_give_same_bytes(self):
         self.assertEqual(self.run_main(), 0, self.stderr.getvalue())

@@ -1,12 +1,12 @@
 # Blood library reference
 
-This page describes the v0.3.1 library for Blood 0.0.28. Names, fields and behavior may still change.
+This page describes the core `bloodypdf` library in v0.4.0 for Blood 0.0.30. For form filling and document protection, see the [CLI reference](40-cli-reference.md#forms-and-page-labels) and [Document Tools guide](12-document-tools.md). Names, fields and behavior may still change.
 
 ## Who should use it?
 
 If you are writing a Blood application, import the core `bloodypdf` package to work with page selections and document data directly. If you are writing a shell script or need a separate process, use the [CLI](40-cli-reference.md). Other language bindings will have their own packages. Neither use case requires a desktop installation.
 
-For basic page copying inside Blood, the [official PDF package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/pdf/README.md) already works with in-memory data. BloodyPDF adds a shared way to combine photos and page selections, enforce quality bounds and explain size decisions.
+For basic page copying inside Blood, the [official PDF package](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/pdf/README.md) already works with in-memory data. BloodyPDF adds a shared way to combine photos and page selections, enforce quality bounds and explain size decisions.
 
 ## Build the example
 
@@ -16,12 +16,12 @@ Create `workspace.blood` at the root of the new folder.
 
 ```blood
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["libs/bloodypdf", "tests/fixtures/consumer"]
 }
 ```
 
-With Blood 0.0.28, run `blood pkg fetch` and then `blood build consumer.main --release --offline -o consumer` in that folder. Put `photo.jpg` and a PDF named `statement.pdf` with at least two pages there. Run `./consumer` to print the measured size. On Windows, name the executable `consumer.exe` and run `.\consumer.exe`.
+With Blood 0.0.30, run `blood pkg fetch` and then `blood build consumer.main --release --offline -o consumer` in that folder. Put `photo.jpg` and a PDF named `statement.pdf` with at least two pages there. Run `./consumer` to print the measured size. On Windows, name the executable `consumer.exe` and run `.\consumer.exe`.
 
 ## Prepare a document
 

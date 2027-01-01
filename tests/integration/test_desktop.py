@@ -77,6 +77,29 @@ class DesktopTests(SubmissionCase):
             with Image.open(cls.fixtures / photo) as image:
                 cls.photos[Path(photo).stem[-1]] = thumbnail(image)
 
+    def test_replay_refuses_invalid_positions_and_misplaced_cancellation(self):
+        def run(script):
+            return subprocess.run(
+                [self.executable], input=(script + "\nquit\n").encode(), cwd=self.work,
+                capture_output=True, timeout=TIMEOUT_SECONDS,
+            )
+
+        for script, reason in (
+            ("select\t18446744073709551616", "invalid position"),
+            ("move\t0\t18446744073709551616", "invalid position"),
+            ("select\t12x", "invalid position"),
+            ("cancel-next\nselect\t0", "missing save after a cancel line"),
+            ("cancel-staged\nquit", "missing save after a cancel line"),
+        ):
+            with self.subTest(script=script):
+                result = run(script)
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertEqual(result.stderr.decode().strip(), f"desktop_host: {reason}")
+                self.assertEqual(self.files(), set(self.protected))
+        result = run("select\t18446744073709551615")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"replay\tclose", result.stdout)
+
     def replay(self, *actions):
         """Run a script. Item 0 is the state at launch, item N follows action N."""
         lines = []

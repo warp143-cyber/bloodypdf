@@ -1,0 +1,586 @@
+namespace forms
+
+/// Longest chain from a widget to its root field, counting the widget.
+priv const INHERITED_DEPTH: u64 = 64
+
+/// Longest full field name in UTF-8 bytes.
+priv const INHERITED_NAME_BYTES: u64 = 4096
+
+/// Most entries searched in one field dictionary, because lookups are linear.
+priv const INHERITED_ENTRIES: u64 = 256
+
+/// Arena growth allowed while following the parents of one widget.
+priv const INHERITED_NEW_NODES: u64 = 1000000
+priv const INHERITED_NEW_POOL: u64 = 16777216
+
+/// Largest value of the 32 bit field flags.
+priv const INHERITED_MAX_FLAGS: u64 = 4294967295
+
+/// Field flags, written as the value of their bit.
+priv const INHERITED_READ_ONLY: u64 = 1
+priv const INHERITED_REQUIRED: u64 = 2
+priv const INHERITED_RADIO: u64 = 32768
+priv const INHERITED_PUSH_BUTTON: u64 = 65536
+priv const INHERITED_COMBO: u64 = 131072
+
+/// A resolved field dictionary. `num` is zero when it is a direct object.
+@derive(Copy)
+priv struct InheritedNode {
+    priv num: u32,
+    priv id: pdf.ObjId,
+}
+
+/// The nearest declaration of each attribute from the widget to its root.
+priv struct InheritedField {
+    /// Partial names, starting with the one closest to the widget.
+    priv parts: Vec<str>,
+    /// Length of the full name, including the dots between its parts.
+    priv name_len: u64,
+    /// The dictionary closest to the widget that has a partial name.
+    priv owner: Option<InheritedNode>,
+    priv field_type: Option<pdf.ObjId>,
+    priv flags: Option<pdf.ObjId>,
+    priv max_length: Option<pdf.ObjId>,
+    priv value: Option<pdf.ObjId>,
+    priv options: Option<pdf.ObjId>,
+    /// Effective attributes starting at the named field, ignoring widget overrides.
+    priv owner_options: Option<pdf.ObjId>,
+    priv owner_flags: Option<pdf.ObjId>,
+    priv owner_max_length: Option<pdf.ObjId>,
+}
+
+/// Reads one widget with the attributes it inherits from its parent fields.
+/// `dict` is the resolved widget, and `widget_num` is zero when it is direct.
+/// A widget without any partial name has an empty name and owns itself.
+/// A value that is not text, such as a multiple selection, makes the kind
+/// `unknown`. Signatures and push buttons never report a value.
+/// Fails on cyclic or malformed parents, malformed attributes and exceeded limits.
+/// Refuses conflicting field rules or choice options on an unnamed widget.
+priv fn describe_widget(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: u64,
+    widget_num: u32,
+    dict: pdf.ObjId,
+) -> Widget fails { pdf.Error } {
+    let widget = InheritedNode { num: widget_num, id: dict }
+    let found = inherited_collect(data, mut doc, widget)?
+    let flags: u64 = 0
+    if found.flags is .Some(id) {
+        flags = inherited_unsigned(doc, id, "form field flags")?
+        if flags > INHERITED_MAX_FLAGS {
+            fail .InvalidPageTree { msg: "form field flags exceed 32 bits" }
+        }
+    }
+    let declared = inherited_kind(data, doc, found.field_type, flags)
+    let max_length: Option<u64> = .None
+    if declared == "text" && found.max_length is .Some(id) {
+        max_length = .Some(inherited_unsigned(doc, id, "form field MaxLen")?)
+    }
+    let kind = declared.clone()
+    let value: Option<str> = .None
+    if declared != "signature" && declared != "button" && found.value is .Some(id) {
+        value = inherited_text(data, doc, id, "form field value")?
+        if value.is_none() {
+            kind = "unknown"
+        }
+    }
+    let bounds = read_bounds(data, mut doc, dict)?
+    // The declared kind keeps the choices of a multiple selection visible.
+    let choices = read_choices(data, mut doc, dict, declared, found.options)?
+    let owner = found.owner ?? widget
+    // An unnamed widget may repeat its field's rules, but cannot change them.
+    if owner.num != widget_num && found.owner_flags is .Some(id) {
+        let owner_flags = inherited_unsigned(doc, id, "form field flags")?
+        if (declared == "combo" || declared == "list")
+            && inherited_has_flag(owner_flags, INHERITED_COMBO) != (declared == "combo") {
+            fail .Unsupported { what: "conflicting dropdown options" }
+        }
+        if flags != owner_flags {
+            fail .Unsupported { what: "conflicting form field restrictions" }
+        }
+    }
+    if owner.num != widget_num && max_length is .Some(limit) && found.owner_max_length is .Some(id) {
+        if limit != inherited_unsigned(doc, id, "form field MaxLen")? {
+            fail .Unsupported { what: "conflicting form field restrictions" }
+        }
+    }
+    if owner.num != widget_num && (declared == "combo" || declared == "list") {
+        if found.owner_options is .Some(id) && inherited_lookup(data, mut doc, dict, "Opt")?.is_some() {
+            let other = choice_options(data, mut doc, .Some(id))?
+            if !inherited_same_choices(choices, other) {
+                fail .Unsupported { what: "conflicting dropdown options" }
+            }
+        }
+    }
+    return Widget {
+        field: Field {
+            page: page,
+            name: inherited_join(found.parts),
+            kind: move kind,
+            value: move value,
+            bounds: move bounds,
+            choices: move choices,
+            read_only: inherited_has_flag(flags, INHERITED_READ_ONLY),
+            required: inherited_has_flag(flags, INHERITED_REQUIRED),
+            max_length: max_length,
+        },
+        widget_num: widget_num,
+        owner_num: owner.num,
+        flags: flags,
+        dict: dict,
+        owner: owner.id,
+    }
+}
+
+/// Compares decoded values and labels in order.
+priv fn inherited_same_choices(left: Vec<Choice>, right: Vec<Choice>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i].value != right[i].value || left[i].label != right[i].label {
+            return false
+        }
+    }
+    return true
+}
+
+/// Follows Parent entries from the widget to its root in a single pass.
+priv fn inherited_collect(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: InheritedNode,
+) -> InheritedField fails { pdf.Error } {
+    let found = InheritedField {
+        parts: [],
+        name_len: 0,
+        owner: .None,
+        field_type: .None,
+        flags: .None,
+        max_length: .None,
+        value: .None,
+        options: .None,
+        owner_options: .None,
+        owner_flags: .None,
+        owner_max_length: .None,
+    }
+    let max_nodes = inherited_arena_nodes(doc) + INHERITED_NEW_NODES
+    let max_pool = pdf.arena_mark(doc.arena).pool + INHERITED_NEW_POOL
+    // Direct objects cannot be part of a cycle without an indirect one.
+    let path: Vec<u32> = []
+    let node = widget
+    for _ in 0..INHERITED_DEPTH {
+        if node.num != 0 {
+            if path.contains(node.num) {
+                fail .CycleDetected { obj_num: node.num.to_u64() }
+            }
+            path.push(node.num)
+        }
+        inherited_visit(data, mut doc, mut found, node)?
+        let parent = inherited_parent(data, mut doc, node.id)?
+        if inherited_arena_nodes(doc) > max_nodes || pdf.arena_mark(doc.arena).pool > max_pool {
+            fail .LimitExceeded { what: "form field work" }
+        }
+        let .Some(next) = parent else { return found }
+        node = next
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Records the attributes of `node` that no closer dictionary declared.
+priv fn inherited_visit(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut found: InheritedField,
+    node: InheritedNode,
+) fails { pdf.Error } {
+    inherited_check_dict(doc, node.id)?
+    let partial = inherited_lookup(data, mut doc, node.id, "T")?
+    if partial is .Some(id) {
+        inherited_add_part(data, doc, mut found, id)?
+        if found.owner.is_none() {
+            found.owner = .Some(node)
+        }
+    }
+    if found.field_type.is_none() {
+        found.field_type = inherited_lookup(data, mut doc, node.id, "FT")?
+    }
+    // Keep walking for the owner's own attributes even if a widget supplied them.
+    let named = found.owner.is_some()
+    if found.flags.is_none() || (named && found.owner_flags.is_none()) {
+        let flags = inherited_lookup(data, mut doc, node.id, "Ff")?
+        if found.flags.is_none() { found.flags = flags }
+        if named && found.owner_flags.is_none() { found.owner_flags = flags }
+    }
+    if found.max_length.is_none() || (named && found.owner_max_length.is_none()) {
+        let limit = inherited_lookup(data, mut doc, node.id, "MaxLen")?
+        if found.max_length.is_none() { found.max_length = limit }
+        if named && found.owner_max_length.is_none() { found.owner_max_length = limit }
+    }
+    if found.value.is_none() {
+        found.value = inherited_lookup(data, mut doc, node.id, "V")?
+    }
+    if found.options.is_none() || (named && found.owner_options.is_none()) {
+        let options = inherited_lookup(data, mut doc, node.id, "Opt")?
+        if found.options.is_none() { found.options = options }
+        if named && found.owner_options.is_none() { found.owner_options = options }
+    }
+}
+
+priv fn inherited_check_dict(doc: pdf.Doc, id: pdf.ObjId) fails { pdf.Error } {
+    let .Dict { len, .. } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "a form field is not a dictionary" }
+    }
+    if len.to_u64() > INHERITED_ENTRIES {
+        fail .LimitExceeded { what: "form field entries" }
+    }
+}
+
+/// Adds a partial name and checks the full length before the names are joined.
+priv fn inherited_add_part(
+    data: [u8],
+    doc: pdf.Doc,
+    mut found: InheritedField,
+    id: pdf.ObjId,
+) fails { pdf.Error } {
+    let .Some(part) = inherited_text(data, doc, id, "form field name")? else {
+        fail .InvalidPageTree { msg: "a form field name is not text" }
+    }
+    if !found.parts.is_empty() {
+        found.name_len += 1
+    }
+    found.name_len += part.len()
+    if found.name_len > INHERITED_NAME_BYTES {
+        fail .LimitExceeded { what: "form field name" }
+    }
+    found.parts.push(part.clone())
+}
+
+/// Loads the parent field and keeps the object number it was reached through.
+priv fn inherited_parent(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> Option<InheritedNode> fails { pdf.Error } {
+    let key = std.bytes.of_str("Parent")
+    let entry = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key.view_of())
+    let .Some(raw) = entry else { return .None }
+    let obj_num: u32 = match (pdf.arena_get(doc.arena, raw)) {
+        .Ref { num, .. } => num,
+        _ => 0,
+    }
+    let parent = inherited_lookup(data, mut doc, dict, "Parent")?
+    let .Some(id) = parent else { return .None }
+    return .Some(InheritedNode { num: obj_num, id: id })
+}
+
+/// Resolves `key` on `dict`. Null values and references to missing objects are absent.
+priv fn inherited_lookup(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+    key: str,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    return match (try bloodypdf.property_id(data, mut doc, dict, key)) {
+        .Ok(id) => id,
+        .Err(error) => inherited_null_if_missing(move error)?,
+    }
+}
+
+/// PDF defines a reference to a missing object as null. Other errors still fail.
+priv fn inherited_null_if_missing(move error: pdf.Error) -> Option<pdf.ObjId> fails { pdf.Error } {
+    return match (error) {
+        .ObjectNotFound { .. } => .None,
+        other => fail other,
+    }
+}
+
+/// Converts a string or name. Returns `None` for other objects and fails when
+/// the text is too long to convert.
+priv fn inherited_text(data: [u8], doc: pdf.Doc, id: pdf.ObjId, what: str) -> Option<str> fails { pdf.Error } {
+    let is_text = match (pdf.arena_get(doc.arena, id)) {
+        .Str(_) => true,
+        .Name(_) => true,
+        _ => false,
+    }
+    let text = bloodypdf.object_text(data, doc, id)
+    if is_text && text.is_none() {
+        fail .LimitExceeded { what: what.clone() }
+    }
+    return text
+}
+
+priv fn inherited_unsigned(doc: pdf.Doc, id: pdf.ObjId, what: str) -> u64 fails { pdf.Error } {
+    let number: i64 = match (pdf.arena_get(doc.arena, id)) {
+        .Int(value) => value,
+        _ => -1,
+    }
+    if number < 0 {
+        fail .InvalidPageTree { msg: "$what is not a nonnegative integer" }
+    }
+    return number.to_u64()
+}
+
+priv fn inherited_kind(data: [u8], doc: pdf.Doc, field_type: Option<pdf.ObjId>, flags: u64) -> str {
+    let .Some(id) = field_type else { return "unknown" }
+    if inherited_is_name(data, doc, id, "Tx") {
+        return "text"
+    }
+    if inherited_is_name(data, doc, id, "Btn") {
+        // The radio flag only has a meaning when the push button flag is clear.
+        if inherited_has_flag(flags, INHERITED_PUSH_BUTTON) {
+            return "button"
+        }
+        return if inherited_has_flag(flags, INHERITED_RADIO) { "radio" } else { "checkbox" }
+    }
+    if inherited_is_name(data, doc, id, "Ch") {
+        return if inherited_has_flag(flags, INHERITED_COMBO) { "combo" } else { "list" }
+    }
+    if inherited_is_name(data, doc, id, "Sig") {
+        return "signature"
+    }
+    return "unknown"
+}
+
+priv fn inherited_is_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId, expected: str) -> bool {
+    let name = std.bytes.of_str(expected)
+    return pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), id, name.view_of())
+}
+
+/// Tests one flag, where `flag` is a power of two.
+priv fn inherited_has_flag(flags: u64, flag: u64) -> bool {
+    return flags / flag % 2 == 1
+}
+
+/// Joins the partial names from the root down.
+priv fn inherited_join(parts: Vec<str>) -> str {
+    let name = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            name.push(".")
+        }
+        name.push(parts[parts.len() - 1 - i])
+    }
+    return name
+}
+
+priv fn inherited_arena_nodes(doc: pdf.Doc) -> u64 {
+    let used = pdf.arena_mark(doc.arena)
+    return used.objs + used.items + used.entries
+}
+
+/// Builds a one page PDF. The extras start at object 4, which is the widget.
+priv fn inherited_sample_pdf(extras: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Annots [4 0 R] >>",
+    ]
+    for i in 0..extras.len() {
+        objects.push(extras[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+/// Describes object 4 of the sample built from `extras`.
+priv fn inherited_describe(extras: Vec<str>) -> Widget fails { pdf.Error } {
+    let bytes = inherited_sample_pdf(extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    return describe_widget(bytes.view_of(), mut doc, 1, 4, dict)?
+}
+
+/// Returns the kind of the widget, or the class of the failure.
+priv fn inherited_outcome(extras: Vec<str>) -> str {
+    return match (try inherited_describe(extras)) {
+        .Ok(widget) => widget.field.kind.clone(),
+        .Err(error) => match (error) {
+            .CycleDetected { .. } => "cycle",
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            .InvalidPageTree { .. } => "malformed",
+            _ => "other",
+        },
+    }
+}
+
+/// Describes a widget with the given entries and a normal appearance.
+priv fn inherited_entries_outcome(entries: str) -> str {
+    return inherited_outcome([
+        "<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /AP << /N << /Yes 5 0 R /Off 5 0 R >> >> $entries >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ])
+}
+
+/// Builds a widget below `length - 1` parent fields.
+priv fn inherited_chain(length: u64) -> Vec<str> {
+    let extras: Vec<str> = []
+    for i in 1..length {
+        extras.push("<< /Subtype /Widget /Rect [0 0 10 10] /Parent ${i + 4} 0 R >>")
+    }
+    extras.push("<< /Subtype /Widget /Rect [0 0 10 10] /T (root) /FT /Tx >>")
+    return extras
+}
+
+priv fn inherited_repeat(count: u64) -> str {
+    let text = ""
+    for _ in 0..count {
+        text.push("a")
+    }
+    return text
+}
+
+test "inherited dropdown options agree with the owner in order and label" {
+    let child = "/Subtype /Widget /Rect [0 0 10 10] /Parent 5 0 R"
+    let parent = "<< /T (room) /FT /Ch /Ff 131072 /Opt [[(x) (A)] [(x) (B)]] /V (x) /I [0] >>"
+    assert(inherited_outcome(["<< $child >>", parent.clone()]) == "combo")
+    assert(inherited_outcome(["<< $child /Opt [[(x) <41>] [(x) (B)]] >>", parent.clone()]) == "combo")
+    let middle = "<< /T (seat) /Parent 6 0 R >>"
+    let local = "<< $child /Opt [[(x) (B)] [(x) (A)]] >>"
+    assert(inherited_outcome([local.clone(), middle.clone(), parent.clone()]) == "other")
+    assert(inherited_outcome(["<< $child /Ff 0 >>", middle, parent.clone()]) == "other")
+    let override = "<< /T (seat) /Parent 6 0 R /Opt [[(x) (B)] [(x) (A)]] >>"
+    assert(inherited_outcome([local, override, parent.clone()]) == "combo")
+    let invalid = ["/Opt [[(x) (B)] [(x) (A)]]", "/Opt [(x)]", "/Opt []", "/Ff 0"]
+    for i in 0..invalid.len() {
+        let result = match (try inherited_describe(["<< $child ${invalid[i]} >>", parent.clone()])) {
+            .Ok(_) => "accepted",
+            .Err(error) => match (error) {
+                .Unsupported { what } => what.clone(),
+                _ => "unexpected",
+            },
+        }
+        assert(result == "conflicting dropdown options")
+    }
+}
+
+test "inherited attributes of a merged field" {
+    let widget = inherited_describe(["<< /Subtype /Widget /Rect [0 0 10 10] /T (city) /FT /Tx /Ff 3 /MaxLen 8 /V (Oslo) >>"])?
+    assert(widget.field.page == 1)
+    assert(widget.field.name == "city")
+    assert(widget.field.kind == "text")
+    assert(widget.field.value is .Some("Oslo"))
+    assert(widget.field.max_length is .Some(8))
+    assert(widget.field.read_only)
+    assert(widget.field.required)
+    assert(widget.widget_num == 4)
+    assert(widget.owner_num == 4)
+    assert(widget.flags == 3)
+}
+
+test "inherited attributes come from parent fields" {
+    let widget = inherited_describe([
+        "<< /Subtype /Widget /Rect [0 0 10 10] /Parent 5 0 R >>",
+        "<< /T (street) /Ff 2 /Parent 6 0 R >>",
+        "<< /T (address) /FT /Tx /Ff 1 /MaxLen 20 /V (Shared) >>",
+    ])?
+    assert(widget.field.name == "address.street")
+    assert(widget.field.kind == "text")
+    assert(widget.field.value is .Some("Shared"))
+    assert(widget.field.max_length is .Some(20))
+    // The nearest flags replace those of the root.
+    assert(!widget.field.read_only)
+    assert(widget.field.required)
+    assert(widget.widget_num == 4)
+    assert(widget.owner_num == 5)
+}
+
+test "inherited owner is the nearest named dictionary" {
+    let widget = inherited_describe([
+        "<< /Subtype /Widget /Rect [0 0 10 10] /T (own) /V (Near) /Parent 5 0 R >>",
+        "<< /T (group) /FT /Tx /V (Far) >>",
+    ])?
+    assert(widget.field.name == "group.own")
+    assert(widget.field.value is .Some("Near"))
+    assert(widget.owner_num == 4)
+}
+
+test "inherited owner may be a direct parent" {
+    let widget = inherited_describe(["<< /Subtype /Widget /Rect [0 0 10 10] /Parent << /T (direct) /FT /Tx >> >>"])?
+    assert(widget.field.name == "direct")
+    assert(widget.owner_num == 0)
+}
+
+test "inherited attributes may be absent" {
+    let widget = inherited_describe(["<< /Subtype /Widget /Rect [0 0 10 10] /V null /Parent 99 0 R >>"])?
+    assert(widget.field.name == "")
+    assert(widget.field.kind == "unknown")
+    assert(widget.field.value.is_none())
+    assert(widget.field.max_length.is_none())
+    assert(!widget.field.read_only)
+    assert(!widget.field.required)
+    assert(widget.owner_num == 4)
+}
+
+test "inherited kinds follow type and flags" {
+    assert(inherited_entries_outcome("/FT /Tx") == "text")
+    assert(inherited_entries_outcome("/FT /Btn /V /Yes") == "checkbox")
+    assert(inherited_entries_outcome("/FT /Btn /Ff 32768") == "radio")
+    assert(inherited_entries_outcome("/FT /Btn /Ff 65536") == "button")
+    assert(inherited_entries_outcome("/FT /Btn /Ff 98304") == "button")
+    assert(inherited_entries_outcome("/FT /Ch /Opt [(a)]") == "list")
+    assert(inherited_entries_outcome("/FT /Ch /Ff 131072 /Opt [(a)]") == "combo")
+    assert(inherited_entries_outcome("/FT /Sig /V << /Type /Sig >>") == "signature")
+    assert(inherited_entries_outcome("/FT /Other") == "unknown")
+    assert(inherited_entries_outcome("/FT (Tx)") == "unknown")
+}
+
+test "inherited values of unsupported types are unknown" {
+    assert(inherited_entries_outcome("/FT /Ch /Ff 2097152 /Opt [(a) (b)] /V [(a) (b)]") == "unknown")
+    assert(inherited_entries_outcome("/FT /Tx /V 7") == "unknown")
+}
+
+test "inherited attributes reject malformed entries" {
+    assert(inherited_entries_outcome("/FT /Tx /Ff (1)") == "malformed")
+    assert(inherited_entries_outcome("/FT /Tx /Ff -1") == "malformed")
+    assert(inherited_entries_outcome("/FT /Tx /Ff 4294967296") == "malformed")
+    assert(inherited_entries_outcome("/FT /Tx /MaxLen -1") == "malformed")
+    assert(inherited_entries_outcome("/FT /Tx /Parent 7") == "malformed")
+    assert(inherited_outcome(["<< /Subtype /Widget /Rect [0 0 10 10] /T 7 >>"]) == "malformed")
+}
+
+test "inherited parents reject cycles" {
+    assert(inherited_outcome(["<< /Subtype /Widget /Rect [0 0 10 10] /Parent 4 0 R >>"]) == "cycle")
+    let pair: Vec<str> = [
+        "<< /Subtype /Widget /Rect [0 0 10 10] /Parent 5 0 R >>",
+        "<< /T (b) /Parent 4 0 R >>",
+    ]
+    assert(inherited_outcome(pair) == "cycle")
+}
+
+test "inherited parents are bounded" {
+    assert(inherited_outcome(inherited_chain(64)) == "text")
+    assert(inherited_outcome(inherited_chain(65)) == "depth")
+}
+
+test "inherited names are bounded with their dots" {
+    let part = inherited_repeat(4094)
+    let parent = "<< /T ($part) /FT /Tx >>"
+    let fits: Vec<str> = ["<< /Subtype /Widget /Rect [0 0 10 10] /T (b) /Parent 5 0 R >>", parent.clone()]
+    assert(inherited_describe(fits)?.field.name.len() == 4096)
+    let long: Vec<str> = ["<< /Subtype /Widget /Rect [0 0 10 10] /T (bc) /Parent 5 0 R >>", parent.clone()]
+    assert(inherited_outcome(long) == "limit")
+}
+
+test "inherited values and dictionaries are bounded" {
+    let text = inherited_repeat(65537)
+    assert(inherited_entries_outcome("/FT /Tx /V ($text)") == "limit")
+    let entries = ""
+    for i in 0..INHERITED_ENTRIES {
+        entries.push("/K$i 0 ")
+    }
+    assert(inherited_entries_outcome(entries) == "limit")
+}

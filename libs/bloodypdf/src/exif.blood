@@ -1,5 +1,24 @@
 namespace bloodypdf
 
+/// PNG eXIf chunks contain a TIFF header directly and may follow the image data.
+/// Ignore absent or invalid metadata, just as for JPEG.
+priv fn photo_orientation(data: [u8]) -> u32 {
+    if !is_png(data) { return jpeg_orientation(data) }
+    let at: u64 = 8
+    while at < data.len() {
+        let chunk = image.png_chunk(data, at) ?? return 1
+        let tag = data[at + 4..at + 8]
+        if tag.eq(b"IEND") { return 1 }
+        let end = at + 8 + exif_u32(data, at, false)
+        if tag.eq(b"eXIf") {
+            if (try chunk.check_crc(data)) is .Err(_) { return 1 }
+            return exif_tiff_orientation(data, at + 8, end)
+        }
+        at = end + 4
+    }
+    return 1
+}
+
 /// Returns the EXIF orientation (1 to 8) of a JPEG.
 /// Absent or malformed metadata yields 1, meaning no rotation.
 /// Reads only the segments before the first scan.

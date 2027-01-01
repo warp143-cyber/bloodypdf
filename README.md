@@ -4,9 +4,21 @@
 
 **A bloody good PDF toolkit.** Built with [Blood](https://github.com/anomalyco/blood) by [warp143](https://github.com/warp143-cyber).
 
-Combine photos and selected PDF pages into one file that fits an upload limit. BloodyPDF works offline, keeps the originals intact and checks the size of the finished PDF.
+Fill a PDF, check your answers and save a numbered copy offline. You can also combine photos and selected pages into one file that fits an upload limit. BloodyPDF keeps the originals intact.
 
-**v0.3.1 · Source release.** [Build with Blood 0.0.28](docs/10-getting-started.md#build-from-source). You can build the CLI on its own. [Prebuilt downloads](ROADMAP.md#planned-downloads) are planned separately.
+**v0.4.0 · Source release.** [Build with Blood 0.0.30](docs/10-getting-started.md#build-from-source). You can build the CLI on its own. [Prebuilt downloads](ROADMAP.md#planned-downloads) are planned separately.
+
+## A new teammate starts next week
+
+Lina has a two-page onboarding form. Enter the answers once, check them, then flatten the form and add page numbers. The [example](examples/onboarding/README.md) uses fictional details. Try it with the CLI or [set up Document Tools](docs/12-document-tools.md) for the desktop.
+
+![Onboarding form filled in Document Tools and the finished staff copy](assets/launch/v0.4.0/onboarding.gif)
+
+[Watch the walkthrough](assets/launch/v0.4.0/bloodypdf-v0.4.0.mp4) · [Captions](assets/launch/v0.4.0/bloodypdf-v0.4.0.srt) · [See the form window](assets/launch/v0.4.0/tools.png) · [Check the finished pages](assets/launch/v0.4.0/completed.png) · [Sample ZIP](https://github.com/warp143-cyber/bloodypdf/releases/download/v0.4.0/Onboarding.zip)
+
+The CLI supports form filling and page labels without Python. The optional Python provider adds password protection, access checks, document metadata removal and invisible certificate signatures. The Document Tools window uses that environment with Tk installed. Finish edits before signing. Keep protected and signed copies separate. Flattening preserves earlier revisions and cannot redact information.
+
+[Compare numbering, protection and signing on four machines](docs/72-document-tools.md). The Blood 0.0.30 measurements include startup and writing a new file.
 
 ## Five pages under 2 MB
 
@@ -41,8 +53,8 @@ BloodyPDF adjusts the photos and measures the entire PDF. If it cannot fit, the 
 
 | Version | Focus | Status |
 |---|---|---|
-| [v0.3.0](CHANGELOG.md#v030) | Prepare, arrange and read PDFs offline | Released |
-| v0.4 | Fill forms, number pages and sign copies | In verification |
+| [v0.3](CHANGELOG.md#v031) | Prepare, arrange and read PDFs offline | Released |
+| [v0.4.0](CHANGELOG.md#v040) | Fill forms, number pages and sign copies | Released |
 | v0.5 | Print HTML and CSS as PDF | In verification |
 | v0.6 | Connect other apps and distribute prebuilt tools | Planned |
 
@@ -50,6 +62,6 @@ See the [roadmap through v1.0](ROADMAP.md#release-plan) for compression research
 
 ## Follow or contribute
 
-Can you find `RS-05` on page 4 of the saved PDF? [Tell us what you see](CONTRIBUTING.md) with your operating system, size limit and output size. Please use fictional documents.
+Did all 12 answers survive flattening on your system? Can you find `RS-05` on page 4 of the saved PDF? [Tell us what you see](CONTRIBUTING.md) with your operating system, size limit and output size. Please use fictional documents.
 
 See the [changelog](CHANGELOG.md), [roadmap](ROADMAP.md), [feature catalogue](docs/20-features.md), [documentation index](docs/00-index.md) and [contribution guide](CONTRIBUTING.md). BloodyPDF uses the [MITNC-1.0 license](LICENSE).

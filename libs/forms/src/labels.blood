@@ -1,0 +1,246 @@
+namespace forms
+
+/// Adds centered headers and footers and a right-aligned number to each visible page.
+/// Empty strings omit their line. A zero first number disables numbering.
+/// Text is printable ASCII in 10-point Helvetica. The source revision stays intact.
+pub fn label(data: [u8], header: str, footer: str, first: u64) -> Vec<u8> fails { pdf.Error } {
+    if header.is_empty() && footer.is_empty() && first == 0 {
+        fail .Unsupported { what: "no page labels requested" }
+    }
+    let widths = appearance_helvetica()
+    let top = label_text(header, widths.view_of())?
+    let bottom = label_text(footer, widths.view_of())?
+    if bloodypdf.inventory(data)?.signatures {
+        fail .Unsupported { what: "labeling signed documents" }
+    }
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    if pages.is_empty() { fail .InvalidPageTree { msg: "no pages to label" } }
+    if first > std.u64.MAX - (pages.len() - 1) {
+        fail .LimitExceeded { what: "page numbers" }
+    }
+    let edits = revisions.start_edits(data, doc)?
+    let font = revisions.new_object(mut edits, std.bytes.of_str(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+    ))?
+    let known: Map<pdf.ObjId, LabelResources> = Map.new()
+    let balances = start_overlay_balances()
+    let initial = pdf.arena_mark(doc.arena)
+    for i in 0..pages.len() {
+        let page = pages[i]
+        let frame = label_frame(data, mut doc, page)?
+        let counter = if first == 0 { "" } else { "${first + i}" }
+        let number = label_text(counter, widths.view_of())?
+        let resources = label_resources(data, mut doc, page, font, mut known, mut edits)?
+        let drawing = label_drawing(frame, resources.slot, top, bottom, number)?
+        let overlay = PageOverlay {
+            resources: std.bytes.of_str("${resources.number} 0 R"),
+            drawing: move drawing,
+        }
+        overlay_page(data, mut doc, page, overlay, .None, mut balances, mut edits)?
+        check_form_arena(doc, initial)?
+    }
+    return revisions.finish_edits(data, mut doc, edits)?
+}
+
+@derive(Copy)
+priv struct LabelResources {
+    priv number: u32,
+    priv slot: u64,
+}
+
+/// Share one merged resource dictionary across pages with the same source.
+priv fn label_resources(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.PageInfo,
+    font: u32,
+    mut known: Map<pdf.ObjId, LabelResources>,
+    mut edits: revisions.Edits,
+) -> LabelResources fails { pdf.Error } {
+    let source = overlay_source(data, mut doc, page.inh_resources)?
+    let fonts: Option<pdf.ObjId> = .None
+    if source is .Some(id) {
+        if known.lookup(id) is .Some(result) { return result }
+        tree_check_keys(data, doc, id)?
+        let raw = tree_raw(data, doc, id, "Font")
+        fonts = overlay_source(data, mut doc, raw)?
+    }
+    if fonts is .Some(dict) { tree_check_keys(data, doc, dict)? }
+    let names = overlay_names(data, doc, fonts)
+    let slot: u64 = 1
+    while names.contains("BPLabel$slot") { slot += 1 }
+    let entry = std.bytes.of_str("/BPLabel$slot $font 0 R")
+    let merged = overlay_dict(data, doc, fonts, [], entry.view_of())?
+    let extra = std.bytes.Bytes.new()
+    extra.push_str("/Font ")
+    extra.push_bytes(merged.view_of())
+    let body = overlay_dict(data, doc, source, ["Font"], extra.view_of())?
+    let number = revisions.new_object(mut edits, move body)?
+    let result = LabelResources { number, slot }
+    if source is .Some(id) { known.insert(id, result) }
+    return result
+}
+
+priv struct LabelText {
+    priv hex: str,
+    priv width: f64,
+}
+
+priv fn label_text(text: str, widths: [u64]) -> LabelText fails { pdf.Error } {
+    if text.len() > 1024 { fail .LimitExceeded { what: "page label length" } }
+    let blank = !text.is_empty()
+    for i in 0..text.len() {
+        let code = text.byte(i)
+        if code < 32 || code > 126 { fail .Unsupported { what: "page label character" } }
+        if code != 32 { blank = false }
+    }
+    if blank { fail .Unsupported { what: "blank page label" } }
+    let codes = std.bytes.of_str(text)
+    let units = appearance_units(widths, codes.view_of())
+    return LabelText { hex: appearance_hex(codes.view_of()), width: units.to_f64() / 100.0 }
+}
+
+priv struct LabelFrame {
+    priv width: f64,
+    priv height: f64,
+    priv matrix: str,
+}
+
+priv fn label_box(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> GeometryBox fails { pdf.Error } {
+    let resolved = pdf.resolve_obj(data, mut doc, id)?
+    let corners = geometry_numbers(data, mut doc, resolved, 4)?
+    return geometry_box(corners.view_of())?
+}
+
+/// Map a displayed point measured from the lower left back into page space.
+priv fn label_frame(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> LabelFrame fails { pdf.Error } {
+    let .Some(media) = page.inh_mediabox else { fail .Unsupported { what: "missing MediaBox" } }
+    let box = label_box(data, mut doc, media)?
+    if page.inh_cropbox is .Some(raw) {
+        let crop = label_box(data, mut doc, raw)?
+        box.left = geometry_max(box.left, crop.left)
+        box.right = geometry_min(box.right, crop.right)
+        box.top = geometry_min(box.top, crop.top)
+        box.bottom = geometry_max(box.bottom, crop.bottom)
+    }
+    let dict = pdf.get_obj(data, mut doc, page.obj_num)?
+    let unit: f64 = 1.0
+    if inherited_lookup(data, mut doc, dict, "UserUnit")? is .Some(id) {
+        unit = geometry_number(data, doc, id)?
+        if unit <= 0.0 || unit > 75000.0 { fail .Unsupported { what: "page unit" } }
+    }
+    let width = (box.right - box.left) * unit
+    let height = (box.top - box.bottom) * unit
+    let rotation = ((page.inh_rotate ?? 0) % 360 + 360) % 360
+    if rotation % 90 != 0 { fail .Unsupported { what: "page rotation" } }
+    let x = if rotation == 90 || rotation == 180 { box.right } else { box.left }
+    let y = if rotation == 180 || rotation == 270 { box.top } else { box.bottom }
+    let scale = form_number_places(1.0 / unit, FORM_NUMBER_FINE_PLACES)?
+    let axes = match rotation {
+        0 => "$scale 0 0 $scale",
+        90 => "0 $scale -$scale 0",
+        180 => "-$scale 0 0 -$scale",
+        _ => "0 -$scale $scale 0",
+    }
+    let sideways = rotation == 90 || rotation == 270
+    return LabelFrame {
+        width: if sideways { height } else { width },
+        height: if sideways { width } else { height },
+        matrix: "$axes ${form_number(x)?} ${form_number(y)?}",
+    }
+}
+
+priv fn label_line(slot: u64, text: LabelText, x: f64, y: f64) -> str fails { pdf.Error } {
+    if text.hex.is_empty() { return "" }
+    if x < 18.0 { fail .Unsupported { what: "page label too wide" } }
+    // Keep black letters legible on dark pages. Cover just the 10-point
+    // Helvetica line, allowing room for descenders and a point on each side.
+    let backing = "${form_number(x - 1.0)?} ${form_number(y - 3.0)?} ${form_number(text.width + 2.0)?} 12 re f"
+    let position = "1 0 0 1 ${form_number(x)?} ${form_number(y)?} Tm"
+    return "1 g $backing 0 g BT /BPLabel$slot 10 Tf $position <${text.hex}> Tj ET\n"
+}
+
+priv fn label_drawing(
+    frame: LabelFrame,
+    slot: u64,
+    top: LabelText,
+    bottom: LabelText,
+    number: LabelText,
+) -> Vec<u8> fails { pdf.Error } {
+    let both = !top.hex.is_empty() && (!bottom.hex.is_empty() || !number.hex.is_empty())
+    if frame.height < 36.0 || (both && frame.height < 60.0) {
+        fail .Unsupported { what: "page too short for labels" }
+    }
+    let right = frame.width - 18.0 - number.width
+    let center = (frame.width - bottom.width) / 2.0
+    if !bottom.hex.is_empty() && !number.hex.is_empty() && center + bottom.width + 8.0 > right {
+        fail .Unsupported { what: "footer overlaps page number" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("q ${frame.matrix} cm\n")
+    out.push_str(label_line(slot, top, (frame.width - top.width) / 2.0, frame.height - 24.0)?)
+    out.push_str(label_line(slot, bottom, center, 18.0)?)
+    out.push_str(label_line(slot, number, right, 18.0)?)
+    out.push_str("Q\n")
+    return out.into_vec()
+}
+
+test "page labels keep an inherited font and escape delimiters" {
+    let original = overlay_sample_pdf("/Resources << /Font << /BPLabel#31 5 0 R >> >>", "", "<< >>")
+    let saved = label(original.view_of(), "A()", "B", 9)?
+    let text = std.text.from_utf8_slice(saved.view_of()) ?? ""
+    assert(text.contains("/BPLabel2 10 Tf"))
+    assert(text.contains("<412829> Tj"))
+    assert(text.contains("<42> Tj"))
+    assert(text.contains("<39> Tj"))
+    assert(text.contains("/BPLabel1 5 0 R"))
+}
+
+test "page labels use inherited crop and rotation in physical points" {
+    let original = overlay_sample_pdf("/CropBox [-10 10 90 120] /Rotate -90", "/UserUnit 2", "null")
+    let saved = label(original.view_of(), "A", "", 1)?
+    let text = std.text.from_utf8_slice(saved.view_of()) ?? ""
+    assert(text.contains("0 -0.5 0.5 0 0 100 cm"))
+    assert(text.contains("1 0 0 1 86.665 156 Tm <41> Tj"))
+    assert(text.contains("1 0 0 1 156.44 18 Tm <31> Tj"))
+}
+
+test "page labels share resources and continue after the first number" {
+    let original = page_groups_sample_pdf("/Resources 3 0 R", ["", ""], [0, 0])
+    let saved = label(original.view_of(), "", "", 99)?
+    let text = std.text.from_utf8_slice(saved.view_of()) ?? ""
+    assert(text.contains("<3939> Tj"))
+    assert(text.contains("<313030> Tj"))
+    let doc = pdf.parse_doc(saved.view_of())?
+    let pages = pdf.collect_pages_strict(saved.view_of(), mut doc)?
+    assert(pages.len() == 2)
+    let .Some(first) = pages[0].inh_resources else { fail pdf.Error.InvalidTrailer }
+    let .Some(second) = pages[1].inh_resources else { fail pdf.Error.InvalidTrailer }
+    let a = pdf.resolve_obj(saved.view_of(), mut doc, first)?
+    let b = pdf.resolve_obj(saved.view_of(), mut doc, second)?
+    assert(a == b)
+    assert((try label(original.view_of(), "", "", std.u64.MAX)) is .Err(_))
+}
+
+test "page labels refuse ambiguous text and overlapping lines" {
+    let original = overlay_sample_pdf("", "", "null")
+    let invalid: Vec<str> = ["", "  ", "\n", "漢", "WWWWWWWW"]
+    for i in 0..invalid.len() {
+        assert((try label(original.view_of(), invalid[i], "", 0)) is .Err(_))
+    }
+    assert((try label(original.view_of(), "", "WWWW", 100)) is .Err(_))
+}
+
+test "page labels refuse unusable boxes and invalid turns" {
+    let invalid: Vec<str> = ["/CropBox [110 0 200 200]", "/CropBox [0 0 20 60]", "/Rotate 45", "/UserUnit 0"]
+    for i in 0..invalid.len() {
+        let original = overlay_sample_pdf("", invalid[i], "null")
+        assert((try label(original.view_of(), "", "", 1)) is .Err(_))
+    }
+}
+
+test "page labels refuse signature fields without a widget" {
+    let original = tree_sample_pdf("/AcroForm << /Fields [4 0 R] >>", "", ["<< /T (sign) /FT /Sig >>"])
+    assert((try label(original.view_of(), "", "", 1)) is .Err(_))
+}

@@ -1,0 +1,126 @@
+namespace cli
+
+priv fn form_operand(path: str) -> bool {
+    !path.is_empty() && path != "-" && !path.starts_with("--")
+}
+
+priv fn forms_usage(json: bool) -> u8 needs { std.sys.Stdio, output.Publication } {
+    settings_error(json, error_json("invalid_input", "invalid_arguments", ""),
+        "Usage: bloodypdf forms inspect INPUT [--check-fill] [--json] | forms validate INPUT --values FILE [--json] | forms fill INPUT --values FILE --out NEW [--json] | forms flatten INPUT --out NEW [--json] | forms label INPUT [--header TEXT] [--footer TEXT] [--numbers] [--start N] --out NEW [--json]", 3)
+}
+
+priv fn form_problem(json: bool, reason: str, path: str) -> u8 needs { std.sys.Stdio, output.Publication } {
+    settings_error(json, error_json("invalid_input", reason, path), form_problem_text(reason, path), 3)
+}
+
+/// Adds a next step for font and encoding problems. JSON output never includes it.
+priv fn form_problem_text(reason: str, path: str) -> str {
+    // Encoding comes first, since a reason may name both.
+    if reason.contains("encoding") {
+        return "$reason $path\nIn a PDF editor, set the form font to Helvetica with WinAnsi encoding, save a copy, and try again."
+    }
+    if reason.contains("font") {
+        return "$reason $path\nIn a PDF editor, set the form font to a standard font such as Helvetica, save a copy, and try again."
+    }
+    return "$reason $path"
+}
+
+priv fn forms_command(args: [str], json: bool) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    if unsafe_settings_usage(args, true) || unsafe_settings_usage(args, false) { return 4 }
+    if args.len() < 3 || !form_operand(args[2]) { return forms_usage(json) }
+    if json && args[args.len() - 1] != "--json" { return forms_usage(json) }
+    let count = if json { args.len() - 1 } else { args.len() }
+    let check_fill = count == 4 && args[3] == "--check-fill"
+    let inspect = args[1] == "inspect" && (count == 3 || check_fill)
+    let validate = args[1] == "validate" && count == 5 && args[3] == "--values" && form_operand(args[4])
+    let fill = args[1] == "fill" && count == 7 && args[3] == "--values" && form_operand(args[4])
+        && args[5] == "--out" && form_operand(args[6])
+    let flatten = args[1] == "flatten" && count == 5 && args[3] == "--out" && form_operand(args[4])
+    let label: Option<FormLabel> = if args[1] == "label" { parse_form_label(args[3..count]) } else { .None }
+    if !inspect && !validate && !fill && !flatten && label.is_none() { return forms_usage(json) }
+    let raw = std.sys.Fs.read_regular_bounded(args[2], MAX_INSPECT_BYTES) ?? return form_problem(json, "unreadable_input", args[2])
+    if inspect {
+        match (try forms.inspect_fields(raw.view_of(), check_fill)) {
+            .Ok(report) => {
+                let result = fields_report(report.fields, report.fill_blocker, report.unsupported_fields.view_of())
+                if json { return send_line(result.json, false, 0) }
+                return send_line(result.text, false, 0)
+            }
+            .Err(error) => return form_problem(json, inspect_error(error), args[2])
+        }
+    }
+    if label is .Some(options) {
+        match (try forms.label(raw.view_of(), options.header, options.footer, options.first)) {
+            .Ok(bytes) => return save_form(args, bytes.view_of(), args[count - 1], json)
+            .Err(error) => return form_problem(json, inspect_error(error), args[2])
+        }
+    }
+    if flatten {
+        match (try forms.flatten(raw.view_of())) {
+            .Ok(bytes) => return save_form(args, bytes.view_of(), args[4], json)
+            .Err(error) => return form_problem(json, inspect_error(error), args[2])
+        }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(args[4], 1048576) ?? return form_problem(json, "unreadable_input", args[4])
+    let .Some(values) = forms.answers(data.view_of()) else { return form_problem(json, "invalid_values", args[4]) }
+    if fill {
+        match (try forms.fill(raw.view_of(), values)) {
+            .Ok(.Rejected(issues)) => return report_issues(issues, json)
+            .Ok(.Saved(bytes)) => return save_form(args, bytes.view_of(), args[6], json)
+            .Err(error) => return form_problem(json, inspect_error(error), args[2])
+        }
+    }
+    match (try forms.validate(raw.view_of(), values)) {
+        .Ok(issues) => report_issues(issues, json),
+        .Err(error) => form_problem(json, inspect_error(error), args[2]),
+    }
+}
+
+priv fn report_issues(issues: Vec<forms.Issue>, json: bool) -> u8 needs { std.sys.Stdio, output.Publication } {
+    let result = issues_report(issues)
+    let status: u8 = if issues.is_empty() { 0 } else { 3 }
+    if json { return send_line(result.json, false, status) }
+    send_line(result.text, status != 0, status)
+}
+
+priv fn save_form(args: [str], bytes: [u8], path: str, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    let ids: Vec<std.sys.FileId> = []
+    if input_identity(args[2]) is .Some(id) { ids.push(id) }
+    if args[1] == "fill" && input_identity(args[4]) is .Some(id) { ids.push(id) }
+    if args[0] == "security" {
+        for i in 3..args.len() {
+            if security_file_flag(args[i]) && input_identity(args[i + 1]) is .Some(id) { ids.push(id) }
+        }
+    }
+    if output.save(path, ids.view_of(), bytes, []) is .Some(reason) {
+        let error = error_json("output_error", reason, path)
+        if reason == "cancelled" { return settings_error(json, error, "Cancelled", 130) }
+        return settings_error(json, error, "$reason $path", 4)
+    }
+    let exported = args[0] == "security" && args[1] == "open"
+    if !json {
+        let note = if exported { " (unencrypted copy)" } else { "" }
+        return send_line("Saved $path$note", false, 0)
+    }
+    let report: str = "{\"outcome\":\"saved\",\"output\":"
+    push_quoted(mut report, path)
+    if exported { report.push(",\"warnings\":[\"unencrypted_copy\"]") }
+    report.push(",\"bytes\":${bytes.len()}}")
+    send_line(report, false, 0)
+}
+
+test "form problems explain font and encoding failures" {
+    let font = form_problem_text("unsupported_font", "a.pdf")
+    assert(font.starts_with("unsupported_font a.pdf\n"))
+    assert(font.contains("standard font such as Helvetica"))
+    let encoding = form_problem_text("unsupported_font_encoding", "a.pdf")
+    assert(encoding.starts_with("unsupported_font_encoding a.pdf\n"))
+    assert(encoding.contains("WinAnsi encoding"))
+}
+
+test "other form problems keep the short message" {
+    assert(form_problem_text("unreadable_input", "a.pdf") == "unreadable_input a.pdf")
+    // Only the reason selects guidance, never the path.
+    assert(form_problem_text("invalid_values", "font-encoding.json") == "invalid_values font-encoding.json")
+}

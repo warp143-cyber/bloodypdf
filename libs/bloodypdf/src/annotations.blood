@@ -141,6 +141,9 @@ priv fn field_name(data: [u8], mut reader: Reader, widget: pdf.ObjId) -> Option<
             }
             return .Some(join_reversed(parts))
         }
+        if !is_dict(reader.doc, next) {
+            fail .InvalidPageTree { msg: "widget field parent is not a dictionary" }
+        }
         node = next
     }
     fail .DepthLimitExceeded

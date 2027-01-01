@@ -1,0 +1,35 @@
+namespace forms
+
+@derive(std.Json)
+pub struct Choice {
+    pub value: str,
+    pub label: str,
+}
+
+@derive(std.Json)
+pub struct Field {
+    pub page: u64,
+    pub name: str,
+    pub kind: str,
+    pub value: Option<str>,
+    pub bounds: Vec<f64>,
+    pub choices: Vec<Choice>,
+    pub read_only: bool,
+    pub required: bool,
+    pub max_length: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct Issue {
+    pub name: str,
+    pub code: str,
+}
+
+priv struct Widget {
+    priv field: Field,
+    priv widget_num: u32,
+    priv owner_num: u32,
+    priv flags: u64,
+    priv dict: pdf.ObjId,
+    priv owner: pdf.ObjId,
+}

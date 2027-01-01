@@ -1,0 +1,85 @@
+namespace cli
+
+priv struct FormLabel {
+    priv header: str,
+    priv footer: str,
+    priv first: u64,
+}
+
+priv fn label_text(text: str) -> bool {
+    if !is_value(text) || text.len() > 1024 || text.trim().is_empty() { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 { return false }
+    }
+    true
+}
+
+/// The caller has removed the input path and optional final JSON flag.
+priv fn parse_form_label(args: [str]) -> Option<FormLabel> {
+    if args.len() < 3 || args[args.len() - 2] != "--out" || !form_operand(args[args.len() - 1]) {
+        return .None
+    }
+    let end = args.len() - 2
+    let header: str = ""
+    let footer: str = ""
+    let numbers = false
+    let first: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        let flag = args[i]
+        i += 1
+        if flag == "--numbers" && !numbers {
+            numbers = true
+            continue
+        }
+        if i == end { return .None }
+        let value = args[i]
+        i += 1
+        if flag == "--header" && header.is_empty() && label_text(value) {
+            header = value.clone()
+        } else if flag == "--footer" && footer.is_empty() && label_text(value) {
+            footer = value.clone()
+        } else if flag == "--start" && first == 0 {
+            let .Some(n) = parse_bounded(value, 999999) else { return .None }
+            first = n
+        } else {
+            return .None
+        }
+    }
+    if !numbers && (first != 0 || (header.is_empty() && footer.is_empty())) { return .None }
+    if numbers && first == 0 { first = 1 }
+    .Some(FormLabel { header, footer, first })
+}
+
+test "form label allows options in any order and preserves spacing" {
+    let .Some(label) = parse_form_label([
+        "--start", "999999", "--footer", " (copy) ", "--numbers", "--header", "Title", "--out", "a.pdf",
+    ]) else {
+        assert(false)
+        return
+    }
+    assert label.first == 999999 && label.header == "Title" && label.footer == " (copy) "
+    assert parse_form_label(["--numbers", "--out", "a.pdf"]) is .Some(numbered) && numbered.first == 1
+    assert parse_form_label(["--footer", "-", "--out", "a.pdf"]) is .Some(plain) && plain.first == 0
+}
+
+test "form label refuses malformed numbers and repeated flags" {
+    assert parse_form_label(["--numbers", "--numbers", "--out", "a.pdf"]) is .None
+    assert parse_form_label(["--start", "2", "--header", "A", "--out", "a.pdf"]) is .None
+    assert parse_form_label(["--numbers", "--start", "1", "--start", "2", "--out", "a.pdf"]) is .None
+    assert parse_form_label(["--footer", "a", "--footer", "b", "--out", "a.pdf"]) is .None
+    assert parse_form_label(["--header", "a", "--header", "b", "--out", "a.pdf"]) is .None
+    for bad in ["", "0", "1000000", "-1", "1.2", "1a"] {
+        assert parse_form_label(["--numbers", "--start", bad.clone(), "--out", "a.pdf"]) is .None
+    }
+}
+
+test "form label needs printable text and a final destination" {
+    for bad in ["", "  ", "line\nbreak", "é", "--numbers"] {
+        assert parse_form_label(["--footer", bad.clone(), "--out", "a.pdf"]) is .None
+    }
+    assert parse_form_label(["--header", "--out", "a.pdf"]) is .None
+    assert parse_form_label(["--numbers", "--out", "-"]) is .None
+    assert parse_form_label(["--out", "a.pdf"]) is .None
+    assert parse_form_label(["--out", "a.pdf", "--numbers"]) is .None
+}

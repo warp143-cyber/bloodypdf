@@ -71,7 +71,7 @@ priv fn own_annotations_within(
     }
     let changed: u64 = 0
     for i in 0..pages.len() {
-        changed += own_annots_page(data, mut doc, mut scan, mut owner, i + 1, pages[i].obj_num, mut edits)?
+        changed += own_annots_page(data, mut doc, mut scan, mut owner, i + 1, pages[i], mut edits)?
     }
     return changed
 }
@@ -82,9 +82,10 @@ priv fn own_annots_page(
     mut scan: FieldScan,
     mut owner: AnnotOwner,
     number: u64,
-    page_num: u32,
+    info: pdf.PageInfo,
     mut edits: PartEdits,
 ) -> u64 fails { pdf.Error } {
+    let page_num = info.obj_num
     field_spend(doc, mut scan, 1)?
     let page = pdf.get_obj(data, mut doc, page_num)?
     let .Some(annots) = field_child(data, mut doc, mut scan, page, "Annots")? else { return 0 }
@@ -126,6 +127,8 @@ priv fn own_annots_page(
         parents.push(own_annots_parent(data, mut doc, mut scan, owner, listed[i], mut family, mut edits)?)
     }
     own_annots_check_family(doc, listed, family)?
+    // These clones all belong to this page, regardless of the source widget's P.
+    for num in family.kids.keys_view() { family.pages.insert(num, info) }
     let written = merged_family_write(data, mut doc, mut scan, family, mut edits, owner.bytes_left)?
     owner.bytes_left -= written
 

@@ -1,0 +1,165 @@
+namespace forms
+
+/// Returns one record per page widget, preserving page and annotation order.
+pub fn inspect(data: [u8]) -> Vec<Field> fails { pdf.Error } {
+    let report = inspect_fields(data, false)?
+    move report.fields
+}
+
+/// A whole-document refusal leaves the original fields available for reading.
+pub struct Inspection {
+    pub fields: Vec<Field>,
+    pub fill_blocker: Option<pdf.Error>,
+    /// Names fill would refuse as unsupported. Always empty without the fill check.
+    pub unsupported_fields: Vec<str>,
+}
+
+/// Optionally check the same field tree as fill before asking for answers.
+pub fn inspect_fields(data: [u8], check_fill: bool) -> Inspection fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let widgets = scan_widgets(data, mut doc, pages.view_of())?
+    let blocker: Option<pdf.Error> = .None
+    if check_fill && !widgets.is_empty() {
+        match (try check_form_tree(data, mut doc, widgets.view_of())) {
+            .Ok(_) => {},
+            .Err(error) => blocker = .Some(move error),
+        }
+    }
+    let unsupported: Vec<str> = []
+    if check_fill {
+        unsupported = unsupported_names(widgets.view_of())
+    }
+    let fields: Vec<Field> = []
+    for widget in move widgets {
+        fields.push(move widget.field)
+    }
+    Inspection { fields: move fields, fill_blocker: move blocker, unsupported_fields: move unsupported }
+}
+
+/// Lists each name once, in page order. One unsupported widget rules out its whole field.
+priv fn unsupported_names(widgets: [Widget]) -> Vec<str> {
+    let seen: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..widgets.len() {
+        if validate_is_supported(widgets[i]) { continue }
+        if seen.lookup(widgets[i].field.name) is .Some(_) { continue }
+        seen.insert(widgets[i].field.name.clone(), i)
+        names.push(widgets[i].field.name.clone())
+    }
+    names
+}
+
+/// Build and verify the same revision as fill without publishing any bytes.
+pub fn validate(data: [u8], values: Map<str, str>) -> Vec<Issue> fails { pdf.Error } {
+    match (fill(data, values)?) {
+        .Rejected(issues) => move issues,
+        .Saved(_) => [],
+    }
+}
+
+priv fn scan_widgets(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo]) -> Vec<Widget> fails { pdf.Error } {
+    let found: Vec<Widget> = []
+    let remaining: u64 = 1000000
+    let budget: u64 = 16777216
+    let slots: u64 = 65536
+    let initial = pdf.arena_mark(doc.arena)
+    for page in 0..pages.len() {
+        let id = pdf.get_obj(data, mut doc, pages[page].obj_num)?
+        let list = bloodypdf.property_id(data, mut doc, id, "Annots")?
+        check_form_arena(doc, initial)?
+        let .Some(annots) = list else { continue }
+        let .Array { start, len } = pdf.arena_get(doc.arena, annots) else {
+            fail .InvalidPageTree { msg: "invalid annotations" }
+        }
+        if len.to_u64() > remaining { fail .LimitExceeded { what: "annotations" } }
+        remaining -= len.to_u64()
+        for pos in 0..len.to_u64() {
+            let ref_id = doc.arena.items()[start.to_u64() + pos]
+            let number: u32 = match pdf.arena_get(doc.arena, ref_id) {
+                .Ref { num, .. } => num,
+                _ => 0,
+            }
+            let dict = pdf.resolve_obj(data, mut doc, ref_id)?
+            check_form_arena(doc, initial)?
+            if pdf.arena_get(doc.arena, dict) is .Null { continue }
+            if !(pdf.arena_get(doc.arena, dict) is .Dict { .. }) {
+                fail .InvalidPageTree { msg: "invalid annotation" }
+            }
+            let subtype = bloodypdf.property_id(data, mut doc, dict, "Subtype")?
+            check_form_arena(doc, initial)?
+            let .Some(kind) = subtype else { continue }
+            if !pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), kind, std.bytes.of_str("Widget")) { continue }
+            if found.len() >= 4096 { fail .LimitExceeded { what: "form widgets" } }
+            let widget = describe_widget(data, mut doc, page + 1, number, dict)?
+            let size = field_bytes(widget.field)
+            if size > budget || widget.field.choices.len() > slots {
+                fail .LimitExceeded { what: "form information" }
+            }
+            slots -= widget.field.choices.len()
+            budget -= size
+            found.push(move widget)
+            check_form_arena(doc, initial)?
+        }
+    }
+    found
+}
+
+priv fn field_bytes(field: Field) -> u64 {
+    let size = field.name.len()
+    if field.value is .Some(value) { size += value.len() }
+    for i in 0..field.choices.len() {
+        size += field.choices[i].value.len() + field.choices[i].label.len()
+    }
+    size
+}
+
+priv fn check_form_arena(doc: pdf.Doc, initial: pdf.ArenaMark) fails { pdf.Error } {
+    let mark = pdf.arena_mark(doc.arena)
+    if mark.objs + mark.entries + mark.items > initial.objs + initial.entries + initial.items + 8000000
+        || mark.pool > initial.pool + 67108864 {
+        fail .LimitExceeded { what: "form objects" }
+    }
+}
+
+test "unsupported names are unique and keep page order" {
+    let multiline = validate_sample("notes", "text", 4, [])?
+    multiline.flags = TEXT_MULTILINE
+    let locked = validate_sample("locked", "text", 5, [])?
+    locked.field.read_only = true
+    let widgets: Vec<Widget> = [
+        validate_sample("plain", "text", 6, [])?,
+        validate_sample("sign", "signature", 7, [])?,
+        multiline,
+        locked,
+        validate_sample("sign", "signature", 7, [])?,
+        validate_sample("color", "radio", 8, ["x"])?,
+    ]
+    let names = unsupported_names(widgets.view_of())
+    assert(names.len() == 2)
+    assert(names[0] == "sign")
+    assert(names[1] == "notes")
+}
+
+test "inspect lists unsupported fields only with the fill check" {
+    // "notes" is multiline. "plain" is a read-only control of a supported kind.
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("%PDF-1.4\n")
+    bytes.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >>\nendobj\n")
+    bytes.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    bytes.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R] >>\nendobj\n")
+    bytes.push_str("4 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (notes) /Ff 4096 /Rect [10 10 90 30] >>\nendobj\n")
+    bytes.push_str("5 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (plain) /Ff 1 /Rect [10 40 90 60] >>\nendobj\n")
+    bytes.push_str("xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000096 00000 n \n")
+    bytes.push_str("0000000153 00000 n \n0000000246 00000 n \n0000000345 00000 n \n")
+    bytes.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n441\n%%EOF\n")
+    let checked = inspect_fields(bytes.view_of(), true)?
+    assert(checked.fields.len() == 2)
+    assert(!checked.fields[0].read_only)
+    assert(checked.fields[1].read_only)
+    assert(checked.unsupported_fields.len() == 1)
+    assert(checked.unsupported_fields[0] == "notes")
+    let normal = inspect_fields(bytes.view_of(), false)?
+    assert(normal.fields.len() == 2)
+    assert(normal.unsupported_fields.is_empty())
+}

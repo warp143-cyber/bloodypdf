@@ -2,7 +2,7 @@ namespace cli
 
 /// Saves shared prepare options to a new file. The caller watches for cancellation.
 priv fn save_settings(args: [str], json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
     let .Some(text) = settings_content(args) else {
         if unsafe_settings_usage(args, json) { return 4 }
         return settings_error(json, error_json("invalid_input", "invalid_arguments", ""),
@@ -27,14 +27,15 @@ priv fn settings_error(json: bool, value: str, message: str, status: u8) -> u8 n
 }
 
 /// True when an error report would be written into the named file, including through a hard link.
-priv fn reports_into(path: str, json: bool) -> bool needs { std.sys.Fs } {
+priv fn reports_into(path: str, json: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     let .Some(dest) = redirected_file(if json { 1 } else { 2 }) else { return false }
-    if input_identity(path) is .Some(id) { return id == dest }
+    // These commands take literal paths. A file named "-" is not stdin.
+    if file_identity(path) is .Some(id) { return id == dest }
     false
 }
 
 /// A malformed command has no reliable destination, so check every possible file operand.
-priv fn unsafe_settings_usage(args: [str], json: bool) -> bool needs { std.sys.Fs } {
+priv fn unsafe_settings_usage(args: [str], json: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     let i: u64 = 1
     while i < args.len() {
         if !args[i].starts_with("--") && reports_into(args[i], json) { return true }

@@ -129,7 +129,7 @@ priv fn bookmark_page(
     page_numbers: Map<u32, u64>,
 ) -> u64 fails { pdf.Error } {
     if property_id(data, mut doc, item, "Dest")? is .Some(direct) {
-        return destination_page(doc, direct, page_numbers)?
+        return destination_page(data, mut doc, direct, page_numbers)?
     }
     let .Some(action) = property_id(data, mut doc, item, "A")? else {
         fail .Unsupported { what: "bookmark has no destination" }
@@ -144,17 +144,18 @@ priv fn bookmark_page(
     let .Some(target) = property_id(data, mut doc, action, "D")? else {
         fail .Unsupported { what: "bookmark action has no destination" }
     }
-    return destination_page(doc, target, page_numbers)?
+    return destination_page(data, mut doc, target, page_numbers)?
 }
 
 /// Accepts explicit arrays only. Named destinations need byte-exact name lookup and are rejected.
 priv fn destination_page(
-    doc: pdf.Doc,
+    data: [u8],
+    mut doc: pdf.Doc,
     destination: pdf.ObjId,
     page_numbers: Map<u32, u64>,
 ) -> u64 fails { pdf.Error } {
     return match (pdf.arena_get(doc.arena, destination)) {
-        .Array { start, len } => array_page(doc, start.to_u64(), len.to_u64(), page_numbers)?,
+        .Array { start, len } => array_page(data, mut doc, start.to_u64(), len.to_u64(), page_numbers)?,
         .Str(_) => { fail .Unsupported { what: "named bookmark destination" } },
         .Name(_) => { fail .Unsupported { what: "named bookmark destination" } },
         _ => { fail .Unsupported { what: "bookmark destination is not an array" } },
@@ -162,7 +163,8 @@ priv fn destination_page(
 }
 
 priv fn array_page(
-    doc: pdf.Doc,
+    data: [u8],
+    mut doc: pdf.Doc,
     start: u64,
     len: u64,
     page_numbers: Map<u32, u64>,
@@ -170,13 +172,53 @@ priv fn array_page(
     if len == 0 {
         fail .Unsupported { what: "bookmark destination is empty" }
     }
-    if pdf.arena_get(doc.arena, doc.arena.items()[start]) is .Ref { num, .. } {
+    let target = doc.arena.items()[start]
+    if pdf.arena_get(doc.arena, target) is .Ref { num, .. } {
         let .Some(page) = page_numbers.lookup(num) else {
             fail .Unsupported { what: "bookmark target is not a document page" }
+        }
+        // The index uses object numbers. Resolution checks the generation too.
+        let resolved = pdf.resolve_obj(data, mut doc, target)?
+        if is_null(doc, resolved) {
+            fail .Unsupported { what: "bookmark target is not a document page" }
+        }
+        if !bookmark_view(data, mut doc, start, len)? {
+            fail .Unsupported { what: "invalid bookmark view" }
         }
         return page
     }
     fail .Unsupported { what: "bookmark target is not a page reference" }
+}
+
+/// Checks the view and operand types of an explicit local destination.
+/// A null coordinate retains the viewer's current setting, except in FitR.
+priv fn bookmark_view(data: [u8], mut doc: pdf.Doc, start: u64, len: u64) -> bool fails { pdf.Error } {
+    if len < 2 || len > 6 { return false }
+    let raw = doc.arena.items()[start + 1]
+    let mode = pdf.resolve_obj(data, mut doc, raw)?
+    let rectangle = is_name(data, doc, mode, "FitR")
+    if rectangle {
+        if len != 6 { return false }
+    } else if is_name(data, doc, mode, "XYZ") {
+        if len != 5 { return false }
+    } else if is_name(data, doc, mode, "Fit") || is_name(data, doc, mode, "FitB") {
+        return len == 2
+    } else {
+        let single = is_name(data, doc, mode, "FitH") || is_name(data, doc, mode, "FitV")
+            || is_name(data, doc, mode, "FitBH") || is_name(data, doc, mode, "FitBV")
+        if !single || len != 3 { return false }
+    }
+    for i in 2..len {
+        let entry = doc.arena.items()[start + i]
+        let value = pdf.resolve_obj(data, mut doc, entry)?
+        match (pdf.arena_get(doc.arena, value)) {
+            .Int(_) => {}
+            .Real(_) => {}
+            .Null => { if rectangle { return false } }
+            _ => { return false }
+        }
+    }
+    return true
 }
 
 /// Expects distinct pages within the document and sorts them in place.
@@ -326,4 +368,16 @@ test "chapters limit top-level bookmarks" {
     }
     extra.push("<< /Title (Last) /Parent 6 0 R /Dest [3 0 R /Fit] >>")
     assert(chapter_summary("/Outlines 6 0 R", extra) == "limit top-level bookmarks")
+}
+
+test "chapters check page generations and supported view operands" {
+    assert(single_bookmark("/Dest [3 1 R /Fit]") == "unsupported bookmark target is not a document page")
+    assert(single_bookmark("/Dest [3 0 R]") == "unsupported invalid bookmark view")
+    let views: Vec<str> = [
+        "/Fit", "/FitB", "/FitH null", "/FitV 0", "/FitBH 42", "/FitBV 3.5",
+        "/XYZ null 0 null", "/FitR 0 0 42 42",
+    ]
+    for i in 0..views.len() {
+        assert(single_bookmark("/Dest [3 0 R ${views[i]}]") == "One 1-3")
+    }
 }

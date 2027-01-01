@@ -1,0 +1,467 @@
+namespace forms
+
+/// Choices allowed for one field.
+priv const CHOICE_MAX_COUNT: u64 = 4096
+
+/// Decoded bytes of values and labels allowed for one field.
+priv const CHOICE_MAX_BYTES: u64 = 1048576
+
+/// Longest spelling accepted for one decimal number.
+priv const CHOICE_MAX_DECIMAL: u64 = 256
+
+/// Largest magnitude accepted for one widget coordinate.
+priv const CHOICE_MAX_COORDINATE: f64 = 1000000.0
+
+/// Reads the values that a choice field or a button widget accepts.
+/// `dict` is the resolved widget and `options` its resolved, possibly inherited, `Opt` entry.
+/// Other kinds have no choices. Malformed or oversized entries fail the whole read.
+priv fn read_choices(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+    kind: str,
+    options: Option<pdf.ObjId>,
+) -> Vec<Choice> fails { pdf.Error } {
+    if kind == "combo" || kind == "list" {
+        return choice_options(data, mut doc, options)?
+    }
+    if kind == "checkbox" || kind == "radio" {
+        return choice_states(data, mut doc, dict)?
+    }
+    return []
+}
+
+/// Reads the widget rectangle as left, bottom, right and top.
+priv fn read_bounds(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> Vec<f64> fails { pdf.Error } {
+    let entry = choice_lookup(data, mut doc, dict, "Rect")?
+    let .Some(rect) = entry else {
+        fail .InvalidPageTree { msg: "a widget has no Rect" }
+    }
+    let .Array { start, len } = pdf.arena_get(doc.arena, rect) else {
+        fail .InvalidPageTree { msg: "a widget Rect is not an array" }
+    }
+    if len != 4 {
+        fail .InvalidPageTree { msg: "a widget Rect does not have four numbers" }
+    }
+    let first = start.to_u64()
+    let x0 = choice_coordinate(data, mut doc, first)?
+    let y0 = choice_coordinate(data, mut doc, first + 1)?
+    let x1 = choice_coordinate(data, mut doc, first + 2)?
+    let y1 = choice_coordinate(data, mut doc, first + 3)?
+    let left = if x0 < x1 { x0 } else { x1 }
+    let bottom = if y0 < y1 { y0 } else { y1 }
+    let right = if x0 < x1 { x1 } else { x0 }
+    let top = if y0 < y1 { y1 } else { y0 }
+    return [left, bottom, right, top]
+}
+
+/// Reads `Opt` items, each a display string or a pair of export and display strings.
+priv fn choice_options(
+    data: [u8],
+    mut doc: pdf.Doc,
+    options: Option<pdf.ObjId>,
+) -> Vec<Choice> fails { pdf.Error } {
+    let choices: Vec<Choice> = []
+    let .Some(list) = options else { return choices }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .InvalidPageTree { msg: "field Opt is not an array" }
+    }
+    if len.to_u64() > CHOICE_MAX_COUNT {
+        fail .LimitExceeded { what: "field choices" }
+    }
+    let bytes_left = CHOICE_MAX_BYTES
+    for i in 0..len.to_u64() {
+        let item = choice_element(data, mut doc, start.to_u64() + i)?
+        if choice_is_string(doc, item) {
+            let value = choice_text(data, doc, item)?
+            let label = value.clone()
+            choice_push(mut choices, mut bytes_left, move value, move label)?
+        } else {
+            let .Array { start: pair, len: size } = pdf.arena_get(doc.arena, item) else {
+                fail .InvalidPageTree { msg: "a field option is not a string or an array" }
+            }
+            if size != 2 {
+                fail .InvalidPageTree { msg: "a field option array is not a pair" }
+            }
+            let export = choice_element(data, mut doc, pair.to_u64())?
+            let display = choice_element(data, mut doc, pair.to_u64() + 1)?
+            let value = choice_text(data, doc, export)?
+            let label = choice_text(data, doc, display)?
+            choice_push(mut choices, mut bytes_left, move value, move label)?
+        }
+    }
+    return choices
+}
+
+/// Reads the state names of the normal appearance, leaving out `Off`.
+/// Appearance streams are not opened, so a state may still lack a usable one.
+priv fn choice_states(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> Vec<Choice> fails { pdf.Error } {
+    let choices: Vec<Choice> = []
+    let appearance = choice_lookup(data, mut doc, dict, "AP")?
+    let .Some(streams) = appearance else { return choices }
+    if !choice_is_dict(doc, streams) {
+        fail .InvalidPageTree { msg: "a widget AP is not a dictionary" }
+    }
+    let normal = choice_lookup(data, mut doc, streams, "N")?
+    let .Some(states) = normal else { return choices }
+    // A single appearance stream is legal and defines no states.
+    if choice_is_stream(doc, states) {
+        return choices
+    }
+    let .Dict { start, len } = pdf.arena_get(doc.arena, states) else {
+        fail .InvalidPageTree { msg: "a normal appearance is not a dictionary or a stream" }
+    }
+    // One entry more than the choice limit leaves room for Off.
+    if len.to_u64() > CHOICE_MAX_COUNT + 1 {
+        fail .LimitExceeded { what: "field choices" }
+    }
+    let bytes_left = CHOICE_MAX_BYTES
+    for i in 0..len.to_u64() {
+        let entry = doc.arena.entries()[start.to_u64() + i]
+        if entry.key.len > bytes_left {
+            fail .LimitExceeded { what: "field choices" }
+        }
+        let value = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), entry.key)
+        if value != "Off" && !choice_is_null(doc, entry.val) {
+            let label = value.clone()
+            choice_push(mut choices, mut bytes_left, move value, move label)?
+        }
+    }
+    return choices
+}
+
+/// Adds one choice and charges the bytes it stores.
+priv fn choice_push(
+    mut choices: Vec<Choice>,
+    mut bytes_left: u64,
+    move value: str,
+    move label: str,
+) fails { pdf.Error } {
+    let size = value.len() + label.len()
+    if choices.len() >= CHOICE_MAX_COUNT || size > bytes_left {
+        fail .LimitExceeded { what: "field choices" }
+    }
+    bytes_left -= size
+    choices.push(Choice { value: move value, label: move label })
+}
+
+priv fn choice_text(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str fails { pdf.Error } {
+    if !choice_is_string(doc, id) {
+        fail .InvalidPageTree { msg: "a field option does not contain strings" }
+    }
+    return match (bloodypdf.object_text(data, doc, id)) {
+        .Some(text) => text,
+        .None => fail .LimitExceeded { what: "field option text" },
+    }
+}
+
+/// Reads one finite number from the arena's shared array storage.
+priv fn choice_coordinate(data: [u8], mut doc: pdf.Doc, index: u64) -> f64 fails { pdf.Error } {
+    let id = choice_element(data, mut doc, index)?
+    let number: f64 = match (pdf.arena_get(doc.arena, id)) {
+        .Int(whole) => whole.to_f64(),
+        .Real(span) => choice_decimal(data, doc, span)?,
+        _ => fail .InvalidPageTree { msg: "a widget Rect contains a value that is not a number" },
+    }
+    // The negated test also rejects a value that is not a number.
+    if !(number >= -CHOICE_MAX_COORDINATE && number <= CHOICE_MAX_COORDINATE) {
+        fail .LimitExceeded { what: "widget coordinate" }
+    }
+    return number
+}
+
+priv fn choice_decimal(data: [u8], doc: pdf.Doc, span: pdf.ByteSpan) -> f64 fails { pdf.Error } {
+    if span.len > CHOICE_MAX_DECIMAL {
+        fail .LimitExceeded { what: "widget coordinate" }
+    }
+    let raw = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    let .Some(text) = choice_decimal_text(raw) else {
+        fail .InvalidPageTree { msg: "a widget Rect contains a malformed number" }
+    }
+    return match (try std.num.parse_f64(text)) {
+        .Ok(number) => number,
+        .Err(_) => fail .InvalidPageTree { msg: "a widget Rect contains a malformed number" },
+    }
+}
+
+/// Rewrites a PDF decimal such as `+.5` or `4.` with digits on both sides of the point.
+/// Returns `None` for other spellings, including exponents.
+priv fn choice_decimal_text(raw: str) -> Option<str> {
+    let out = ""
+    if raw.starts_with("-") {
+        out.push("-")
+    }
+    let first: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1 } else { 0 }
+    let digits: u64 = 0
+    let has_point = false
+    for i in first..raw.len() {
+        let byte = raw.byte(i)
+        if byte == '.' && !has_point {
+            if digits == 0 {
+                out.push("0")
+            }
+            out.push(".")
+            has_point = true
+        } else if byte >= '0' && byte <= '9' {
+            out.push(raw[i..i + 1])
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    if out.ends_with(".") {
+        out.push("0")
+    }
+    return .Some(out)
+}
+
+/// Resolves `key` on `dict`. Null values and references to missing objects are absent.
+priv fn choice_lookup(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+    key: str,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    return match (try bloodypdf.property_id(data, mut doc, dict, key)) {
+        .Ok(id) => id,
+        .Err(error) => match (error) {
+            .ObjectNotFound { .. } => .None,
+            other => fail other,
+        },
+    }
+}
+
+/// Resolves one slot of the arena's shared array storage.
+priv fn choice_element(data: [u8], mut doc: pdf.Doc, index: u64) -> pdf.ObjId fails { pdf.Error } {
+    let item = doc.arena.items()[index]
+    return pdf.resolve_obj(data, mut doc, item)?
+}
+
+priv fn choice_is_string(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Str(_) => true,
+        _ => false,
+    }
+}
+
+priv fn choice_is_dict(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Dict { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn choice_is_stream(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Stream { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn choice_is_null(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Null => true,
+        _ => false,
+    }
+}
+
+/// Builds a one page document. Object 4 is `widget`, object 5 is `extra`
+/// and object 6 is an empty stream.
+priv fn choice_sample_pdf(widget: str, extra: str) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Annots [4 0 R] >>",
+        widget.clone(),
+        extra.clone(),
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn choice_sample_choices(widget: str, extra: str, kind: str) -> Vec<Choice> fails { pdf.Error } {
+    let bytes = choice_sample_pdf(widget, extra)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let options = choice_lookup(bytes.view_of(), mut doc, dict, "Opt")?
+    return read_choices(bytes.view_of(), mut doc, dict, kind, options)?
+}
+
+priv fn choice_sample_bounds(rect: str) -> Vec<f64> fails { pdf.Error } {
+    let bytes = choice_sample_pdf("<< /Subtype /Widget ${rect} >>", "7.5")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    return read_bounds(bytes.view_of(), mut doc, dict)?
+}
+
+priv fn choice_error_kind(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidPageTree { .. } => "malformed",
+        .LimitExceeded { .. } => "limit",
+        _ => "other",
+    }
+}
+
+/// Lists choices as `value=label` joined by bars, or names the kind of failure.
+priv fn choice_outcome(widget: str, extra: str, kind: str) -> str {
+    return match (try choice_sample_choices(widget, extra, kind)) {
+        .Ok(choices) => choice_summary(choices),
+        .Err(error) => choice_error_kind(error),
+    }
+}
+
+priv fn choice_summary(choices: Vec<Choice>) -> str {
+    let out = ""
+    for i in 0..choices.len() {
+        if i > 0 {
+            out.push("|")
+        }
+        out.push(choices[i].value)
+        out.push("=")
+        out.push(choices[i].label)
+    }
+    return out
+}
+
+priv fn choice_bounds_outcome(rect: str) -> str {
+    return match (try choice_sample_bounds(rect)) {
+        .Ok(_) => "read",
+        .Err(error) => choice_error_kind(error),
+    }
+}
+
+priv fn choice_repeat(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(text)
+    }
+    return out
+}
+
+test "choices read option strings and pairs" {
+    let widget = "<< /Opt [(Red) [(g) (Green)] 5 0 R [5 0 R <FEFF00C9>]] >>"
+    assert(choice_outcome(widget, "(Blue)", "combo") == "Red=Red|g=Green|Blue=Blue|Blue=É")
+    assert(choice_outcome(widget, "(Blue)", "list") == "Red=Red|g=Green|Blue=Blue|Blue=É")
+}
+
+test "choices are empty without options or for other kinds" {
+    assert(choice_sample_choices("<< /T (a) >>", "null", "combo")?.is_empty())
+    assert(choice_sample_choices("<< /Opt [] >>", "null", "list")?.is_empty())
+    assert(choice_sample_choices("<< /Opt [(a)] >>", "null", "text")?.is_empty())
+    assert(choice_sample_choices("<< /AP << /N << /Yes 6 0 R >> >> >>", "null", "button")?.is_empty())
+}
+
+test "choices reject malformed options" {
+    assert(choice_outcome("<< /Opt (a) >>", "null", "combo") == "malformed")
+    assert(choice_outcome("<< /Opt [7] >>", "null", "combo") == "malformed")
+    assert(choice_outcome("<< /Opt [/Name] >>", "null", "combo") == "malformed")
+    assert(choice_outcome("<< /Opt [(a) null] >>", "null", "combo") == "malformed")
+    assert(choice_outcome("<< /Opt [[(a)]] >>", "null", "combo") == "malformed")
+    assert(choice_outcome("<< /Opt [[(a) (b) (c)]] >>", "null", "combo") == "malformed")
+    assert(choice_outcome("<< /Opt [[(a) 7]] >>", "null", "combo") == "malformed")
+    // Items that point back to the list must not recurse.
+    assert(choice_outcome("<< /Opt 5 0 R >>", "[5 0 R 5 0 R]", "combo") == "malformed")
+}
+
+test "choices bound the option count" {
+    let options = choice_repeat("(a)", CHOICE_MAX_COUNT)
+    let found = choice_sample_choices("<< /Opt [${options}] >>", "null", "list")?
+    assert(found.len() == CHOICE_MAX_COUNT)
+    assert(choice_outcome("<< /Opt [${options}(a)] >>", "null", "list") == "limit")
+}
+
+test "choices bound the option text" {
+    // Each reference stores the text twice, so sixteen of them use the whole allowance.
+    let text = choice_repeat("a", 32768)
+    let options = choice_repeat("5 0 R ", 16)
+    let found = choice_sample_choices("<< /Opt [${options}] >>", "(${text})", "combo")?
+    assert(found.len() == 16)
+    assert(choice_outcome("<< /Opt [${options}(b)] >>", "(${text})", "combo") == "limit")
+    let long = choice_repeat("a", 65537)
+    assert(choice_outcome("<< /Opt [5 0 R] >>", "(${long})", "combo") == "limit")
+}
+
+test "choices read button states without Off" {
+    let direct = "<< /AP << /N << /Off 6 0 R /Yes 6 0 R >> /D << /Down 6 0 R >> >> >>"
+    assert(choice_outcome(direct, "null", "checkbox") == "Yes=Yes")
+    let shared = "<< /AP << /N 5 0 R >> /Opt [(Ignored)] >>"
+    assert(choice_outcome(shared, "<< /A 6 0 R /Off 6 0 R /B 6 0 R /C null >>", "radio") == "A=A|B=B")
+}
+
+test "choices are empty without button states" {
+    assert(choice_sample_choices("<< /T (a) >>", "null", "checkbox")?.is_empty())
+    assert(choice_sample_choices("<< /AP << >> >>", "null", "checkbox")?.is_empty())
+    assert(choice_sample_choices("<< /AP << /N << /Off 6 0 R >> >> >>", "null", "radio")?.is_empty())
+    assert(choice_sample_choices("<< /AP << /N 6 0 R >> >>", "null", "checkbox")?.is_empty())
+}
+
+test "choices reject malformed appearances" {
+    assert(choice_outcome("<< /AP 7 >>", "null", "checkbox") == "malformed")
+    assert(choice_outcome("<< /AP 6 0 R >>", "null", "checkbox") == "malformed")
+    assert(choice_outcome("<< /AP << /N [6 0 R] >> >>", "null", "radio") == "malformed")
+}
+
+test "bounds read integers, decimals and references" {
+    let found = choice_sample_bounds("/Rect [-.5 +2. 5 0 R 40]")?
+    assert(found.len() == 4)
+    assert(found[0] == -0.5)
+    assert(found[1] == 2.0)
+    assert(found[2] == 7.5)
+    assert(found[3] == 40.0)
+}
+
+test "bounds normalize reversed corners" {
+    let found = choice_sample_bounds("/Rect [90 40 10 20]")?
+    assert(found.len() == 4)
+    assert(found[0] == 10.0)
+    assert(found[1] == 20.0)
+    assert(found[2] == 90.0)
+    assert(found[3] == 40.0)
+}
+
+test "bounds reject malformed rectangles" {
+    assert(choice_bounds_outcome("") == "malformed")
+    assert(choice_bounds_outcome("/Rect 7") == "malformed")
+    assert(choice_bounds_outcome("/Rect [0 0 10]") == "malformed")
+    assert(choice_bounds_outcome("/Rect [0 0 10 10 10]") == "malformed")
+    assert(choice_bounds_outcome("/Rect [0 0 (10) 10]") == "malformed")
+    assert(choice_bounds_outcome("/Rect [0 0 null 10]") == "malformed")
+}
+
+test "bounds limit coordinates" {
+    assert(choice_bounds_outcome("/Rect [-1000000 0 1000000.0 10]") == "read")
+    assert(choice_bounds_outcome("/Rect [0 0 1000001 10]") == "limit")
+    assert(choice_bounds_outcome("/Rect [0 -1000000.5 10 10]") == "limit")
+}
+
+test "decimal text accepts only PDF spellings" {
+    assert(choice_decimal_text("12.50") is .Some("12.50"))
+    assert(choice_decimal_text("-.5") is .Some("-0.5"))
+    assert(choice_decimal_text("+4.") is .Some("4.0"))
+    assert(choice_decimal_text("").is_none())
+    assert(choice_decimal_text("-").is_none())
+    assert(choice_decimal_text(".").is_none())
+    assert(choice_decimal_text("1.2.3").is_none())
+    assert(choice_decimal_text("--1").is_none())
+    assert(choice_decimal_text("1e5").is_none())
+    assert(choice_decimal_text("nan").is_none())
+}

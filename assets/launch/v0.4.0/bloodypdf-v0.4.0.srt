@@ -1,0 +1,47 @@
+1
+00:00:00,000 --> 00:00:04,000
+Start with a fictional
+onboarding form.
+
+2
+00:00:04,000 --> 00:00:08,000
+Enter Lina’s details and
+validate the form.
+
+3
+00:00:08,000 --> 00:00:12,000
+Keep the blank original
+for the next new hire.
+
+4
+00:00:12,000 --> 00:00:16,000
+Flatten the filled copy.
+Earlier values can still
+be recovered.
+
+5
+00:00:16,000 --> 00:00:20,000
+Add a header, a footer
+and page numbers.
+
+6
+00:00:20,000 --> 00:00:24,000
+Check Lina’s answers and
+the “Private copy” footer.
+
+7
+00:00:24,000 --> 00:00:28,000
+Set distinct reader and
+owner passwords for
+AES-256 encryption.
+
+8
+00:00:28,000 --> 00:00:32,000
+Sign the unencrypted PDF
+with a local certificate.
+
+9
+00:00:32,000 --> 00:00:36,000
+Build from source and
+try the Tideway Studio
+onboarding form.

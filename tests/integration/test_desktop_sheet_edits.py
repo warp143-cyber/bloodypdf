@@ -9,6 +9,8 @@ These tests cover document behavior only. They say nothing about the installed U
 
 import unittest
 
+import pymupdf
+
 # Import modules, not their classes, so that unittest does not collect their tests again.
 import test_desktop as desktop
 import test_desktop_photos as photos
@@ -62,7 +64,10 @@ class SheetEditTests(SubmissionCase):
             self.assert_in_slot(rect, slot)
             point = tuple(int(value * layout.PIXELS_PER_MM) for value in layout.center(rect))
             tone = shown.getpixel(point)
-            name += min(TONES, key=lambda photo: abs(TONES[photo] - tone))
+            photo = min(TONES, key=lambda key: abs(TONES[key] - tone))
+            # Allow conversion rounding while keeping all three ranges disjoint.
+            self.assertAlmostEqual(tone, TONES[photo], delta=10, msg="unexpected photo tone")
+            name += photo
         return name
 
     def sheets(self, content):
@@ -185,6 +190,23 @@ class SheetEditTests(SubmissionCase):
             if sheets:
                 with self.subTest(step=number, action=action, check="order"):
                     self.assert_sheets(sheets, step)
+
+
+class SheetRenderingTest(unittest.TestCase):
+    def test_blank_photos_are_rejected(self):
+        checker = SheetEditTests()
+        size = 120 / layout.MM_PER_POINT
+        slot = pymupdf.Rect(10, 47.5, 60, 72.5) / layout.MM_PER_POINT
+        for tone, expected in ((150, "C"), (29, "D"), (76, "A"), (255, None), (0, None)):
+            with self.subTest(tone=tone), pymupdf.open() as document:
+                page = document.new_page(width=size, height=size)
+                image = pymupdf.Pixmap(pymupdf.csRGB, 2, 1, bytes([tone]) * 6, False)
+                page.insert_image(slot, pixmap=image)
+                if expected:
+                    self.assertEqual(checker.sheet_name(page), expected)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "unexpected photo tone"):
+                        checker.sheet_name(page)
 
 
 if __name__ == "__main__":

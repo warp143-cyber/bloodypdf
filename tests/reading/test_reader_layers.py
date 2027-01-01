@@ -277,6 +277,22 @@ class HiddenObjectTest(LayerCase):
         self.assertEqual({"First"}, self.shown(targets, event % b"Print"))
         self.assertEqual({"First", "Second"}, self.shown(targets, b""))
 
+    def test_view_event_without_group_list(self):
+        targets = {"Hidden": VIEW_OFF, "Shown": VIEW_ON, "Control": ON}
+        event = b"/OFF [13 0 R] /AS [<< /Event /View /Category [/View] %s >>]"
+        for groups, wanted in (
+            (b"/OCGs [12 0 R 13 0 R]", {"Shown", "Control"}),
+            (b"/OCGs [12 0 R]", {"Control"}),
+            (b"/OCGs []", {"Hidden", "Control"}),
+            (b"", {"Shown", "Control"}),
+        ):
+            for encode in (classic, packed):
+                with self.subTest(groups=groups, form=encode.__name__):
+                    data = encode(with_forms(targets, event % groups))
+                    self.assertEqual(wanted, set(self.words(data)))
+                    self.assertEqual(int("Hidden" in wanted), self.hits(data, "Hidden"))
+                    self.assertEqual(1, self.hits(data, "Control"))
+
     def test_layers_for_other_purposes_stay_visible(self):
         self.assertEqual({"Plan"}, self.shown({"Plan": DESIGN}, b"/OFF [14 0 R]"))
         self.assertEqual(set(), self.shown({"Plan": DESIGN}, b"/OFF [14 0 R] /Intent /All"))
@@ -327,6 +343,31 @@ class HiddenObjectTest(LayerCase):
         }.items():
             with self.subTest(name):
                 self.assertEqual(["Second"], self.words(data))
+
+    def test_prefixed_truncated_header(self):
+        prefix = b"12345678"
+        output = self.path.with_name("result.png")
+        extract = ("extract-image", "--page", 1, "--image", 1, "--output", output)
+        for header in (b"%PDF-", b"%PDF-1", b"%PDF-1.", b"%PDF-1.7"):
+            data = prefix + header
+            self.path.write_bytes(data)
+            for args in (("text",), extract):
+                with self.subTest(header=header, command=args[0]):
+                    result = self.run_reader(*args)
+                    self.assertEqual(3, result.returncode, result.stderr)
+                    self.assertEqual(b"invalid_document\n", result.stderr)
+                    self.assertEqual(b"", result.stdout)
+                    self.assertEqual(data, self.path.read_bytes())
+                    self.assertEqual([self.path], list(self.path.parent.iterdir()))
+
+        objects = layered(SHOWN + place(1, b"Pic"), resources=b"/XObject << /Pic 20 0 R >>",
+                          extra={20: image(b"\x00\xff\x00")})
+        valid = classic(objects, prefix=prefix)
+        self.assertEqual(["VISIBLE", "WORDS"], self.words(valid))
+        result = self.run_reader(*extract)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(valid, self.path.read_bytes())
 
     def test_hidden_content_inside_a_visible_form(self):
         # The visible form also draws itself in its resources, which must not loop.

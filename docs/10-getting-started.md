@@ -1,16 +1,16 @@
 # Getting started
 
-BloodyPDF v0.3.1 comes as source code. Build the CLI or desktop app, then [assemble the Rumah Sela handover](11-five-page-upload.md) under 2 MB. The [submission exercise](#try-the-submission-exercise) below uses a separate set of generated test files.
+BloodyPDF v0.4.0 comes as source code. Build the CLI to [complete an onboarding form](12-document-tools.md) or [assemble the Rumah Sela handover](11-five-page-upload.md) under 2 MB. The [submission exercise](#try-the-submission-exercise) below uses a separate set of generated test files.
 
 ## Build from source
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood) and a C compiler for your system. From the repository root, run `blood pkg fetch` to get the dependencies pinned in `package.lock`. This needs a connection unless the dependencies are already cached. You can then build each program separately and work offline.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood) and a C compiler for your system. From the repository root, run `blood pkg fetch` to get the dependencies pinned in `package.lock`. This needs a connection unless the dependencies are already cached. You can then build each program separately and work offline.
 
-For Windows x64, follow [Blood's Windows setup guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md) for LLVM, Visual Studio Build Tools and the Windows SDK. Our [Windows 11 x64 checks](60-testing.md#platform-checks) used programs built on Linux. Building BloodyPDF on Windows itself remains unverified.
+For Windows x64, follow [Blood's Windows setup guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md) for LLVM, Visual Studio Build Tools and the Windows SDK. Our [Windows 11 x64 checks](60-testing.md#platform-checks) used programs built on Linux. Building BloodyPDF on Windows itself remains unverified.
 
 ### Command-line tool
 
-On macOS or Linux, build the CLI and check that it prints `bloodypdf 0.3.1`.
+On macOS or Linux, build the CLI and check that it prints `bloodypdf 0.4.0`.
 
 ```sh
 blood build cli.main --release --offline -o bloodypdf
@@ -45,9 +45,13 @@ blood build desktop.main --release --offline -o bloodypdf-desktop
 
 On **Windows**, run `blood build desktop.main --release --offline -o bloodypdf-desktop.exe` and launch it with `.\bloodypdf-desktop.exe`. The default app and CLI accept JPEG, PNG and PDF inputs. To add HEIC and WebP, follow the [optional photo build](../packaging/photocodec/README.md).
 
+### Document Tools
+
+The CLI handles forms, headers, footers and page numbers on its own. To work in a separate window or run the CLI’s security commands, [install the optional Python package](12-document-tools.md#install-document-tools). You can open the window from the desktop app or run it directly with the CLI installed.
+
 ### Reader and library
 
-The [reader](40-cli-reference.md#build-the-reader) needs PDFium on every platform. To embed the document tools in a Blood application, see the [library example](50-library-reference.md#build-the-example).
+The [reader](40-cli-reference.md#build-the-reader) needs PDFium on every platform. For page assembly and photo optimization in a Blood application, see the [library example](50-library-reference.md#build-the-example).
 
 ## Try the submission exercise
 
@@ -55,7 +59,7 @@ Imagine a portal that accepts one PDF up to 2 MB. You need three photos plus pag
 
 Use files named `photo A.jpg`, `B.png`, `C.jpg` and `statement.pdf`.
 
-**Optional sample files.** The [sample generator](../tests/fixtures/submission.py) uses Python 3, PyMuPDF and Pillow. These are test dependencies only. With them installed, run the following commands at the repository root. Use a new, empty directory. The generator also creates files for error tests, which you can ignore.
+**Optional sample files.** The [sample generator](../tests/fixtures/submission.py) uses Python 3, PyMuPDF and Pillow. The generator uses these packages only to make sample files. With them installed, run the following commands at the repository root. Use a new, empty directory. The generator also creates files for error tests, which you can ignore.
 
 ```sh
 mkdir sample
@@ -92,7 +96,7 @@ The crop in **Photo settings** applies to all photos, including any you add late
 
 ## Remove a local build
 
-Close the programs and delete the executables you built or copied, including any copies on your `PATH`. Remove the local PDFium library only if no other program uses it. Keep your inputs and saved documents.
+Close the programs and delete the executables you built or copied, including any copies on your `PATH`. Remove the local PDFium library only if no other program uses it. If you created a dedicated virtual environment for Document Tools, you can remove it after closing the window. Keep your inputs, saved documents and any credentials you need to reopen them.
 
 ## Suggest a change
 

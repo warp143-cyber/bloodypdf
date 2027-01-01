@@ -1,6 +1,6 @@
 # Architecture
 
-BloodyPDF v0.3.1 uses Blood 0.0.28. The desktop app and CLI call the same Blood library. Equivalent inputs and settings should give the same page order, page sizes, output byte counts and warnings in every interface.
+BloodyPDF v0.4.0 uses Blood 0.0.30. For page assembly, the desktop app and CLI call the same Blood library. Equivalent inputs and settings should give the same page order, page sizes, output byte counts and warnings in every interface.
 
 | Component | Responsibility |
 |---|---|
@@ -21,6 +21,14 @@ A [batch](40-cli-reference.md#prepare-a-batch) expands folders before creating a
 
 [Saved settings](40-cli-reference.md#reuse-settings) hold only shared preparation options. Save and load use the same validators as explicit arguments. The caller supplies the files, output location, job count and report format on each run.
 
+## Forms and document protection
+
+[Document Tools](12-document-tools.md) runs in its own Python process. The native app can start the window without loading a PDF. The window works on files selected there, independently of the desktop workspace and its undo history. It invokes the same CLI that scripts use and reads the JSON result. For form validation and filling it passes a temporary file containing the answers. The window removes the temporary directory when the job finishes.
+
+The CLI uses [the forms package](../libs/forms/package.blood) to inspect and validate fields, build appearances and draw page labels. The [revision writer](../libs/revisions/package.blood) appends changes to the original bytes. Earlier field values can survive in both editable and flattened copies.
+
+For security commands, the CLI starts [the local provider](../libs/protection/pyproject.toml) with the configured Python interpreter in isolated mode. It passes file paths for the source PDF and any credentials. The provider returns a completed PDF or the authenticated page count. Only the CLI receives the destination and saves the copy. The provider does not download dependencies or contact a signing service during a job.
+
 ## One job across systems
 
 The caller supplies ordered inputs, selected pages, photo settings, quality bounds and an optional byte limit. The library works in memory and returns either a finished PDF with its warnings or a specific failure. A missed limit returns the smallest attempted size without document bytes.
@@ -34,7 +42,7 @@ Rules for sheet size, margins, fit, cropping, resolution and compression belong 
 
 Page edits follow the same path. Suppose a workspace holds photo A, statement page 2, photo B, statement page 5 and photo C. Moving C first, deleting A and duplicating B gives C, page 2, B, B and page 5. The library can build that order from the original inputs, using B twice.
 
-OS-specific paths, dialogs, page previews and package loading stay outside the in-memory library. The library reuses [Blood’s PDF package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/pdf/README.md) for supported page operations and returns explicit errors for unsupported documents. Rendering and additional photo decoders are separate components. The [CLI and library](../ROADMAP.md#first-release) run without a window system, HEIC decoder or browser.
+OS-specific paths, dialogs, page previews and package loading stay outside the in-memory library. The library reuses [Blood’s PDF package](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/pdf/README.md) for supported page operations and returns explicit errors for unsupported documents. Rendering and additional photo decoders are separate components. The [CLI and library](../ROADMAP.md#first-release) run without a window system, HEIC decoder or browser.
 
 ## Proposed downloads
 

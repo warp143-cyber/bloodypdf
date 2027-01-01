@@ -133,7 +133,8 @@ static const UiControl ui_controls[] = {
         LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT, 2, 0, 0},
     {ID_TITLE, L"STATIC", L"", SS_NOPREFIX | SS_CENTER, 2, 0, 0},
     {ID_DETAIL, L"STATIC", L"", SS_NOPREFIX | SS_CENTER, 2, 0, 0},
-    {ID_STATUS, L"STATIC", L"", SS_NOPREFIX, 2, 0, 0},
+    /* Keyboard scrolling and copying keep long reports accessible without narrowing the footer. */
+    {ID_STATUS, L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 2, 0, 0},
     {ID_BEFORE_LABEL, L"STATIC", L"Before", UI_LABEL | SS_CENTER, 2, 0, 0},
     {ID_AFTER_LABEL, L"STATIC", L"After", UI_LABEL | SS_CENTER, 2, 0, 0},
     {ID_AFTER, L"STATIC", L"After preview", SS_OWNERDRAW, 2, 0, 0},

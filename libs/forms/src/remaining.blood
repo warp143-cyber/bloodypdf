@@ -1,0 +1,202 @@
+namespace forms
+
+/// Returns ` /Annots [...]` without the form widgets, or no bytes when nothing is left.
+/// `page` must be the resolved page dictionary.
+/// `widgets` must hold exactly the widgets that this page lists.
+/// Other annotations keep their order, and references stay references.
+priv fn remaining_annotations(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.ObjId,
+    widgets: [Widget],
+) -> Vec<u8> fails { pdf.Error } {
+    let initial = pdf.arena_mark(doc.arena)
+    let expected = remaining_expected(widgets)?
+    // A repeated Annots key would otherwise lose one of the lists.
+    tree_check_keys(data, doc, page)?
+    let annots = inherited_lookup(data, mut doc, page, "Annots")?
+    check_form_arena(doc, initial)?
+    let .Some(list) = annots else {
+        remaining_check_found(expected)?
+        return []
+    }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .InvalidPageTree { msg: "invalid annotations" }
+    }
+    if len.to_u64() > TREE_ANNOTATIONS {
+        fail .LimitExceeded { what: "annotations" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(" /Annots [")
+    let kept: u64 = 0
+    for i in 0..len.to_u64() {
+        let item = doc.arena.items()[start.to_u64() + i]
+        let is_widget = remaining_is_widget(data, mut doc, item)?
+        check_form_arena(doc, initial)?
+        if is_widget {
+            let num = tree_object_number(doc, item)?
+            // Removing the number also refuses a second reference to the widget.
+            if expected.remove(num).is_none() {
+                fail .InvalidPageTree { msg: "a page lists an unexpected or repeated widget" }
+            }
+            continue
+        }
+        if kept > 0 {
+            out.push_str(" ")
+        }
+        bloodypdf.copy_value(mut out, data, doc, item)?
+        kept += 1
+        // The result becomes part of the added entries of the page dictionary.
+        if out.len() >= FORM_DICT_MAX_EXTRA {
+            fail .LimitExceeded { what: "remaining annotations" }
+        }
+    }
+    remaining_check_found(expected)?
+    if kept == 0 {
+        return []
+    }
+    out.push_str("]")
+    return out.into_vec()
+}
+
+/// Collects the object numbers of the widgets to remove.
+priv fn remaining_expected(widgets: [Widget]) -> Map<u32, bool> fails { pdf.Error } {
+    let expected: Map<u32, bool> = Map.new()
+    for i in 0..widgets.len() {
+        let num = widgets[i].widget_num
+        if num == 0 {
+            fail .Unsupported { what: "direct form widgets" }
+        }
+        if expected.contains(num) {
+            fail .InvalidPageTree { msg: "a form widget is placed more than once" }
+        }
+        expected.insert(num, true)
+    }
+    return expected
+}
+
+/// Every expected widget must have been removed from the page.
+priv fn remaining_check_found(expected: Map<u32, bool>) fails { pdf.Error } {
+    if expected.len() > 0 {
+        fail .InvalidPageTree { msg: "a form widget is missing from its page" }
+    }
+}
+
+/// Null entries are not widgets and are kept as written.
+priv fn remaining_is_widget(data: [u8], mut doc: pdf.Doc, item: pdf.ObjId) -> bool fails { pdf.Error } {
+    let dict = pdf.resolve_obj(data, mut doc, item)?
+    if pdf.arena_get(doc.arena, dict) is .Null { return false }
+    if !(pdf.arena_get(doc.arena, dict) is .Dict { .. }) {
+        fail .InvalidPageTree { msg: "invalid annotation" }
+    }
+    let subtype = inherited_lookup(data, mut doc, dict, "Subtype")?
+    let .Some(kind) = subtype else { return false }
+    return inherited_is_name(data, doc, kind, "Widget")
+}
+
+/// Runs the removal on object `page_num` of a sample document.
+/// The extras start at object 4 and `nums` lists the widgets to remove.
+priv fn remaining_sample(page_num: u32, annots: str, extras: Vec<str>, nums: Vec<u32>) -> Vec<u8> fails { pdf.Error } {
+    let bytes = tree_sample_pdf("", annots, extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let page = pdf.get_obj(bytes.view_of(), mut doc, page_num)?
+    let widgets: Vec<Widget> = []
+    for i in 0..nums.len() {
+        let field = Field {
+            page: 1,
+            name: "a",
+            kind: "text",
+            value: .None,
+            bounds: [],
+            choices: [],
+            read_only: false,
+            required: false,
+            max_length: .None,
+        }
+        widgets.push(Widget {
+            field: move field,
+            widget_num: nums[i],
+            owner_num: nums[i],
+            flags: 0,
+            dict: page,
+            owner: page,
+        })
+    }
+    return remaining_annotations(bytes.view_of(), mut doc, page, widgets.view_of())?
+}
+
+/// Returns "ok" or the class of the failure.
+priv fn remaining_outcome(page_num: u32, annots: str, extras: Vec<str>, nums: Vec<u32>) -> str {
+    return match (try remaining_sample(page_num, annots, extras, nums)) {
+        .Ok(_) => "ok",
+        .Err(error) => match (error) {
+            .Unsupported { .. } => "unsupported",
+            .InvalidPageTree { .. } => "malformed",
+            .LimitExceeded { .. } => "limit",
+            _ => "other",
+        },
+    }
+}
+
+/// Objects 4 and 6 are widgets and object 5 is a link.
+priv fn remaining_extras() -> Vec<str> {
+    return [
+        "<< /Subtype /Widget /Rect [0 0 1 1] >>",
+        "<< /Subtype /Link /Rect [0 0 1 1] >>",
+        "<< /Subtype /Widget /Rect [2 2 3 3] >>",
+    ]
+}
+
+test "remaining annotations keep direct and indirect entries in order" {
+    let annots = "<< /Subtype /Text /Contents (a) >> 4 0 R 5 0 R null 6 0 R << /Subtype /Link >>"
+    let kept = remaining_sample(3, annots, remaining_extras(), [6, 4])?
+    let expected = " /Annots [<< /Subtype /Text /Contents <61> >> 5 0 R null << /Subtype /Link >>]"
+    assert(kept == std.bytes.of_str(expected))
+}
+
+test "remaining annotations are empty without other entries" {
+    assert(remaining_sample(3, "4 0 R 6 0 R", remaining_extras(), [4, 6])?.is_empty())
+    assert(remaining_sample(3, "", remaining_extras(), [])?.is_empty())
+    // Object 5 has no Annots entry.
+    assert(remaining_sample(5, "", remaining_extras(), [])?.is_empty())
+}
+
+test "remaining annotations read an indirect list" {
+    let extras = remaining_extras()
+    extras.push("<< /Annots 8 0 R >>")
+    extras.push("[4 0 R 5 0 R]")
+    let kept = remaining_sample(7, "", extras, [4])?
+    assert(kept == std.bytes.of_str(" /Annots [5 0 R]"))
+}
+
+test "remaining annotations refuse unexpected and repeated widgets" {
+    assert(remaining_outcome(3, "4 0 R 6 0 R", remaining_extras(), [4]) == "malformed")
+    assert(remaining_outcome(3, "4 0 R 4 0 R", remaining_extras(), [4]) == "malformed")
+    assert(remaining_outcome(3, "4 0 R", remaining_extras(), [4, 4]) == "malformed")
+}
+
+test "remaining annotations refuse missing widgets" {
+    assert(remaining_outcome(3, "4 0 R", remaining_extras(), [4, 6]) == "malformed")
+    assert(remaining_outcome(3, "5 0 R", remaining_extras(), [5]) == "malformed")
+    assert(remaining_outcome(5, "", remaining_extras(), [4]) == "malformed")
+}
+
+test "remaining annotations refuse direct widgets" {
+    assert(remaining_outcome(3, "<< /Subtype /Widget >>", remaining_extras(), []) == "unsupported")
+    assert(remaining_outcome(3, "4 0 R", remaining_extras(), [0]) == "unsupported")
+}
+
+test "remaining annotations refuse malformed lists" {
+    assert(remaining_outcome(3, "7", remaining_extras(), []) == "malformed")
+    let not_array: Vec<str> = ["<< /Annots 7 >>"]
+    assert(remaining_outcome(4, "", not_array, []) == "malformed")
+    let repeated: Vec<str> = ["<< /Annots [] /Annots [] >>"]
+    assert(remaining_outcome(4, "", repeated, []) == "malformed")
+}
+
+test "remaining annotations bound their output" {
+    // Strings are written as hexadecimal, which doubles their size.
+    let text = std.text.from_utf8(Vec.filled<u8>(FORM_DICT_MAX_EXTRA / 2, 0x41))?
+    assert(remaining_outcome(3, "<< /Subtype /Text /Contents ($text) >>", [], []) == "limit")
+}

@@ -126,11 +126,17 @@ class BatchFoldersTest(unittest.TestCase):
                         self.assertEqual(result["reason"], wanted)
         self.assertEqual(set(run.created), created)
 
-    def check_global_error(self, run, code=INVALID_INPUT):
+    def check_global_error(self, run, output=None):
         """Checks one JSON error on standard error, no report and no new files."""
+        if output is None:
+            code = INVALID_INPUT
+            expected = {"outcome": "invalid_input", "reason": "discovery_failed", "path": ""}
+        else:
+            code = OUTPUT_ERROR
+            expected = {"outcome": "output_error", "reason": "create_failed", "path": output}
         self.assertEqual(run.code, code, run.stdout + run.stderr)
         self.assertEqual(run.stdout, b"")
-        self.assertIsInstance(json.loads(run.stderr.decode("utf-8")), dict)
+        self.assertEqual(json.loads(run.stderr.decode("utf-8")), expected)
         self.assertEqual(run.created, {})
 
     def test_folder_order_is_depth_first_by_utf8_name(self):
@@ -236,6 +242,13 @@ class BatchFoldersTest(unittest.TestCase):
         (self.directory / "empty").mkdir()
         self.write("unsupported/notes.txt", GARBAGE)
         self.write("nested/sub/a.pdf", 1)
+        # A usage error has the same exit status but says nothing about discovery.
+        usage = self.batch("empty", "--bad-option")
+        self.assertEqual(usage.code, INVALID_INPUT)
+        self.assertEqual(json.loads(usage.stderr)["reason"], "invalid_arguments")
+        self.assertEqual(usage.created, {})
+        with self.assertRaises(AssertionError):
+            self.check_global_error(usage)
         cases = (
             ("empty",),
             ("empty", "--recursive"),
@@ -302,7 +315,7 @@ class BatchFoldersTest(unittest.TestCase):
         # The last two paths are other names for a folder that exists.
         for out in ("taken", "file", "empty", "docs", "docs/../taken", "./docs"):
             with self.subTest(out=out):
-                self.check_global_error(self.batch("docs", out=out), OUTPUT_ERROR)
+                self.check_global_error(self.batch("docs", out=out), output=out)
 
     def test_symlink_as_output_folder_is_refused(self):
         self.write("docs/a.pdf", 1)
@@ -312,7 +325,7 @@ class BatchFoldersTest(unittest.TestCase):
         self.link("dangling", "absent", is_directory=True)
         for out in ("to-empty", "to-docs", "dangling"):
             with self.subTest(out=out):
-                self.check_global_error(self.batch("docs", out=out), OUTPUT_ERROR)
+                self.check_global_error(self.batch("docs", out=out), output=out)
 
     def test_output_inside_the_scanned_folder_is_not_an_input(self):
         self.write("docs/a.pdf", 1)

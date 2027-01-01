@@ -1,0 +1,433 @@
+namespace forms
+
+/// Records the object changes that set each submitted value.
+/// The caller has already checked the values, the form tree and that every
+/// edited object has generation zero. `form` is the resolved AcroForm dictionary.
+/// On failure `edits` may hold part of the change set and must be discarded.
+/// Errors never contain a submitted value.
+priv fn apply_values(
+    data: [u8],
+    mut doc: pdf.Doc,
+    form: pdf.ObjId,
+    widgets: [Widget],
+    values: Map<str, str>,
+    mut edits: revisions.Edits,
+) fails { pdf.Error } {
+    let names = values.keys_view()
+    let submitted = values.values_view()
+    let groups = group_widgets(widgets, names)
+    for i in 0..names.len() {
+        update_field(data, mut doc, form, widgets, groups[i].view_of(), submitted[i], mut edits)?
+    }
+}
+
+/// Writes one field. `members` indexes the widgets that belong to it.
+priv fn update_field(
+    data: [u8],
+    mut doc: pdf.Doc,
+    form: pdf.ObjId,
+    widgets: [Widget],
+    members: [u64],
+    value: str,
+    mut edits: revisions.Edits,
+) fails { pdf.Error } {
+    // This also guarantees at least one member and one shared owner and kind.
+    if validate_value(widgets, members, value).is_some() {
+        fail .Unsupported { what: "a form value that does not pass validation" }
+    }
+    let first = members[0]
+    for i in 0..members.len() {
+        update_check_parent(data, mut doc, widgets[members[i]])?
+        update_check_index(widgets[first], widgets[members[i]], value)?
+    }
+    let top = update_list_top(data, mut doc, form, widgets, members, value)?
+    let value_entries = update_value_entries(widgets[first], value, top)?
+    let owner_written = false
+    for i in 0..members.len() {
+        let index = members[i]
+        let entries = std.bytes.Bytes.new()
+        // Dropping the value keys keeps a stale local value from hiding the owner's.
+        let omitted = update_value_keys(widgets[index])
+        if validate_is_toggle(widgets[index]) {
+            omitted.push("AS")
+            let state = update_state(data, mut doc, widgets[index], value)?
+            entries.push_str("/AS ")
+            form_name(mut entries, state)?
+            entries.push_str(" ")
+        } else {
+            // The whole AP is replaced because rollover and down appearances
+            // would keep showing the previous text.
+            omitted.push("AP")
+            let number = update_appearance(data, mut doc, form, widgets[index], value, top, mut edits)?
+            entries.push_str("/AP << /N ${number} 0 R >> ")
+        }
+        if widgets[index].widget_num == widgets[index].owner_num {
+            entries.push_bytes(value_entries.view_of())
+            owner_written = true
+        }
+        let body = patched_dict(data, doc, widgets[index].dict, omitted.view_of(), entries.view_of())?
+        revisions.replace_object(mut edits, widgets[index].widget_num, move body)?
+    }
+    if !owner_written {
+        let omitted = update_value_keys(widgets[first])
+        let body = patched_dict(data, doc, widgets[first].owner, omitted.view_of(), value_entries.view_of())?
+        revisions.replace_object(mut edits, widgets[first].owner_num, move body)?
+    }
+}
+
+/// Accepts a widget that is its own field or a direct child of its field.
+/// A dictionary in between could hold a value that hides the new one.
+priv fn update_check_parent(data: [u8], mut doc: pdf.Doc, widget: Widget) fails { pdf.Error } {
+    if widget.widget_num == 0 || widget.owner_num == 0 {
+        fail .Unsupported { what: "a form field stored as a direct object" }
+    }
+    if widget.widget_num == widget.owner_num {
+        return
+    }
+    let parent = inherited_parent(data, mut doc, widget.dict)?
+    let .Some(node) = parent else {
+        fail .Unsupported { what: "a form widget without its parent field" }
+    }
+    if node.num != widget.owner_num {
+        fail .Unsupported { what: "a form widget that is not a direct child of its field" }
+    }
+}
+
+/// The owner stores one selected index, so all its widgets must agree on it.
+priv fn update_check_index(first: Widget, widget: Widget, value: str) fails { pdf.Error } {
+    if !update_is_choice(widget) {
+        return
+    }
+    if update_choice_index(first, value)? != update_choice_index(widget, value)? {
+        fail .Unsupported { what: "form widgets with different options for one field" }
+    }
+}
+
+/// Returns the first option that all widgets of a list show, or zero for other kinds.
+/// The owner stores one index, so the widget that must scroll furthest decides.
+/// The selection stays visible in the others, because none starts after it.
+priv fn update_list_top(
+    data: [u8],
+    mut doc: pdf.Doc,
+    form: pdf.ObjId,
+    widgets: [Widget],
+    members: [u64],
+    value: str,
+) -> u64 fails { pdf.Error } {
+    let top: u64 = 0
+    for i in 0..members.len() {
+        let index = members[i]
+        if widgets[index].field.kind == "list" {
+            let selected = update_choice_index(widgets[index], value)?
+            let font = form_font(data, mut doc, form, widgets[index])?
+            let frame = appearance_frame(data, mut doc, widgets[index])?
+            let needed = list_rows_top(frame, font, widgets[index].field.choices.view_of(), selected)?
+            if needed > top {
+                top = needed
+            }
+        }
+    }
+    return top
+}
+
+/// Names the keys, without slashes, that hold the value of this kind of field.
+priv fn update_value_keys(widget: Widget) -> Vec<str> {
+    if update_is_choice(widget) {
+        return ["V", "I", "TI"]
+    }
+    return ["V"]
+}
+
+/// Builds the entries that replace the value keys on the owner.
+/// `top` is the first option that the generated list appearances show.
+priv fn update_value_entries(widget: Widget, value: str, top: u64) -> Vec<u8> fails { pdf.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/V ")
+    if validate_is_toggle(widget) {
+        form_name(mut out, value)?
+    } else {
+        bloodypdf.write_utf16(mut out, value)?
+    }
+    out.push_str(" ")
+    if update_is_choice(widget) {
+        let index = update_choice_index(widget, value)?
+        out.push_str("/I [${index}] ")
+        if widget.field.kind == "list" {
+            out.push_str("/TI ${top} ")
+        }
+    }
+    return out.into_vec()
+}
+
+priv fn update_is_choice(widget: Widget) -> bool {
+    return widget.field.kind == "combo" || widget.field.kind == "list"
+}
+
+/// Finds the first option with this export value.
+priv fn update_choice_index(widget: Widget, value: str) -> u64 fails { pdf.Error } {
+    for i in 0..widget.field.choices.len() {
+        if widget.field.choices[i].value == value {
+            return i
+        }
+    }
+    fail .Unsupported { what: "form widgets with different options for one field" }
+}
+
+/// Adds the normal appearance of a text or choice widget and returns its number.
+/// Lists start at option `top`.
+priv fn update_appearance(
+    data: [u8],
+    mut doc: pdf.Doc,
+    form: pdf.ObjId,
+    widget: Widget,
+    value: str,
+    top: u64,
+    mut edits: revisions.Edits,
+) -> u32 fails { pdf.Error } {
+    let text = value.clone()
+    let index: u64 = 0
+    if update_is_choice(widget) {
+        index = update_choice_index(widget, value)?
+        text = widget.field.choices[index].label.clone()
+    }
+    let font = form_font(data, mut doc, form, widget)?
+    let body = text_appearance(data, mut doc, widget, font, text, index, top)?
+    return revisions.new_object(mut edits, move body)?
+}
+
+/// Returns the appearance state of one button, which is `Off` unless it offers `value`.
+/// A selected state needs a stream. A missing `Off` stream is legal and draws nothing.
+priv fn update_state(data: [u8], mut doc: pdf.Doc, widget: Widget, value: str) -> str fails { pdf.Error } {
+    let selected = false
+    for i in 0..widget.field.choices.len() {
+        selected = selected || widget.field.choices[i].value == value
+    }
+    let state: str = if selected { value.clone() } else { "Off" }
+    let stream = update_state_entry(data, mut doc, widget.dict, state)?
+    if stream is .Some(id) {
+        if !choice_is_stream(doc, id) {
+            fail .Unsupported { what: "a button state without an appearance stream" }
+        }
+    } else if selected {
+        fail .Unsupported { what: "a button state without an appearance stream" }
+    }
+    return state
+}
+
+/// Resolves one state of the normal appearance.
+priv fn update_state_entry(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+    state: str,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let appearance = choice_lookup(data, mut doc, dict, "AP")?
+    let .Some(streams) = appearance else { return .None }
+    let normal = choice_lookup(data, mut doc, streams, "N")?
+    let .Some(states) = normal else { return .None }
+    // A single stream looks the same in every state.
+    if choice_is_stream(doc, states) {
+        fail .Unsupported { what: "a button with one appearance for all states" }
+    }
+    return choice_lookup(data, mut doc, states, state)?
+}
+
+/// Sets field `a` in a sample document and returns the updated file.
+/// `objects` holds objects 4 to 6, which are two widgets and their parent.
+/// Unused ones are `null`.
+/// Object 7 is an empty stream, object 8 the form and object 9 its font.
+priv fn update_sample(objects: [str; 3], value: str) -> Vec<u8> fails { pdf.Error } {
+    let bytes = inherited_sample_pdf([
+        objects[0].clone(),
+        objects[1].clone(),
+        objects[2].clone(),
+        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /Fields [] /DR << /Font << /Helv 9 0 R >> >> /DA (/Helv 12 Tf 0 g) >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    ])
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let form = pdf.get_obj(bytes.view_of(), mut doc, 8)?
+    let widgets: Vec<Widget> = []
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    widgets.push(describe_widget(bytes.view_of(), mut doc, 1, 4, dict)?)
+    if objects[1] != "null" {
+        let other = pdf.get_obj(bytes.view_of(), mut doc, 5)?
+        widgets.push(describe_widget(bytes.view_of(), mut doc, 1, 5, other)?)
+    }
+    let values: Map<str, str> = Map.new()
+    values.insert("a", value.clone())
+    let edits = revisions.start_edits(bytes.view_of(), doc)?
+    apply_values(bytes.view_of(), mut doc, form, widgets.view_of(), values, mut edits)?
+    return revisions.finish_edits(bytes.view_of(), mut doc, edits)?
+}
+
+priv fn update_outcome(objects: [str; 3], value: str) -> str {
+    return match (try update_sample(objects, value)) {
+        .Ok(_) => "saved",
+        .Err(error) => match (error) {
+            .Unsupported { .. } => "unsupported",
+            _ => "other",
+        },
+    }
+}
+
+/// Reads a text, integer or single integer array entry of an updated object.
+priv fn update_entry(bytes: Vec<u8>, number: u32, key: str) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, number)?
+    let found = choice_lookup(bytes.view_of(), mut doc, dict, key)?
+    let .Some(id) = found else { return "missing" }
+    if pdf.arena_get(doc.arena, id) is .Array { start, len } {
+        if len != 1 {
+            return "other"
+        }
+        id = choice_element(bytes.view_of(), mut doc, start.to_u64())?
+    }
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Int(whole) => "${whole}",
+        _ => bloodypdf.object_text(bytes.view_of(), doc, id) ?? "other",
+    }
+}
+
+/// Tells whether the normal appearance of an updated widget is a stream.
+priv fn update_has_stream(bytes: Vec<u8>, number: u32) -> bool fails { pdf.Error } {
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, number)?
+    let appearance = choice_lookup(bytes.view_of(), mut doc, dict, "AP")?
+    let .Some(streams) = appearance else { return false }
+    let normal = choice_lookup(bytes.view_of(), mut doc, streams, "N")?
+    let .Some(id) = normal else { return false }
+    return choice_is_stream(doc, id)
+}
+
+/// Builds a widget dictionary with a usable rectangle.
+priv fn update_widget(entries: str, height: u64 = 20) -> str {
+    return "<< /Subtype /Widget /Rect [0 0 90 ${height}] $entries >>"
+}
+
+test "update writes a merged text field" {
+    let widget = update_widget("/T (a) /FT /Tx /V (Old) /TU (City)")
+    let saved = update_sample([widget.clone(), "null", "null"], "Os(lé")?
+    assert(update_entry(saved, 4, "V")? == "Os(lé")
+    assert(update_entry(saved, 4, "TU")? == "City")
+    assert(update_has_stream(saved, 4)?)
+    let cleared = update_sample([widget.clone(), "null", "null"], "")?
+    assert(update_entry(cleared, 4, "V")? == "")
+}
+
+test "update writes one value for a field with several widgets" {
+    let widget = update_widget("/Parent 6 0 R /V (Stale)")
+    let owner = "<< /T (a) /FT /Tx /V (Old) /TU (City) /Kids [4 0 R 5 0 R] >>"
+    let saved = update_sample([widget.clone(), widget.clone(), owner], "New")?
+    assert(update_entry(saved, 6, "V")? == "New")
+    assert(update_entry(saved, 6, "TU")? == "City")
+    assert(update_entry(saved, 4, "V")? == "missing")
+    assert(update_entry(saved, 5, "V")? == "missing")
+    assert(update_has_stream(saved, 4)?)
+    assert(update_has_stream(saved, 5)?)
+}
+
+test "update writes the export value and index of a choice" {
+    let options = "/Opt [[(r) (Red)] [(g) (Green)]] /V (r) /I [0] /TI 0"
+    let combo = update_sample([update_widget("/T (a) /FT /Ch /Ff 131072 $options"), "null", "null"], "g")?
+    assert(update_entry(combo, 4, "V")? == "g")
+    assert(update_entry(combo, 4, "I")? == "1")
+    assert(update_entry(combo, 4, "TI")? == "missing")
+    assert(update_has_stream(combo, 4)?)
+    // Only one row fits, so the list scrolls to the selection.
+    let list = update_sample([update_widget("/T (a) /FT /Ch $options"), "null", "null"], "g")?
+    assert(update_entry(list, 4, "V")? == "g")
+    assert(update_entry(list, 4, "I")? == "1")
+    assert(update_entry(list, 4, "TI")? == "1")
+}
+
+test "update scrolls a list only as far as its height requires" {
+    // A row is 14.64 points high at size 12. The stale top index must not survive.
+    let entries = "/T (a) /FT /Ch /Opt [(r) (g) (b)] /TI 2"
+    let full = update_sample([update_widget(entries, 60), "null", "null"], "b")?
+    assert(update_entry(full, 4, "I")? == "2")
+    assert(update_entry(full, 4, "TI")? == "0")
+    let partial = update_sample([update_widget(entries, 30), "null", "null"], "b")?
+    assert(update_entry(partial, 4, "I")? == "2")
+    assert(update_entry(partial, 4, "TI")? == "1")
+}
+
+test "update stores the furthest top index of several list widgets" {
+    let tall = update_widget("/Parent 6 0 R", 60)
+    let short = update_widget("/Parent 6 0 R /TI 0", 30)
+    let owner = "<< /T (a) /FT /Ch /Opt [(r) (g) (b)] /Kids [4 0 R 5 0 R] >>"
+    let short_last = update_sample([tall.clone(), short.clone(), owner.clone()], "b")?
+    assert(update_entry(short_last, 6, "I")? == "2")
+    assert(update_entry(short_last, 6, "TI")? == "1")
+    assert(update_entry(short_last, 5, "TI")? == "missing")
+    let short_first = update_sample([short.clone(), tall.clone(), owner.clone()], "b")?
+    assert(update_entry(short_first, 6, "TI")? == "1")
+    assert(update_entry(short_first, 4, "TI")? == "missing")
+}
+
+test "update clears stale choice entries on separate widgets" {
+    let widget = update_widget("/Parent 6 0 R /V (r) /I [0] /TI 0")
+    let owner = "<< /T (a) /FT /Ch /Opt [(r) (g)] /Kids [4 0 R] >>"
+    let saved = update_sample([widget, "null", owner], "g")?
+    assert(update_entry(saved, 6, "V")? == "g")
+    assert(update_entry(saved, 6, "I")? == "1")
+    assert(update_entry(saved, 6, "TI")? == "1")
+    assert(update_entry(saved, 4, "V")? == "missing")
+    assert(update_entry(saved, 4, "I")? == "missing")
+    assert(update_entry(saved, 4, "TI")? == "missing")
+}
+
+test "update refuses widgets that disagree on the selected index" {
+    let first = update_widget("/Parent 6 0 R /Opt [(r) (g)]")
+    let second = update_widget("/Parent 6 0 R /Opt [(g) (r)]")
+    let owner = "<< /T (a) /FT /Ch /Kids [4 0 R 5 0 R] >>"
+    assert(update_outcome([first, second, owner], "g") == "unsupported")
+}
+
+test "update selects one radio widget" {
+    let first = update_widget("/Parent 6 0 R /AS /x /AP << /N << /x 7 0 R /Off 7 0 R >> >>")
+    let second = update_widget("/Parent 6 0 R /AS /Off /AP << /N << /y 7 0 R >> >>")
+    let owner = "<< /T (a) /FT /Btn /Ff 32768 /V /x /Kids [4 0 R 5 0 R] >>"
+    let saved = update_sample([first.clone(), second.clone(), owner.clone()], "y")?
+    assert(update_entry(saved, 6, "V")? == "y")
+    assert(update_entry(saved, 4, "AS")? == "Off")
+    assert(update_entry(saved, 5, "AS")? == "y")
+    let cleared = update_sample([first.clone(), second.clone(), owner.clone()], "Off")?
+    assert(update_entry(cleared, 6, "V")? == "Off")
+    assert(update_entry(cleared, 4, "AS")? == "Off")
+    assert(update_entry(cleared, 5, "AS")? == "Off")
+}
+
+test "update sets a merged checkbox" {
+    let widget = update_widget("/T (a) /FT /Btn /AS /Off /AP << /N << /Yes 7 0 R >> >>")
+    let saved = update_sample([widget, "null", "null"], "Yes")?
+    assert(update_entry(saved, 4, "V")? == "Yes")
+    assert(update_entry(saved, 4, "AS")? == "Yes")
+}
+
+test "update refuses buttons without usable appearances" {
+    // Object 9 is a dictionary and object 99 does not exist.
+    let not_stream = update_widget("/T (a) /FT /Btn /AP << /N << /Yes 9 0 R >> >>")
+    assert(update_outcome([not_stream, "null", "null"], "Yes") == "unsupported")
+    let missing = update_widget("/T (a) /FT /Btn /AP << /N << /Yes 99 0 R >> >>")
+    assert(update_outcome([missing, "null", "null"], "Yes") == "unsupported")
+    let single = update_widget("/T (a) /FT /Btn /AP << /N 7 0 R >>")
+    assert(update_outcome([single, "null", "null"], "Off") == "unsupported")
+}
+
+test "update refuses values that validation rejects" {
+    let checkbox = update_widget("/T (a) /FT /Btn /AP << /N << /Yes 7 0 R >> >>")
+    assert(update_outcome([checkbox, "null", "null"], "No") == "unsupported")
+    let unknown = update_widget("/T (b) /FT /Tx")
+    assert(update_outcome([unknown, "null", "null"], "x") == "unsupported")
+}
+
+test "update refuses unsafe field structures" {
+    let direct = update_widget("/Parent << /T (a) /FT /Tx >>")
+    assert(update_outcome([direct, "null", "null"], "x") == "unsupported")
+    // Object 5 sits between the widget and the field that owns the value.
+    let nested = update_widget("/Parent 5 0 R")
+    let between = update_widget("/Parent 6 0 R /V (Stale)")
+    let owner = "<< /T (a) /FT /Tx >>"
+    assert(update_outcome([nested, between, owner], "x") == "unsupported")
+}

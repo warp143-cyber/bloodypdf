@@ -37,17 +37,21 @@ def link_name(command):
     return name.decode("utf-8", errors="replace")
 
 
-def linked_libraries(data):
+def linked_libraries(data, *, executable=False):
     """Return every linked library path in load command order."""
-    # No loadable program is this short. Callers have already checked its target.
+    if executable and len(data) < HEADER.size:
+        raise ValueError("missing Mach-O executable header")
     if len(data) < HEADER.size:
         return []
-    magic, cpu, _, _, count, size, _, _ = HEADER.unpack_from(data)
+    magic, cpu, _, filetype, count, size, _, _ = HEADER.unpack_from(data)
     if (magic, cpu) != (MH_MAGIC_64, CPU_TYPE_ARM64):
         raise ValueError("not a thin arm64 Mach-O file")
     position, end = HEADER.size, HEADER.size + size
     if end > len(data):
         raise ValueError("load commands extend past the end of the file")
+    if executable and filetype != 2:  # MH_EXECUTE
+        raise ValueError("not a Mach-O executable")
+    has_code = False
     links = []
     for _ in range(count):
         if end - position < COMMAND.size:
@@ -59,18 +63,28 @@ def linked_libraries(data):
             or length > end - position
         ):
             raise ValueError("a load command has an invalid size")
+        if executable and kind == 0x19:  # LC_SEGMENT_64
+            if length < 72:
+                raise ValueError("incomplete Mach-O segment command")
+            offset, size, _, protection = struct.unpack_from("<QQII", data, position + 40)
+            if size and offset + size > len(data):
+                raise ValueError("truncated Mach-O segment")
+            if size and protection & 4:  # VM_PROT_EXECUTE
+                has_code = True
         if kind in LINK_COMMANDS:
             links.append(link_name(data[position : position + length]))
         position += length
     if position != end:
         raise ValueError("load command count and size disagree")
+    if executable and not has_code:
+        raise ValueError("no executable Mach-O segment")
     return links
 
 
-def check_lean(data, label):
+def check_lean(data, label, *, executable=False):
     """The lean Mac app and CLI can depend only on system libraries."""
     try:
-        links = linked_libraries(data)
+        links = linked_libraries(data, executable=executable)
     except ValueError as error:
         raise ValueError(f"{label} has unreadable library links: {error}") from error
     codecs = [link for link in links if CODEC_NAME.fullmatch(link.rsplit("/", 1)[-1])]

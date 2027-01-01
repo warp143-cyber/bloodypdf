@@ -91,6 +91,19 @@ static void BPCheckField(NSString *key, NSString *invalid, NSString *valid, NSSt
 }
 
 static void BPCheckPhotoFeedback(void) {
+    // Only the Paper popup uses "custom" to request width and height.
+    BPPhotoForm *form = [[BPPhotoForm alloc] init];
+    [form showValues:@{@"--dpi": @"custom", @"--preset": @"lossy"}];
+    BPCheckRejected(form, @"--dpi");
+    BPCheckCorrected(form, @"--dpi", @"300");
+    [form apply:nil];
+    BPCheck([form.result isEqualToString:@"--dpi\t300\t--preset\tlossy"], @"--dpi",
+            @"Correcting the resolution changed the paper");
+    BPCheckField(@"--dpi", @"custom", @"150", @"--paper 200x100mm --dpi 150 --preset lossy");
+    BPCheckField(@"--source-dpi", @"custom", @"300", @"--paper 200x100mm --source-dpi 300 --preset lossy");
+    BPCheckField(@"--margin-mm", @"custom", @"5", @"--paper 200x100mm --margin-mm 5 --preset lossy");
+    BPCheckField(@"--crop", @"custom", @"1,2,30,40", @"--paper 200x100mm --preset lossy --crop 1,2,30,40");
+
     BPCheckField(@"--margin-mm", @"abc", @"12,5", @"--paper 200x100mm --margin-mm 12.5 --preset lossy");
     BPCheckField(BPPhotoWidth, @"0", @"210", @"--paper 210x100mm --preset lossy");
     BPCheckField(BPPhotoHeight, @"5080.01", @"110", @"--paper 200x110mm --preset lossy");

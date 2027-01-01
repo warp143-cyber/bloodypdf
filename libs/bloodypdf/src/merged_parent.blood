@@ -14,6 +14,7 @@ priv const MERGED_PARENT_DEPTH: u64 = 63
 /// field also share its clone. Fields are identified by their index in `fields`.
 priv struct ParentFamily {
     priv fields: Vec<ClonedField>,
+    priv pages: Map<u32, pdf.PageInfo>,
     /// Index of each indirect source field by object number.
     priv known: Map<u32, u64>,
     /// Fields whose options were checked as the nearest parent of a widget.
@@ -96,6 +97,7 @@ priv fn clone_parent_chain_within(
 priv fn merged_family_new() -> ParentFamily {
     return ParentFamily {
         fields: [],
+        pages: Map.new(),
         known: Map.new(),
         checked: Set.new(),
         kids: Map.new(),
@@ -221,11 +223,7 @@ priv fn merged_family_write(
     for i in 0..family.fields.len() {
         let field = family.fields[i]
         let kids = merged_family_kids(data, mut doc, mut scan, family, i)?
-        // Only the nearest parent owns widgets. Ancestors list fields and
-        // supply inherited choices, which are checked at the widget level.
-        if family.checked.contains(i) {
-            check_cloned_buttons(data, mut doc, mut scan, family, i)?
-        }
+        check_cloned_buttons(data, mut doc, mut scan, family, i)?
         let parent: Option<u64> = .None
         if field.parent is .Some(index) {
             parent = .Some(family.fields[index].num)
@@ -247,8 +245,10 @@ priv fn check_cloned_buttons(
     let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else { return }
     if len.to_u64() <= (family.kid_counts.lookup(index) ?? 0) { return }
     let structure: Set<u32> = Set.new()
-    let .Some(kind) = kids_inherited(data, mut doc, mut scan, structure, field, "FT")? else { return }
-    if !is_name(data, doc, kind.id, "Btn") { return }
+    let kind = kids_inherited(data, mut doc, mut scan, structure, field, "FT")?
+    if kind is .Some(found) {
+        if !is_name(data, doc, found.id, "Btn") { return }
+    }
     let kept: Vec<KeptKid> = []
     for i in 0..len.to_u64() {
         field_spend(doc, mut scan, 1)?
@@ -260,7 +260,12 @@ priv fn check_cloned_buttons(
             }
         }
     }
-    check_named_choices(data, mut doc, mut scan, structure, field, kept)?
+    kids_check_marks(data, mut doc, mut scan, structure, field, kept, family.pages)?
+    // Only the nearest parent owns widgets. Ancestors list fields and supply
+    // inherited choices, which are checked at the widget level.
+    if kind.is_some() && family.checked.contains(index) {
+        check_named_choices(data, mut doc, mut scan, structure, field, kept)?
+    }
 }
 
 /// Returns the cloned children of the field at `index` in the order of its Kids.

@@ -26,6 +26,27 @@ BLOODYPDF_OUT="$out" python3 -B -m unittest discover -s tests/integration -p tes
 
 The two tests check photo order and orientation, report text and rendering, the saved size, unchanged originals and the refusal to write a copy at 1 KB. They use temporary copies of the four files.
 
+## Forms and document protection
+
+[Install Document Tools](12-document-tools.md#install-document-tools) and set `BLOODYPDF_CLI` and `BLOODYPDF_PYTHON` to absolute executable paths. Install PyMuPDF in that Python environment for independent rendering and password checks. Put OpenSSL 3 on `PATH` for the independent signature check. Use disposable credentials only. The last command needs a graphical session and Tk.
+
+From the repository root on macOS or Linux, run the following commands. On Windows PowerShell, replace `"$BLOODYPDF_PYTHON"` with `& $env:BLOODYPDF_PYTHON`.
+
+```sh
+"$BLOODYPDF_PYTHON" -B -m unittest discover -s tests/reading -p 'test_form*.py' -v
+"$BLOODYPDF_PYTHON" -B -m unittest discover -s tests/reading -p 'test_font_encoding.py' -v
+"$BLOODYPDF_PYTHON" -B -m unittest discover -s tests/reading -p 'test_flatten*.py' -v
+"$BLOODYPDF_PYTHON" -B tests/integration/test_protection.py -v
+"$BLOODYPDF_PYTHON" -B tests/integration/test_signing.py -v
+"$BLOODYPDF_PYTHON" -B tests/integration/test_document_tools.py -v
+```
+
+- For F-5007 through F-5010 and F-5014, check each answer in the [onboarding sample](../examples/onboarding/README.md). Repeat on rotated and cropped pages. Use an unavailable choice in a separate values file and confirm exit 3 with no partial copy.
+- For F-5014, compare validation with filling for a text answer wider than its field and for conflicting font mappings. Both commands must refuse the same input and leave no output. Open a form with field actions and confirm Document Tools warns before accepting answers.
+- For F-7001, F-7002 and F-7004, check access with both passwords and a wrong password. Confirm that only the owner can export an unencrypted copy. Check document properties and catalog XMP both with and without metadata removal.
+- For F-7005, verify the detached signature against the signed bytes with OpenSSL. Change a byte in the test payload and check that verification fails. A disposable certificate tests integrity without establishing public trust.
+- For the [Document Tools window](12-document-tools.md#open-the-window), also start from the native desktop app on each target. Run the sample, cancel a file selection, try an occupied destination and check that the original and any existing copy remain unchanged. The Python window test does not exercise the native launcher.
+
 ## Size limit example
 
 | Requirement | Test | Expected result |

@@ -2,11 +2,18 @@ namespace bloodypdf
 
 /// Bytes of rebuilt field dictionaries allowed for one generated part.
 priv const MAX_KIDS_BYTES: u64 = 8388608
+/// Annotation flags that decide where a widget shows, and the push button field flag.
+priv const HIDDEN_FLAG: i64 = 2
+priv const PRINT_FLAG: i64 = 4
+priv const NO_VIEW_FLAG: i64 = 32
+priv const PUSH_BUTTON_FLAG: i64 = 65536
 
 /// The retained field tree, found by climbing from the widgets on the pages.
 priv struct KidPaths {
     /// Catalog, page tree root and pages. These are never treated as fields.
     priv structure: Set<u32>,
+    /// The actual page that lists each widget. Its optional P entry may be stale.
+    priv pages: Map<u32, pdf.PageInfo>,
     /// Parent of each retained widget or field.
     priv parents: Map<u32, u32>,
     /// Object numbers already present in `ancestors`.
@@ -66,6 +73,7 @@ priv fn prune_kids_within(
     }
     let paths = KidPaths {
         structure: kids_structure(pages),
+        pages: Map.new(),
         parents: Map.new(),
         listed: Set.new(),
         ancestors: [],
@@ -73,7 +81,7 @@ priv fn prune_kids_within(
     }
     // Every path must be known before any array can be pruned.
     for i in 0..pages.len() {
-        kids_scan_page(data, mut doc, mut scan, mut paths, i + 1, pages[i].obj_num)?
+        kids_scan_page(data, mut doc, mut scan, mut paths, i + 1, pages[i])?
     }
     let dropped: u64 = 0
     for i in 0..paths.ancestors.len() {
@@ -101,10 +109,10 @@ priv fn kids_scan_page(
     mut scan: FieldScan,
     mut paths: KidPaths,
     number: u64,
-    obj_num: u32,
+    info: pdf.PageInfo,
 ) fails { pdf.Error } {
     field_spend(doc, mut scan, 1)?
-    let page = pdf.get_obj(data, mut doc, obj_num)?
+    let page = pdf.get_obj(data, mut doc, info.obj_num)?
     let .Some(annots) = field_child(data, mut doc, mut scan, page, "Annots")? else { return }
     let .Array { start, len } = pdf.arena_get(doc.arena, annots.id) else {
         fail .InvalidPageTree { msg: "Annots on page $number is not an array" }
@@ -120,6 +128,7 @@ priv fn kids_scan_page(
             let subtype = field_child(data, mut doc, mut scan, annotation.id, "Subtype")?
             if subtype is .Some(kind) {
                 if is_name(data, doc, kind.id, "Widget") {
+                    if annotation.num is .Some(num) { paths.pages.insert(num, info) }
                     kids_climb(data, mut doc, mut scan, mut paths, annotation)?
                 }
             }
@@ -227,17 +236,26 @@ priv fn kids_button_options(
     field: pdf.ObjId,
     kept: Vec<KeptKid>,
 ) -> Option<Vec<u8>> fails { pdf.Error } {
-    let .Some(kind) = kids_inherited(data, mut doc, mut scan, paths.structure, field, "FT")? else { return .None }
-    if !is_name(data, doc, kind.id, "Btn") {
-        return .None
+    let kind = kids_inherited(data, mut doc, mut scan, paths.structure, field, "FT")?
+    if kind is .Some(found) {
+        if !is_name(data, doc, found.id, "Btn") { return .None }
     }
+    // Without a type here, each widget may declare its own. Only buttons have marks.
+    kids_check_marks(data, mut doc, mut scan, paths.structure, field, kept, paths.pages)?
+    if kind.is_none() { return .None }
     let .Some(options) = kids_inherited(data, mut doc, mut scan, paths.structure, field, "Opt")? else {
         if !kids_has_subfield(data, mut doc, mut scan, paths, kept)? {
             check_named_choices(data, mut doc, mut scan, paths.structure, field, kept)?
         }
         return .None
     }
-    let .Array { start, len } = pdf.arena_get(doc.arena, options.id) else { return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, options.id) else {
+        // Options of another type have no positions, so the values alone decide.
+        if !kids_has_subfield(data, mut doc, mut scan, paths, kept)? {
+            check_named_choices(data, mut doc, mut scan, paths.structure, field, kept)?
+        }
+        return .None
+    }
     if kids_has_subfield(data, mut doc, mut scan, paths, kept)? {
         return .None
     }
@@ -285,6 +303,162 @@ priv fn kids_has_subfield(
     return false
 }
 
+/// Fails when a dropped widget is marked and no kept widget has the same mark.
+/// The widgets decide, because a viewer draws them even when the field value is
+/// missing or names another choice. Push buttons hold no answer.
+priv fn kids_check_marks(
+    data: [u8], mut doc: pdf.Doc, mut scan: FieldScan, structure: Set<u32>, field: pdf.ObjId,
+    kept: Vec<KeptKid>, pages: Map<u32, pdf.PageInfo>,
+) fails { pdf.Error } {
+    let flags = kids_inherited(data, mut doc, mut scan, structure, field, "Ff")?
+    if kids_has_flag(doc, flags, PUSH_BUTTON_FLAG) { return }
+    let .Some(kids) = field_child(data, mut doc, mut scan, field, "Kids")? else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids.id) else { return }
+    let shown: Set<str> = Set.new()
+    let lost: Set<str> = Set.new()
+    let next: u64 = 0
+    for i in 0..len.to_u64() {
+        let item = doc.arena.items()[start.to_u64() + i]
+        if next < kept.len() && kept[next].position == i {
+            next += 1
+            kids_collect_marks(data, mut doc, mut scan, item, 1, true, pages, mut shown)?
+        } else {
+            kids_collect_marks(data, mut doc, mut scan, item, 1, false, pages, mut lost)?
+        }
+    }
+    for mark in lost.items_view() {
+        if !shown.contains(mark) {
+            fail .Unsupported { what: "button choice without its widget" }
+        }
+    }
+}
+
+/// Adds the states of the marked widgets below `item`. A mark that shows on screen
+/// or on paper is added for each, so that only one that also shows there replaces it.
+/// With `stays`, a widget on a layer shows nothing, because the layer may be off.
+/// The same goes for one stream that serves every state, because it may look empty.
+/// A kid with a name is a field of its own, and its answer leaves together with it.
+priv fn kids_collect_marks(
+    data: [u8], mut doc: pdf.Doc, mut scan: FieldScan, item: pdf.ObjId, depth: u64,
+    stays: bool, pages: Map<u32, pdf.PageInfo>, mut marks: Set<str>,
+) fails { pdf.Error } {
+    if depth > MAX_FIELD_DEPTH { fail .DepthLimitExceeded }
+    field_spend(doc, mut scan, 1)?
+    let .Some(kid) = field_load(data, mut doc, mut scan, item)? else { return }
+    if field_child(data, mut doc, mut scan, kid.id, "T")? is .Some(title) {
+        // Viewers treat an empty name as no name.
+        if object_text(data, doc, title.id) != .Some("") { return }
+    }
+    if field_child(data, mut doc, mut scan, kid.id, "Kids")? is .Some(kids) {
+        if pdf.arena_get(doc.arena, kids.id) is .Array { start, len } {
+            for i in 0..len.to_u64() {
+                let below = doc.arena.items()[start.to_u64() + i]
+                kids_collect_marks(data, mut doc, mut scan, below, depth + 1, stays, pages, mut marks)?
+            }
+        }
+    }
+    let button = field_child(data, mut doc, mut scan, kid.id, "Ff")?
+    if kids_has_flag(doc, button, PUSH_BUTTON_FLAG) { return }
+    let .Some(state) = field_child(data, mut doc, mut scan, kid.id, "AS")? else { return }
+    let .Name(span) = pdf.arena_get(doc.arena, state.id) else { return }
+    if is_name(data, doc, state.id, "Off") { return }
+    let name = part_value_span(0, data, doc, span)?
+    let digest = std.enc.hex_32(std.crypto.sha256(name.view_of()))
+    let drawn = false
+    // An appearance without this state draws nothing.
+    if field_child(data, mut doc, mut scan, kid.id, "AP")? is .Some(ap) {
+        if field_child(data, mut doc, mut scan, ap.id, "N")? is .Some(normal) {
+            drawn = !stays
+            if is_dict(doc, normal.id) {
+                let .Some(entry) = kids_state(data, doc, mut scan, normal.id, name.view_of())? else { return }
+                let .Some(active) = field_load(data, mut doc, mut scan, entry)? else { return }
+                // The same stream for both states cannot show which one is active.
+                drawn = true
+                let off_name = std.bytes.of_str("Off")
+                let off = kids_state(data, doc, mut scan, normal.id, off_name.view_of())?
+                if off is .Some(blank) {
+                    let num = kids_reference(doc, entry)
+                    drawn = num == 0 || num != kids_reference(doc, blank)
+                    if stays && drawn {
+                        let inactive = field_load(data, mut doc, mut scan, blank)?
+                        if inactive is .Some(other) {
+                            drawn = kids_distinct_marks(data, doc, mut scan, active.id, other.id)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if stays && drawn {
+        drawn = field_child(data, mut doc, mut scan, kid.id, "OC")?.is_none()
+            && kids_mark_on_page(data, mut doc, mut scan, pages, kid)?
+    }
+    let flags = field_child(data, mut doc, mut scan, kid.id, "F")?
+    if kids_has_flag(doc, flags, HIDDEN_FLAG) { drawn = false }
+    for prefix in ["state ", "screen ", "paper "] {
+        if prefix != "state " && !drawn { continue }
+        if prefix == "screen " && kids_has_flag(doc, flags, NO_VIEW_FLAG) { continue }
+        if prefix == "paper " && !kids_has_flag(doc, flags, PRINT_FLAG) { continue }
+        marks.insert("${prefix}${digest}")
+    }
+}
+
+/// Only a widget fully inside the displayed page can replace a lost mark.
+/// The visible rectangle accounts for both the MediaBox and CropBox.
+priv fn kids_mark_on_page(
+    data: [u8], mut doc: pdf.Doc, mut scan: FieldScan, pages: Map<u32, pdf.PageInfo>, kid: FieldNode,
+) -> bool fails { pdf.Error } {
+    let .Some(page) = pages.lookup(kid.num ?? 0) else { return false }
+    let .Some(rect) = field_child(data, mut doc, mut scan, kid.id, "Rect")? else { return false }
+    let box = read_box(data, mut doc, .Some(rect.id)) ?? return false
+    let shown = visible_box(data, mut doc, page) ?? return false
+    return has_area(box) && box.left >= shown.left && box.right <= shown.right
+        && box.bottom >= shown.bottom && box.top <= shown.top
+}
+
+/// Different object numbers can hold identical drawings, even with different filters.
+/// A replacement whose states cannot be compared is not proof of a visible mark.
+priv fn kids_distinct_marks(
+    data: [u8], doc: pdf.Doc, mut scan: FieldScan, active: pdf.ObjId, inactive: pdf.ObjId,
+) -> bool fails { pdf.Error } {
+    let .Some(on) = kids_mark_bytes(data, doc, mut scan, active)? else { return false }
+    let .Some(off) = kids_mark_bytes(data, doc, mut scan, inactive)? else { return false }
+    return !on.is_empty() && !std.bytes.eq(on.view_of(), off.view_of())
+}
+
+/// Charge one scan step for each 64 bytes of encoded and decoded appearance data.
+priv fn kids_mark_bytes(
+    data: [u8], doc: pdf.Doc, mut scan: FieldScan, id: pdf.ObjId,
+) -> Option<Vec<u8>> fails { pdf.Error } {
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else { return .None }
+    field_spend(doc, mut scan, 1 + data_len / 64)?
+    let stored = data[data_start..data_start + data_len]
+    let limit = std.num.min<u64>(scan.steps * 64, 1048576)
+    let .Ok(bytes) = try pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, stored, limit) else {
+        field_spend(doc, mut scan, limit / 64)?
+        return .None
+    }
+    field_spend(doc, mut scan, 1 + bytes.len() / 64)?
+    return .Some(bytes)
+}
+
+/// Finds the appearance of one button state. Oversized dictionaries cost more.
+priv fn kids_state(
+    data: [u8], doc: pdf.Doc, mut scan: FieldScan, states: pdf.ObjId, name: [u8],
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    if pdf.arena_get(doc.arena, states) is .Dict { len, .. } {
+        field_spend(doc, mut scan, 1 + len.to_u64() / 32)?
+    }
+    return pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), states, name)
+}
+
+/// Reports whether an integer entry has the flag with this value, a power of two.
+priv fn kids_has_flag(doc: pdf.Doc, entry: Option<FieldNode>, flag: i64) -> bool {
+    let .Some(node) = entry else { return false }
+    let .Int(bits) = pdf.arena_get(doc.arena, node.id) else { return false }
+    return bits >= 0 && (bits / flag) % 2 == 1
+}
+
 /// When a group loses widgets, each named selection and default must still
 /// belong to a retained widget. A complete group needs no reconstruction.
 priv fn check_named_choices(
@@ -315,7 +489,7 @@ priv fn check_button_choice(
         }
         let .Some(ap) = field_child(data, mut doc, mut scan, kid.id, "AP")? else { continue }
         let .Some(normal) = field_child(data, mut doc, mut scan, ap.id, "N")? else { continue }
-        if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), normal.id, name).is_some() { return }
+        if kids_state(data, doc, mut scan, normal.id, name)?.is_some() { return }
     }
     fail .Unsupported { what: "button choice without its widget" }
 }

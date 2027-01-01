@@ -15,9 +15,9 @@ enum {
     EVENT_UNDO, EVENT_REDO, EVENT_SELECT, EVENT_TARGET, EVENT_JPEG, EVENT_PNG,
     EVENT_PHOTO, EVENT_ROTATE, EVENT_CROP
 };
-enum { PATH_CHARS = 1 << 18, ID_PHOTO = 140 };
+enum { PATH_CHARS = 1 << 18, ID_PHOTO = 140, ID_TOOLS = ID_DOWN + 1 };
 
-#include "windows_menu.h" /* Needs ID_PHOTO. */
+#include "windows_menu.h"
 #include "windows_page_crop.h"
 
 static WCHAR path_buffer[PATH_CHARS];
@@ -184,6 +184,7 @@ static void request_quit(void) {
 }
 
 #include "windows_zoom.h" /* Needs EVENT_MOVE. */
+#include "windows_tools.h"
 
 /* A choice from the File popup passes the same checks again, because the state can change
    while the popup is open. */
@@ -202,6 +203,7 @@ static void run_command(int id) {
     case ID_JPEG: pick_image(EVENT_JPEG); break;
     case ID_PNG: pick_image(EVENT_PNG); break;
     case ID_PHOTO: pick_photo(); break;
+    case ID_TOOLS: tools_open(); break;
     case ID_UNDO: push_page_event(EVENT_UNDO, 0, 0); break;
     case ID_REDO: push_page_event(EVENT_REDO, 0, 0); break;
     case ID_LEFT: push_page_event(EVENT_MOVE, ui.selected, ui.selected - 1); break;

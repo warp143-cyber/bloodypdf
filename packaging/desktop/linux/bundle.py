@@ -22,7 +22,7 @@ archive = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(archive)
 
 PACKAGE = "bloodypdf-desktop"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 TARGET = "linux-x64"
 EXECUTABLE_PATH = f"usr/bin/{PACKAGE}"
 CLI_PATH = f"usr/bin/{archive.EXECUTABLES[TARGET]}"

@@ -1,0 +1,68 @@
+namespace forms
+
+/// A rejected submission has no output bytes. A successful PDF includes previous revisions.
+pub enum FillResult {
+    Rejected(Vec<Issue>),
+    Saved(Vec<u8>),
+}
+
+/// Applies a partial set of form values to a copy. Old field contents remain recoverable.
+pub fn fill(data: [u8], values: Map<str, str>) -> FillResult fails { pdf.Error } {
+    if values.len() == 0 || values.len() > 4096 { fail .LimitExceeded { what: "submitted field count" } }
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let widgets = scan_widgets(data, mut doc, pages.view_of())?
+    let issues = validate_widgets(widgets.view_of(), values)
+    if !issues.is_empty() { return .Rejected(move issues) }
+    let form = check_form_tree(data, mut doc, widgets.view_of())?
+    check_untouched_text(data, mut doc, widgets.view_of(), values)?
+    let edits = revisions.start_edits(data, doc)?
+    apply_values(data, mut doc, form, widgets.view_of(), values, mut edits)?
+    let result = revisions.finish_edits(data, mut doc, edits)?
+    verify_fill(result.view_of(), widgets.view_of(), values, pages.len())?
+    .Saved(move result)
+}
+
+/// Refuses stale text in the fields that keep their appearance. Submitted fields get a new one.
+priv fn check_untouched_text(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widgets: [Widget],
+    values: Map<str, str>,
+) fails { pdf.Error } {
+    let checks = start_appearance_checks()
+    let initial = pdf.arena_mark(doc.arena)
+    for i in 0..widgets.len() {
+        if values.lookup(widgets[i].field.name).is_none() {
+            placement_check_untouched(data, mut doc, widgets[i], mut checks)?
+            check_form_arena(doc, initial)?
+        }
+    }
+}
+
+/// Confirm the latest xref and field values before the caller can publish a copy.
+priv fn verify_fill(data: [u8], before: [Widget], values: Map<str, str>, count: u64) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    if pages.len() != count { fail .InvalidPageTree { msg: "page count changed" } }
+    let after = scan_widgets(data, mut doc, pages.view_of())?
+    if after.len() != before.len() { fail .InvalidPageTree { msg: "form widget count changed" } }
+    let checks = start_appearance_checks()
+    let initial = pdf.arena_mark(doc.arena)
+    for i in 0..before.len() {
+        if before[i].widget_num != after[i].widget_num || before[i].field.name != after[i].field.name
+            || before[i].field.page != after[i].field.page || before[i].field.kind != after[i].field.kind {
+            fail .InvalidPageTree { msg: "form widget changed" }
+        }
+        if values.lookup(before[i].field.name) is .Some(value) {
+            if validate_is_toggle(after[i]) && placement_button_value(after[i]) != "Off" {
+                let _ = placement(data, mut doc, after[i], mut checks)?
+                check_form_arena(doc, initial)?
+            }
+            let .Some(actual) = after[i].field.value else { fail .InvalidPageTree { msg: "missing field value" } }
+            if actual != value { fail .InvalidPageTree { msg: "field value mismatch" } }
+        } else if before[i].field.value != after[i].field.value {
+            fail .InvalidPageTree { msg: "unrelated field changed" }
+        }
+    }
+}

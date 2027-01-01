@@ -1,0 +1,136 @@
+namespace forms
+
+/// An empty table means plain WinAnsi. Otherwise each bit says whether the
+/// original font draws the WinAnsi glyph whose width the appearance uses.
+priv fn form_font_encoding(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    font: pdf.ObjId,
+) -> Vec<bool> fails { pdf.Error } {
+    let .Some(id) = form_font_lookup(data, mut doc, limits, font, "Encoding")? else {
+        fail .Unsupported { what: "form font without an encoding" }
+    }
+    if inherited_is_name(data, doc, id, "WinAnsiEncoding") {
+        return []
+    }
+    form_font_check_dict(doc, id)?
+    form_font_unique_keys(data, doc, id, ["Type", "BaseEncoding", "Differences"])?
+    if form_font_lookup(data, mut doc, limits, id, "Type")? is .Some(kind) {
+        if !inherited_is_name(data, doc, kind, "Encoding") {
+            fail .Unsupported { what: "form font encoding type" }
+        }
+    }
+    let base = form_font_lookup(data, mut doc, limits, id, "BaseEncoding")?
+    if base is .Some(name) {
+        if !inherited_is_name(data, doc, name, "WinAnsiEncoding") {
+            fail .Unsupported { what: "form font base encoding" }
+        }
+    }
+    // Standard Latin Type1 fonts default to StandardEncoding. Its ASCII
+    // repertoire differs at apostrophe and backtick. Require explicit names
+    // for non-ASCII characters unless the base is known to be WinAnsi.
+    let allowed: Vec<bool> = Vec.filled(256, base.is_some())
+    if !base.is_some() {
+        for code in 32..127 {
+            allowed[code] = code != 39 && code != 96
+        }
+    }
+    let .Some(diff) = form_font_lookup(data, mut doc, limits, id, "Differences")? else {
+        return allowed
+    }
+    let .Array { start, len } = pdf.arena_get(doc.arena, diff) else {
+        fail .Unsupported { what: "form font differences without an array" }
+    }
+    // At most one start and one glyph per byte. Require ordered, disjoint runs.
+    if len > 512 {
+        fail .LimitExceeded { what: "form font differences" }
+    }
+    let glyphs = form_font_glyphs()
+    let next: u64 = 0
+    let needs_name = false
+    for i in 0..len.to_u64() {
+        let item = choice_element(data, mut doc, start.to_u64() + i)?
+        form_font_check_work(doc, limits)?
+        let obj = pdf.arena_get(doc.arena, item)
+        if obj is .Int(code) {
+            if needs_name || code < 0 || code > 255 || code.to_u64() < next {
+                fail .Unsupported { what: "form font differences with invalid code" }
+            }
+            next = code.to_u64()
+            needs_name = true
+        } else {
+            if i == 0 || next > 255 || !(obj is .Name(_)) {
+                fail .Unsupported { what: "form font differences with invalid glyph" }
+            }
+            if validate_is_printable(next.to_u32()) {
+                allowed[next] = inherited_is_name(data, doc, item, glyphs[next - 32])
+            }
+            next += 1
+            needs_name = false
+        }
+    }
+    if needs_name {
+        fail .Unsupported { what: "form font differences without a glyph" }
+    }
+    return allowed
+}
+
+/// PDF readers may disagree about duplicate entries. Check the keys that
+/// determine glyph selection before trusting the first dictionary match.
+priv fn form_font_unique_keys(
+    data: [u8],
+    doc: pdf.Doc,
+    id: pdf.ObjId,
+    keys: [str],
+) fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "form font resource that is not a dictionary" }
+    }
+    let entries = doc.arena.entries()
+    for k in 0..keys.len() {
+        let key = std.bytes.of_str(keys[k])
+        let seen = false
+        for i in 0..len.to_u64() {
+            let name = entries[start.to_u64() + i].key
+            if pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), name, key) {
+                if seen {
+                    fail .Unsupported { what: "form font with duplicate entries" }
+                }
+                seen = true
+            }
+        }
+    }
+}
+
+/// Adobe glyph names for bytes accepted by validate_is_printable, starting at 32.
+priv fn form_font_glyphs() -> Vec<str> {
+    return [
+        "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quotesingle",
+        "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash",
+        "zero", "one", "two", "three", "four", "five", "six", "seven",
+        "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question",
+        "at", "A", "B", "C", "D", "E", "F", "G",
+        "H", "I", "J", "K", "L", "M", "N", "O",
+        "P", "Q", "R", "S", "T", "U", "V", "W",
+        "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
+        "grave", "a", "b", "c", "d", "e", "f", "g",
+        "h", "i", "j", "k", "l", "m", "n", "o",
+        "p", "q", "r", "s", "t", "u", "v", "w",
+        "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "space", "exclamdown", "cent", "sterling", "currency", "yen", "brokenbar", "section",
+        "dieresis", "copyright", "ordfeminine", "guillemotleft", "logicalnot", "", "registered", "macron",
+        "degree", "plusminus", "twosuperior", "threesuperior", "acute", "mu", "paragraph", "periodcentered",
+        "cedilla", "onesuperior", "ordmasculine", "guillemotright", "onequarter", "onehalf", "threequarters", "questiondown",
+        "Agrave", "Aacute", "Acircumflex", "Atilde", "Adieresis", "Aring", "AE", "Ccedilla",
+        "Egrave", "Eacute", "Ecircumflex", "Edieresis", "Igrave", "Iacute", "Icircumflex", "Idieresis",
+        "Eth", "Ntilde", "Ograve", "Oacute", "Ocircumflex", "Otilde", "Odieresis", "multiply",
+        "Oslash", "Ugrave", "Uacute", "Ucircumflex", "Udieresis", "Yacute", "Thorn", "germandbls",
+        "agrave", "aacute", "acircumflex", "atilde", "adieresis", "aring", "ae", "ccedilla",
+        "egrave", "eacute", "ecircumflex", "edieresis", "igrave", "iacute", "icircumflex", "idieresis",
+        "eth", "ntilde", "ograve", "oacute", "ocircumflex", "otilde", "odieresis", "divide",
+        "oslash", "ugrave", "uacute", "ucircumflex", "udieresis", "yacute", "thorn", "ydieresis",
+    ]
+}

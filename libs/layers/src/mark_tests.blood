@@ -221,6 +221,14 @@ test "bytes before the header are left out" {
     assert(!mark_hidden([]).marked.is_some() && mark_hidden([]).checked)
 }
 
+test "a prefixed truncated header leaves the input unmarked" {
+    for header in ["%PDF-", "%PDF-1", "%PDF-1.", "%PDF-1.7"] {
+        let data = std.bytes.of_str("12345678$header")
+        let outcome = mark_hidden(data.view_of())
+        assert(outcome.checked && !outcome.marked.is_some())
+    }
+}
+
 test "damaged files are searched for layer settings" {
     assert(mentions_layers(std.bytes.of_str("<< /OCProperties 4 0 R >>").view_of()))
     assert(mentions_layers(std.bytes.of_str("/OC#50rop#65rties").view_of()))

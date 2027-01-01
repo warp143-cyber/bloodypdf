@@ -1,8 +1,8 @@
 # Command-line interface reference
 
-F-9003 covers a standalone program that calls the [Blood library](50-library-reference.md). This guide covers [building and running the v0.3.1 CLI](10-getting-started.md#build-from-source). Syntax, fields and exit codes may still change.
+F-9003 covers a standalone program that calls the [Blood library](50-library-reference.md). This guide covers [building and running the v0.4.0 CLI](10-getting-started.md#build-from-source). Syntax, fields and exit codes may still change.
 
-See [Read and inspect PDFs](#read-and-inspect-pdfs) for `inspect`, `chapters`, `annotations` and the separate `bloodypdf-read` commands.
+See [Forms and page labels](#forms-and-page-labels) to complete an existing form and [Document security](#document-security) to protect or sign a copy. See [Read and inspect PDFs](#read-and-inspect-pdfs) for `inspect`, `chapters`, `annotations` and the separate `bloodypdf-read` commands.
 
 ## Stage 1 example
 
@@ -41,7 +41,7 @@ A list that cannot be read, such as `3-1`, `-3`, `last` or `odd`, gives reason `
 
 ### Turn and crop pages
 
-`--pages`, `--page-rotate` and `--page-crop` can come in any order before their input, each at most once. They work for PDFs and photos. A photo with its own page settings takes a sheet alone. This example turns page 2 and then keeps an area of 400 by 300 points.
+`--pages`, `--page-rotate` and `--page-crop` can come in any order before their input, each at most once. Use `--pages` only for PDFs. Both rotation and cropping work for photos. A photo with its own page settings takes a sheet alone. This example turns page 2 and then keeps an area of 400 by 300 points.
 
 ```text
 bloodypdf prepare --pages 2 --page-rotate 90 --page-crop 50,60,400,300 report.pdf --output part.pdf --json
@@ -65,7 +65,7 @@ Supported bookmarks are kept when their target page is selected. If `--pages` re
 
 Supported fields stay editable. When a parent has no name, its first named descendants count as top-level fields. When top-level field names repeat, the first keeps its name and later ones are numbered, so a second `Code` becomes `Code (2)` unless that name is already taken. In that case the command uses the next free number. Each renamed field has its own value, and filling one does not fill the other. Scripts or import tools that use the old name may need updating.
 
-The command keeps supported standard fonts, simple embedded Type 1C and TrueType fonts, and alignment from each input. Widgets for the same field on a repeated page stay linked to each other. Editing the copy leaves the original page unchanged. Check the fonts, values and behavior before relying on the result. If the inputs have more than one unnamed root field, the command refuses the merge with exit code 3, even when the children have different names. It also refuses a dotted field name that overlaps another root name, or a generated name that would exceed the 65,536-byte limit after UTF-16 encoding.
+The command keeps supported standard fonts, simple embedded Type 1C and TrueType fonts, and alignment from each input. Widgets for the same field on a repeated page stay linked to each other. Editing the copy leaves the original page unchanged. Check the fonts, values and behavior before relying on the result. The command stops with exit code 3 if leaving out a page would drop a marked button while other buttons of that field stay and none of them shows the same mark. This covers radio buttons and checkboxes, and uses the state of the buttons even if the field stores another value. A remaining button that is hidden, sits on a layer or has no separate drawings for on and off does not replace a visible mark. Marks on screen and on paper count separately. Button positions and drawings are not compared, so check the result if a form uses blank or unusual ones. Each copy of a repeated page counts on its own. A file that still lists a marked button from a page removed earlier by another tool can be refused too. A selected or default value must also still belong to a remaining button. The command also stops if an unsupported widget would discard editable fields. If the inputs have more than one unnamed root field, the command refuses the merge with exit code 3, even when the children have different names. It also refuses a dotted field name that overlaps another root name, or a generated name that would exceed the 65,536-byte limit after UTF-16 encoding.
 
 ### Attachments
 
@@ -325,6 +325,8 @@ If settings cannot be loaded, no PDF or output directory is created.
 
 ## Results and exit codes
 
+These results apply to `prepare`. See [form and security results](#form-and-security-results) for the document commands.
+
 | Exit | JSON outcome | What the caller can do |
 |---|---|---|
 | 0 | `saved` | Read the path, page count, actual bytes, requested limit and warnings. |
@@ -337,7 +339,7 @@ Only success publishes a new copy. A miss never leaves an oversized file at the 
 
 ## Photo and layout controls
 
-The default build accepts JPEG and PNG photos. A build with extra decoders also accepts still HEIC and WebP files. It applies orientation before any manual rotation or crop. Animated WebP files are refused. Missing decoders and damaged photos return `decode_failed`.
+The default build accepts JPEG and PNG photos. A build with extra decoders also accepts still HEIC and WebP files. BloodyPDF applies orientation, including JPEG and PNG EXIF orientation, before manual rotation or cropping. It preserves fractional dimensions and adds blank space if a page side would measure less than one point. Animated WebP files are refused. Missing decoders and damaged photos return `decode_failed`.
 
 Each photo can have up to 40 million pixels. The combined inputs must fit within 512 MiB both before and after converting HEIC and WebP photos to lossless PNG. Exceeding either limit returns `input_too_large`. An opaque converted photo can be compressed to meet a target. Choose `--preset lossless` to prevent a lossy retry.
 
@@ -437,6 +439,107 @@ Without `--json`, each warning is a line on standard error and the `Saved` messa
 With a sheet layout flag or `--preset lossless`, a grayscale or three-channel JPEG is copied into the PDF unchanged when only its placement changes. The copy includes embedded metadata, which can contain camera details and location. Orientation still displays correctly.
 
 A crop that keeps the whole upright image and `--grayscale` on a single-channel JPEG also allow reuse. A partial crop, a manual quarter turn, color conversion, downsampling or recompression rebuilds the photo from pixels.
+
+## Forms and page labels
+
+Use the [fictional onboarding form](../examples/onboarding/README.md) to try these commands. They use local files. Write each copy to an unused path with `--out`. Keep the arguments in the order shown and put `--json` last for machine-readable results.
+
+```text
+bloodypdf forms inspect INPUT [--check-fill] [--json]
+bloodypdf forms validate INPUT --values FILE [--json]
+bloodypdf forms fill INPUT --values FILE --out NEW.pdf [--json]
+bloodypdf forms flatten INPUT --out NEW.pdf [--json]
+bloodypdf forms label INPUT [--header TEXT] [--footer TEXT] [--numbers [--start N]] --out NEW.pdf [--json]
+```
+
+### Inspect and validate
+
+`forms inspect` (F-5014) returns one entry per field widget in page and annotation order. A widget is the control on a page. The same field can have several widgets. A document without widgets returns `{"fields":[]}`. **The report includes current answers.** Keep it private when working with personal data.
+
+Use `forms inspect INPUT --check-fill --json` before collecting answers. If a document-wide restriction prevents filling, the report includes a `fill_blocker` string alongside `fields`. When a widget type or flag prevents editing, the optional `unsupported_fields` array lists the affected field names. Omit them from the answers to leave those fields unchanged. Inspection still succeeds. An empty field list means there are no widgets to fill. Check specific answers with `forms validate`.
+
+Each entry has a one-based `page`, fully qualified `name`, field `kind`, current `value`, rectangle `bounds`, available `choices`, `read_only` and `required` flags, and `max_length`. Absent values and length limits appear as `null`. The PDF input limit is 512 MiB. Inspection accepts up to 4,096 widgets and 4,096 choices per field.
+
+Supply a UTF-8 JSON object of field names and string answers. Use a regular file of at most 1 MiB with 1 to 4,096 distinct names, each up to 4,096 bytes. Symbolic links, duplicate keys, numbers, booleans and nested values are refused. This example changes three answers in the sample.
+
+```json
+{"full_name":"Lina Tan","orientation":"Studio tour","confirmed":"Yes"}
+```
+
+| Field | Accepted answer |
+|---|---|
+| Single-line text | Printable ASCII or U+00A0 through U+00FF except U+00AD. Use an empty string to clear an optional field. |
+| Combo box or single-select list | Use the choice’s `value`, which can differ from its displayed `label`. A value shared by options with different labels is refused. |
+| Checkbox or radio group | Use an export value from `choices`. Use `Off` to clear an optional selection when the group allows it. |
+
+`forms validate` checks the supplied answers, builds the proposed PDF in memory and reopens it to verify the values. It writes no file. Success yields `{"valid":true,"errors":[]}`. Missing answers for other required fields can still leave the form incomplete. A field rule failure exits with 3 and lists at most one problem per submitted field, in input order, without repeating the answer. For example, a choice outside the sample orientation list gives this result.
+
+```json
+{"valid":false,"errors":[{"name":"orientation","code":"invalid_choice"}]}
+```
+
+Other field errors are `unknown_field`, `ambiguous_field`, `read_only`, `unsupported_field`, `required`, `too_long` and `unsupported_text`. If the PDF cannot be filled, validation exits with 3 and reports `outcome` set to `invalid_input`, a `reason` and the input `path`. This includes unsupported fonts, text that does not fit and document restrictions. Saving also requires a writable, unused destination.
+
+### Fill, flatten and label
+
+For simple text and dropdowns with supported Latin fonts, filling or flattening can stop when an existing drawing disagrees with the saved answer. For a dropdown the comparison uses the visible option label. To refresh the drawing, include the affected field explicitly in the JSON for `forms fill`. Send the export value shown by `forms inspect` for the correct option. Review the saved copy before flattening. List boxes, unusual font encodings and complex drawings still need a visual check.
+
+A form can stop saving if its widgets conflict with the field rules or if a simple answer might be hidden or clipped. This check can refuse white text on a transparent background, text smaller than four points or text too close to a field edge, even if it looks clear in your viewer. A required answer cannot contain only spaces. For checkboxes and radio buttons, BloodyPDF can refuse a selection when it cannot distinguish the selected drawing from the unselected one. For example, the check cannot verify a rotated mark or a button with a complex clipping path. It compares drawing instructions, so always check the saved marks on the page. Ask for a corrected form and check the saved copy in a viewer.
+
+If different dropdown labels share a code, the code alone cannot identify the answer. BloodyPDF checks the saved selection index and the visible label before keeping that answer. If either cannot be verified, ask for a corrected form with distinct option codes. Submitting the shared code again cannot resolve the choice. BloodyPDF refuses conflicting option lists. For shared codes it requires one line of dark text with standard font widths that fits inside the drawing. Some valid styles, including complex borders or transformed text, require a corrected form with distinct codes. It refuses adjusted spacing, unverified positioning and drawing over the label, even when the page looks correct.
+
+If a dropdown has a default or a selected index but no current answer or drawing, flattening stops. Some readers display a default that would disappear from the flattened copy. Select the intended answer explicitly, save a filled copy and flatten that copy.
+
+**These operations append revisions. Earlier answers can remain recoverable.** Never use them for redaction. Start with an unsigned PDF. Reopen every saved copy and check its appearance before sending it.
+
+- `forms fill` (F-5009) validates all supplied answers before saving an editable copy. Other answers remain unchanged. Every field needs a name, so neither this command nor `forms flatten` accepts a form with an unnamed parent field, including one that `prepare` merged. Names can have up to 4,096 bytes. Text needs a supported Helvetica, Times or Courier font with WinAnsi encoding or a compatible encoding dictionary. Each character used in the appearance must map to the expected glyph. The command refuses multiline, password, comb, rich-text, file-selection and multi-select fields. XFA, calculations, missing button appearances and requests to regenerate appearances can also prevent filling.
+- `forms flatten` (F-5010) draws the stored field appearances onto the pages and removes interactive fields from the current revision. Check that the appearances match the answers first. Signed forms, XFA, calculations, field actions, requests to regenerate appearances, hidden widgets and missing appearances for filled fields can prevent flattening. Notes and links remain annotations and can overlap the new page content.
+- `forms label` (F-5007, F-5008) centers a header or footer and places page numbers at the lower right of each visible page after rotation and cropping. Supply at least one option. `--numbers` starts at 1 unless you set `--start` to a number from 1 through 999999. Each text label must contain visible text and fit in 10-point Helvetica, with at most 1,024 printable ASCII characters. The command rejects a footer that collides with the number. Each label has a white background that can cover existing content. Check the saved pages for overlaps. The viewer’s page navigation labels stay unchanged.
+
+Before adding labels or drawing flattened answers, the CLI reads the existing page content so that clipping and scaling do not hide the new text. It refuses to save if it encounters incomplete page instructions, an unsupported page content filter such as LZW, or more than 1 GiB of decoded page content. Inline images need a supported uncompressed layout with a known size. Compressed inline images and instructions split across streams can prevent saving even when a viewer opens the PDF. Keep the editable original and check the saved pages in a viewer.
+
+## Document security
+
+[Install the provider](12-document-tools.md#install-document-tools) and set `BLOODYPDF_PYTHON` to its absolute Python executable path. Security commands accept regular local files and refuse symbolic links. Use a new path for each copy. A PDF input or result can be up to 256 MiB. The provider has a 60-second timeout.
+
+```text
+bloodypdf security protect INPUT --password-file FILE --owner-password-file FILE [--allow-print] [--allow-copy] [--clean-metadata] --out NEW.pdf [--json]
+bloodypdf security open INPUT --password-file FILE [--out NEW.pdf] [--json]
+bloodypdf security clean INPUT --out NEW.pdf [--json]
+bloodypdf security sign INPUT --p12 FILE --password-file FILE --out NEW.pdf [--json]
+```
+
+Supply each password in its own restricted file, up to 4,096 bytes. Write one nonempty UTF-8 line without a byte order mark. One final LF or CRLF is optional. PDF passwords are limited to 127 UTF-8 bytes. Keep passwords, keys and certificate bundles outside the project and separate from documents you share.
+
+### Protect and check access
+
+```sh
+bloodypdf security protect numbered.pdf --password-file reader.txt --owner-password-file owner.txt --out protected.pdf
+bloodypdf security open protected.pdf --password-file reader.txt --json
+```
+
+`security protect` (F-7001) uses AES-256, revision 6. The reader and owner passwords must differ. By default the PDF requests no printing, copying or editing. Use `--allow-print` or `--allow-copy` to permit those actions. Enforcement depends on the viewer. Keep the owner password private.
+
+`security open` (F-7002) checks the password and reports the page count. For the two-page sample, expect `{"outcome":"opened","page_count":2}`. No viewer opens. Add `--out` only if you want to save an **unencrypted copy**. That operation requires the owner password and includes `unencrypted_copy` in the JSON `warnings` array.
+
+The JSON reason `invalid_password_file` means the provider could not read a valid password from the file. Check the file format and permissions. For `duplicate_owner_password`, choose a different owner password. For `encrypted_input`, use `security open` with the owner password and `--out` to create an unencrypted copy before cleaning, protecting or signing. For `invalid_form`, check the PDF field structure before retrying. A `provider_timeout` means the operation exceeded 60 seconds and no copy was saved.
+
+### Remove metadata or sign
+
+`security clean` (F-7004) rewrites a copy without the trailer Info dictionary or catalog XMP. Protection retains those entries by default. Add `--clean-metadata` to `security protect` to remove both during protection. This is not redaction. Visible text, annotations, attachments and metadata inside images can remain.
+
+`security sign` (F-7005) needs a password-protected PKCS#12 bundle of at most 16 MiB containing the signing certificate, matching private key and any needed intermediates. It accepts RSA keys of at least 2,048 bits or elliptic curve keys of at least 256 bits. It checks certificate dates and signing usage and adds an invisible detached PAdES signature with SHA-256. It does not request a trusted timestamp, check revocation or establish recipient trust. Verify the signature independently.
+
+```sh
+bloodypdf security clean numbered.pdf --out clean.pdf
+bloodypdf security sign clean.pdf --p12 identity.p12 --password-file certificate.txt --out signed.pdf
+```
+
+Finish all edits before signing. Cleaning, protecting and signing each require an unsigned, unencrypted PDF. Changes that would invalidate a detected signature are refused, including a second signature or an unencrypted export of a signed PDF.
+
+### Form and security results
+
+A successful write reports `outcome` set to `saved`, the destination in `output` and the complete file size in `bytes`. Exit 0 means success. Exit 3 covers invalid arguments, invalid or unsupported inputs, rejected credentials and provider failures. Look for reasons such as `signature_would_be_invalidated`, `owner_password_required` or `provider_unavailable`. Exit 4 means the destination was unsafe, writing failed or the report could not be delivered. Exit 130 means cancellation. An interrupt may take time while the provider finishes. Check the destination after a late interruption or reporting failure before retrying.
 
 ## Read and inspect PDFs
 
@@ -560,7 +663,7 @@ Text turned by 90, 180 or 270 degrees is read in its own direction, and `positio
 
 #### Coordinates and regions
 
-Sizes and bounds use thousandths of a point, so 72,000 units make one inch. Bounds are `[left,top,right,bottom]`, measured from the top left of the visible page after cropping and rotation. A Letter page is 612000 wide and 792000 high.
+Sizes and bounds use thousandths of a point, so 72,000 units make one inch. Bounds are `[left,top,right,bottom]`, measured from the top left of the visible page after cropping and rotation. A Letter page is 612000 wide and 792000 high. The reader ignores a page’s `UserUnit` scale.
 
 `--region LEFT,TOP,RIGHT,BOTTOM` takes whole numbers without spaces. The word-based commands keep every whole word that overlaps the region. `chars` keeps each overlapping character. Touching an edge does not count as overlap.
 

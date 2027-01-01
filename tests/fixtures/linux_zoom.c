@@ -1284,16 +1284,22 @@ static double memory_mb(const char *name) {
     return kilobytes / 1024;
 }
 
+static int within_memory_limit(double fitted, double peak) {
+    return fitted > 0 && peak >= fitted && peak - fitted < MEMORY_LIMIT_MB;
+}
+
+static int memory_controls(void) {
+    return !within_memory_limit(0, 50) && !within_memory_limit(50, 0) && !within_memory_limit(50, 49)
+        && within_memory_limit(50, 50) && within_memory_limit(50, 149) && !within_memory_limit(50, 150);
+}
+
 static void check_memory(void) {
     start(R_MEMORY, "A3 with a comparison", A3, BPC_TARGET);
     GdkRectangle box = pane_box(0, TRUE);
     double x = box.x + box.width / 2.0, y = box.y + box.height / 2.0;
     double fitted = memory_mb("VmRSS");
-    FILE *reset = fopen("/proc/self/clear_refs", "w");
-    if (reset) {
-        fputs("5", reset); /* Starts VmHWM again from the present use. */
-        fclose(reset);
-    }
+    /* Keep the whole process peak. Resetting VmHWM here can leave it
+     * below the Fit reading when Linux updates its resident page counts. */
     for (int i = 0; i < 2; i++) {
         if (!zoom_to(400)) return;
         point_at(ui.window, x, y);
@@ -1303,8 +1309,13 @@ static void check_memory(void) {
         reload(A3, i ? BPC_TARGET : BPC_OFF); /* One wide pane as well. */
     }
     double peak = memory_mb("VmHWM");
-    printf("linux_zoom: memory: %.0f MB at Fit, at most %.0f MB at 400 percent\n", fitted, peak);
-    if (!check(fitted > 0 && peak - fitted < MEMORY_LIMIT_MB, "400 percent stays below the memory limit"))
+    if (fitted <= 0 || peak < fitted) {
+        fprintf(stderr, "  Fit %.3f MB, peak %.3f MB\n", fitted, peak);
+        check(FALSE, "missing or inconsistent VmRSS or VmHWM reading");
+        return;
+    }
+    printf("linux_zoom: memory: %.0f MB at Fit, %.0f MB peak through 400 percent\n", fitted, peak);
+    if (!check(within_memory_limit(fitted, peak), "400 percent stays below the memory limit"))
         fprintf(stderr, "  %.0f MB more than at Fit, the limit is %d MB\n", peak - fitted, MEMORY_LIMIT_MB);
 }
 
@@ -1466,6 +1477,10 @@ static void check_layout(void) {
 int main(void) {
     static const int after[] = {LETTER, SECOND, A3, TURNED, TINY, HUGE_PAGE, STRIPES};
     int total = 0, failed = 0;
+    if (!memory_controls()) {
+        fprintf(stderr, "linux_zoom: invalid memory verdict\n");
+        return 1;
+    }
     setvbuf(stdout, NULL, _IOLBF, 0);
     g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE); /* Others may handle keys later. */
     before_pdf = sample_pdf(everything, G_N_ELEMENTS(everything), 0);

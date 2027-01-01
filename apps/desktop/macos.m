@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
 #import "macos_view.m"
 #include "macos_photo_controls.inc"
 #include "macos_page_crop.inc"
@@ -48,6 +49,7 @@ static const uint64_t BPCanUndo = 1, BPCanRedo = 2, BPCanSave = 4;
 @property(nonatomic, copy) NSDictionary<NSString *, NSString *> *photoValues;
 @property(nonatomic) uint64_t pages, selected, flags;
 @property(nonatomic) BOOL syncing, quitting, droppingMouse, dragPending;
+@property(nonatomic) BOOL toolsOpen;
 @property(nonatomic) BOOL textHeld; // The key being held began in text, so its repeats stay there.
 @property(nonatomic) BPScroll scroll;
 @property(nonatomic, weak) BPButton *heldFocus; // Lost focus when it was disabled.
@@ -191,6 +193,7 @@ static const uint64_t BPCanUndo = 1, BPCanRedo = 2, BPCanSave = 4;
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(openDocumentTools:)) return !self.toolsOpen && [self canReceiveFiles];
     if (item.action == @selector(openPhotoSettings:)) return [self canReceiveFiles];
     if (item.action == @selector(zoomIn:)) return self.view.preview.canZoomIn;
     if (item.action == @selector(zoomOut:)) return self.view.preview.canZoomOut;
@@ -287,6 +290,7 @@ static const uint64_t BPCanUndo = 1, BPCanRedo = 2, BPCanSave = 4;
 
 #include "macos_photo.inc"
 #include "macos_preview.inc"
+#include "macos_tools.inc"
 
 #pragma mark Display
 
@@ -343,6 +347,7 @@ static NSMenu *BPSubmenu(NSString *title) {
         NSMenuItem *item = BPItem(file, BPCommands[cmd].title, @selector(runCommand:), @"", self);
         item.tag = cmd;
     }
+    BPItem(file, @"Document Tools…", @selector(openDocumentTools:), @"", self);
     BPItem(file, @"Photo settings…", @selector(openPhotoSettings:), @"p", self).keyEquivalentModifierMask =
         NSEventModifierFlagCommand | NSEventModifierFlagShift;
     BPItem(file, @"Close", @selector(requestQuit:), @"w", self);

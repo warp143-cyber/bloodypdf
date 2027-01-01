@@ -198,12 +198,15 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual([page], [item["page"] for item in pages])
         return pages[0]
 
-    def assert_rejected(self, args, reason=b""):
+    def assert_rejected(self, args, reason):
         result = self.run_reader(*args)
         self.assertEqual(REJECTED, result.returncode, result.stderr)
         self.assertEqual(b"", result.stdout)
         self.assertTrue(result.stderr.strip(), "a rejection must give a reason")
-        self.assertIn(reason, result.stderr)
+        if reason == b"usage":
+            self.assertIn(reason, result.stderr)
+        else:
+            self.assertEqual(reason, result.stderr.strip())
 
     def assert_bounds(self, box, actual):
         self.assertEqual(4, len(actual))
@@ -341,6 +344,21 @@ class ReaderTest(unittest.TestCase):
         hit = self.read_json("search", self.clipping, "--query", "GHOST")
         self.assertEqual(2, hit["page"])
 
+    def test_literal_double_dash_query(self):
+        text = "control --flag --limit --flag"
+        path = self.add_file("commands.pdf", build_pdf([draw_text(72, 720, text)]))
+        self.assertEqual(text, self.read_text("text", path))
+        for query in ("flag", "--flag", "--limit", "--"):
+            with self.subTest(query=query):
+                hit = self.read_json("search", path, "--query", query, "--limit", len(query))
+                start = text.index(query)
+                self.assertEqual({"page": 1, "offset": start, "excerpt": query,
+                                  "next": f"1:{start + len(query)}"}, hit)
+        for args in (["--query"], ["--query", ""], ["--query", "--limit", "5"],
+                     ["--query", "--flag", "--query", "flag"], ["--query", "--flag", "--limit", "5"]):
+            with self.subTest(args=args):
+                self.assert_rejected(["search", path, *args], b"usage")
+
     def test_search_excerpt_respects_byte_limit(self):
         query = "déjà"
         size = len(query.encode("utf-8"))
@@ -431,11 +449,11 @@ class ReaderTest(unittest.TestCase):
         }
         for name, data in inputs.items():
             with self.subTest(name=name):
-                self.assert_rejected(["text", self.add_file(name, data)])
+                self.assert_rejected(["text", self.add_file(name, data)], b"invalid_document")
         with self.subTest(name="missing"):
             self.assert_rejected(["text", self.root / "missing.pdf"], b"file_missing")
         with self.subTest(name="directory"):
-            self.assert_rejected(["text", self.root])
+            self.assert_rejected(["text", self.root], b"unreadable_file")
 
 
 if __name__ == "__main__":

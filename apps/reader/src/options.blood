@@ -64,7 +64,8 @@ pub fn options(args: [str]) -> Option<Options> {
     let i: u64 = 2
     while i < args.len() {
         if args.len() - i < 2 { return .None }
-        if args[i + 1].is_empty() || args[i + 1].starts_with("--") { return .None }
+        // A literal search can itself name a flag. Other values use their own grammars.
+        if args[i + 1].is_empty() { return .None }
         if !set_option(mut parsed, args[i], args[i + 1]) { return .None }
         i += 2
     }

@@ -1,0 +1,759 @@
+namespace forms
+
+/// Deepest nesting of arrays and dictionaries accepted in painting instructions.
+priv const TEXT_MARKS_MAX_DEPTH: u64 = 32
+
+/// Token kinds without a delimiter of their own. A word is a number or an operator.
+priv const TEXT_MARKS_END: u8 = 0
+priv const TEXT_MARKS_WORD: u8 = 'w'
+
+/// The byte that starts an escape in a literal string.
+priv const TEXT_MARKS_BACKSLASH: u8 = 92
+
+/// One token of a content stream, which covers the bytes from `start` to before `end`.
+/// Other kinds are named by their first byte, and `(` also stands for hex strings.
+@derive(Copy)
+priv struct TextMarksToken {
+    priv kind: u8,
+    priv start: u64,
+    priv end: u64,
+    /// Whether this is a string with a byte that is not blank.
+    priv marks: bool,
+}
+
+/// Tells whether painting instructions show a string that is not blank.
+/// The string must be the last operand of `Tj`, `'` or `"`, or be directly inside the
+/// array operand of `TJ`. Text in comments and property lists does not count.
+/// A named XObject painted with `Do` counts as well, because it may hold the text.
+/// It is not opened here, so a blank form or an image also passes.
+/// The scan stops at the first match. Malformed syntax before it returns false.
+/// Fonts, colors, clipping, positions and the text rendering mode are ignored, so
+/// matching text can still be invisible.
+priv fn appearance_shows_text(content: [u8]) -> bool {
+    let open: Vec<u8> = []
+    // Kind of the latest complete operand, and whether it holds text to show.
+    let operand = TEXT_MARKS_END
+    let marks = false
+    let in_image = false
+    let i: u64 = 0
+    while (i < content.len()) {
+        let .Some(token) = text_marks_token(content, i) else { return false }
+        i = token.end
+        if token.kind == '[' || token.kind == '<' {
+            if open.len() == TEXT_MARKS_MAX_DEPTH {
+                return false
+            }
+            if open.is_empty() {
+                marks = false
+            }
+            open.push(token.kind)
+        } else if token.kind == ']' || token.kind == '>' {
+            let opener: u8 = if token.kind == ']' { '[' } else { '<' }
+            if (open.pop() ?? TEXT_MARKS_END) != opener {
+                return false
+            }
+            if open.is_empty() {
+                operand = opener
+            }
+        } else if !open.is_empty() {
+            if token.marks && open.len() == 1 && open[0] == '[' {
+                marks = true
+            }
+        } else if token.kind == TEXT_MARKS_WORD {
+            let word = content[token.start..token.end]
+            if text_marks_paints(word, operand, marks) {
+                return true
+            }
+            if text_marks_is_word(word, "BI") {
+                in_image = true
+            } else if in_image && text_marks_is_word(word, "ID") {
+                let .Some(end) = text_marks_image_end(content, i) else { return false }
+                i = end
+                in_image = false
+            }
+            operand = TEXT_MARKS_END
+            marks = false
+        } else {
+            operand = token.kind
+            marks = token.marks
+        }
+    }
+    return false
+}
+
+/// Tells whether a word is an operator that shows its latest operand.
+priv fn text_marks_paints(word: [u8], operand: u8, marks: bool) -> bool {
+    if operand == '/' {
+        return text_marks_is_word(word, "Do")
+    }
+    if !marks {
+        return false
+    }
+    if operand == '[' {
+        return text_marks_is_word(word, "TJ")
+    }
+    return operand == '('
+        && (text_marks_is_word(word, "Tj") || text_marks_is_word(word, "'") || text_marks_is_word(word, "\""))
+}
+
+/// Most distinct fonts accepted when the shown text is read for a comparison.
+priv const TEXT_MARKS_MAX_FONTS: u64 = 8
+
+/// Character codes that painting instructions show, and all fonts that they select.
+/// Code 32 is a shown space. Code 0 is a move that may or may not look like a space.
+/// Neither occurs at the start, at the end or twice in a row.
+priv struct ShownText {
+    /// Whether the codes are exactly what one plain `Tj` shows, or nothing is shown.
+    /// False when blanks were merged or dropped, and for any operator that is not known
+    /// to keep the look of the text. Only then can the codes identify a label.
+    priv simple: bool,
+    priv codes: Vec<u8>,
+    priv fonts: Vec<str>,
+}
+
+/// Reads all text that the instructions show, in painting order.
+/// Returns `None` for malformed syntax, for text without a font and for any painted
+/// XObject, because those may show something else.
+priv fn appearance_read_text(content: [u8]) -> Option<ShownText> {
+    let codes: Vec<u8> = []
+    let fonts: Vec<str> = []
+    let open: Vec<u8> = []
+    let absent = TextMarksToken { kind: TEXT_MARKS_END, start: 0, end: 0, marks: false }
+    // An array operand is represented by its opening bracket.
+    let operand = absent
+    let name = absent
+    let simple = true
+    let has_shown = false
+    let in_image = false
+    let i: u64 = 0
+    while (i < content.len()) {
+        let .Some(token) = text_marks_token(content, i) else { return .None }
+        i = token.end
+        if token.kind == '[' || token.kind == '<' {
+            if open.len() == TEXT_MARKS_MAX_DEPTH {
+                return .None
+            }
+            if open.is_empty() {
+                operand = token
+            }
+            open.push(token.kind)
+        } else if token.kind == ']' || token.kind == '>' {
+            let opener: u8 = if token.kind == ']' { '[' } else { '<' }
+            if (open.pop() ?? TEXT_MARKS_END) != opener {
+                return .None
+            }
+        } else if !open.is_empty() {
+            continue
+        } else if token.kind == TEXT_MARKS_WORD {
+            let word = content[token.start..token.end]
+            if text_marks_is_word(word, "Do") {
+                return .None
+            }
+            if simple && !text_marks_is_plain(word) {
+                simple = false
+            }
+            if text_marks_is_word(word, "Tf") {
+                if !text_marks_add_font(content, name, mut fonts) {
+                    return .None
+                }
+            }
+            if text_marks_moves(word) {
+                text_marks_add_gap(false, mut codes)
+            }
+            let count = text_marks_add_shown(content, word, operand, mut codes)
+            if text_marks_is_word(word, "Tj") {
+                // The first string starts with no codes, so a lower length means that
+                // blanks were merged or dropped. A blank at the end is trimmed later.
+                if has_shown || operand.kind != '(' || codes.len() != count {
+                    simple = false
+                } else if !codes.is_empty() && text_marks_is_blank(codes[codes.len() - 1]) {
+                    simple = false
+                }
+                has_shown = true
+            }
+            if text_marks_is_word(word, "BI") {
+                in_image = true
+            } else if in_image && text_marks_is_word(word, "ID") {
+                let .Some(end) = text_marks_image_end(content, i) else { return .None }
+                i = end
+                in_image = false
+            }
+            operand = absent
+        } else {
+            operand = token
+            if token.kind == '/' {
+                name = token
+            }
+        }
+    }
+    text_marks_trim(mut codes)
+    if !open.is_empty() || (fonts.is_empty() && !codes.is_empty()) {
+        return .None
+    }
+    return .Some(ShownText { codes: codes, fonts: fonts, simple: simple })
+}
+
+/// Records the font selected by `Tf`. Returns false when it cannot be recorded.
+priv fn text_marks_add_font(content: [u8], name: TextMarksToken, mut fonts: Vec<str>) -> bool {
+    if name.kind != '/' {
+        return false
+    }
+    let font = std.text.from_utf8_slice(content[name.start + 1..name.end]) ?? ""
+    for i in 0..fonts.len() {
+        if fonts[i] == font {
+            return true
+        }
+    }
+    if font.is_empty() || fonts.len() == TEXT_MARKS_MAX_FONTS {
+        return false
+    }
+    fonts.push(font)
+    return true
+}
+
+/// Tells whether an operator can move the text position.
+priv fn text_marks_moves(word: [u8]) -> bool {
+    return text_marks_is_word(word, "Td") || text_marks_is_word(word, "TD") || text_marks_is_word(word, "Tm")
+        || text_marks_is_word(word, "T*") || text_marks_is_word(word, "BT")
+        || text_marks_is_word(word, "'") || text_marks_is_word(word, "\"")
+}
+
+/// Tells whether a word is a number or an operator that keeps a label readable as it is.
+/// All other operators count as unknown. These include text spacing, scaling, rise and
+/// rendering mode, `TJ`, quote operators, `gs`, images, shadings, patterns and `BDC`,
+/// which can make text optional.
+priv fn text_marks_is_plain(word: [u8]) -> bool {
+    if text_marks_is_number(word) {
+        return true
+    }
+    // Text, graphics state and marked content without properties.
+    if text_marks_is_word(word, "BT") || text_marks_is_word(word, "ET") || text_marks_is_word(word, "Tf")
+        || text_marks_is_word(word, "Td") || text_marks_is_word(word, "TD") || text_marks_is_word(word, "Tm")
+        || text_marks_is_word(word, "TL") || text_marks_is_word(word, "T*") || text_marks_is_word(word, "Tj")
+        || text_marks_is_word(word, "q") || text_marks_is_word(word, "Q") || text_marks_is_word(word, "cm")
+        || text_marks_is_word(word, "BMC") || text_marks_is_word(word, "EMC") {
+        return true
+    }
+    // Plain colors and line styles.
+    if text_marks_is_word(word, "g") || text_marks_is_word(word, "G") || text_marks_is_word(word, "rg")
+        || text_marks_is_word(word, "RG") || text_marks_is_word(word, "k") || text_marks_is_word(word, "K")
+        || text_marks_is_word(word, "w") || text_marks_is_word(word, "J") || text_marks_is_word(word, "j")
+        || text_marks_is_word(word, "M") || text_marks_is_word(word, "d") || text_marks_is_word(word, "i") {
+        return true
+    }
+    // Borders are common, but a clipping path can hide part of the label.
+    return text_marks_is_word(word, "re") || text_marks_is_word(word, "m") || text_marks_is_word(word, "l")
+        || text_marks_is_word(word, "c") || text_marks_is_word(word, "v") || text_marks_is_word(word, "y")
+        || text_marks_is_word(word, "h")
+        || text_marks_is_word(word, "n") || text_marks_is_word(word, "S") || text_marks_is_word(word, "s")
+        || text_marks_is_word(word, "f") || text_marks_is_word(word, "F") || text_marks_is_word(word, "f*")
+        || text_marks_is_word(word, "B") || text_marks_is_word(word, "B*") || text_marks_is_word(word, "b")
+        || text_marks_is_word(word, "b*")
+}
+
+/// Tells whether a word has only characters of numbers. No operator does.
+priv fn text_marks_is_number(word: [u8]) -> bool {
+    for i in 0..word.len() {
+        let byte = word[i]
+        if (byte < '0' || byte > '9') && byte != '-' && byte != '+' && byte != '.' {
+            return false
+        }
+    }
+    return true
+}
+
+/// Adds the codes of the operand when the word is an operator that shows it.
+/// Returns how many codes a single string has before blanks are merged, and otherwise zero.
+priv fn text_marks_add_shown(content: [u8], word: [u8], operand: TextMarksToken, mut codes: Vec<u8>) -> u64 {
+    if operand.kind == '[' && text_marks_is_word(word, "TJ") {
+        text_marks_add_array(content, operand.end, mut codes)
+    } else if operand.kind == '('
+        && (text_marks_is_word(word, "Tj") || text_marks_is_word(word, "'") || text_marks_is_word(word, "\"")) {
+        return text_marks_add_string(content[operand.start..operand.end], mut codes)
+    }
+    return 0
+}
+
+/// Adds the strings of a `TJ` array. Its numbers move the text position.
+priv fn text_marks_add_array(content: [u8], from: u64, mut codes: Vec<u8>) {
+    let i = from
+    while (i < content.len()) {
+        let .Some(token) = text_marks_token(content, i) else { return }
+        i = token.end
+        if token.kind == ']' {
+            return
+        }
+        if token.kind == '(' {
+            let _ = text_marks_add_string(content[token.start..token.end], mut codes)
+        } else if token.kind == TEXT_MARKS_WORD && content[token.start] == '-' {
+            // Only a negative nonzero adjustment advances horizontal text.
+            for j in token.start + 1..token.end {
+                if content[j] >= '1' && content[j] <= '9' {
+                    text_marks_add_gap(false, mut codes)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Adds the codes of a complete string token, which includes its delimiters.
+/// Returns how many codes the string has, including blanks that are merged or dropped.
+priv fn text_marks_add_string(string: [u8], mut codes: Vec<u8>) -> u64 {
+    if string[0] == '<' {
+        return text_marks_add_hex(string, mut codes)
+    }
+    return text_marks_add_literal(string, mut codes)
+}
+
+priv fn text_marks_add_hex(string: [u8], mut codes: Vec<u8>) -> u64 {
+    let count: u64 = 0
+    let code: u64 = 0
+    let half = false
+    for i in 1..string.len() - 1 {
+        let .Some(digit) = text_marks_hex_digit(string[i]) else { continue }
+        if half {
+            text_marks_add_code((code * 16 + digit).to_u8(), mut codes)
+            count += 1
+            half = false
+        } else {
+            code = digit
+            half = true
+        }
+    }
+    // A missing last digit counts as zero.
+    if half {
+        text_marks_add_code((code * 16).to_u8(), mut codes)
+        count += 1
+    }
+    return count
+}
+
+priv fn text_marks_add_literal(string: [u8], mut codes: Vec<u8>) -> u64 {
+    let count: u64 = 0
+    let end = string.len() - 1
+    let i: u64 = 1
+    while (i < end) {
+        let byte = string[i]
+        i += 1
+        if byte != TEXT_MARKS_BACKSLASH {
+            text_marks_add_code(byte, mut codes)
+            count += 1
+            continue
+        }
+        // The closing parenthesis is not escaped, so another byte follows.
+        if text_marks_is_octal(string[i]) {
+            let code: u64 = 0
+            let limit = i + 3
+            while (i < limit && i < end && text_marks_is_octal(string[i])) {
+                code = code * 8 + (string[i] - '0').to_u64()
+                i += 1
+            }
+            text_marks_add_code((code % 256).to_u8(), mut codes)
+            count += 1
+            continue
+        }
+        let escaped = string[i]
+        i += 1
+        if escaped == 10 || escaped == 13 {
+            // A line continuation shows nothing. It may end with two bytes.
+            if escaped == 13 && string[i] == 10 {
+                i += 1
+            }
+        } else if escaped >= 'a' && text_marks_is_blank_escape(escaped) {
+            text_marks_add_gap(false, mut codes)
+            count += 1
+        } else {
+            text_marks_add_code(escaped, mut codes)
+            count += 1
+        }
+    }
+    return count
+}
+
+priv fn text_marks_add_code(code: u8, mut codes: Vec<u8>) {
+    if text_marks_is_blank(code) {
+        text_marks_add_gap(code == 32, mut codes)
+    } else {
+        codes.push(code)
+    }
+}
+
+/// Adds a shown space or a move, and merges it with a gap that is already there.
+priv fn text_marks_add_gap(is_space: bool, mut codes: Vec<u8>) {
+    if codes.is_empty() {
+        return
+    }
+    let gap: u8 = if is_space { 32 } else { 0 }
+    let last = codes[codes.len() - 1]
+    if !text_marks_is_blank(last) {
+        codes.push(gap)
+    } else if is_space && last == 0 {
+        let _ = codes.pop() ?? 0
+        codes.push(gap)
+    }
+}
+
+/// Removes the gap at the end. There is never more than one.
+priv fn text_marks_trim(mut codes: Vec<u8>) {
+    if !codes.is_empty() && text_marks_is_blank(codes[codes.len() - 1]) {
+        let _ = codes.pop() ?? 0
+    }
+}
+
+/// Compares shown codes with a value whose only gaps are spaces.
+/// A move matches with or without a space. Everything else must be equal.
+priv fn text_marks_match(shown: [u8], value: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while (i < shown.len() && j < value.len()) {
+        if shown[i] == value[j] {
+            i += 1
+            j += 1
+        } else if shown[i] == 0 {
+            i += 1
+            if value[j] == 32 {
+                j += 1
+            }
+        } else {
+            return false
+        }
+    }
+    return i == shown.len() && j == value.len()
+}
+
+priv fn text_marks_is_word(word: [u8], expected: str) -> bool {
+    if word.len() != expected.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        if word[i] != expected.byte(i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Reads the next token after white space and comments.
+/// Returns `None` for a malformed string or a stray delimiter.
+priv fn text_marks_token(content: [u8], from: u64) -> Option<TextMarksToken> {
+    let start = text_marks_skip(content, from)
+    if start == content.len() {
+        return .Some(TextMarksToken { kind: TEXT_MARKS_END, start: start, end: start, marks: false })
+    }
+    let byte = content[start]
+    if byte == '(' {
+        return text_marks_literal(content, start)
+    }
+    if byte == '[' || byte == ']' {
+        return .Some(TextMarksToken { kind: byte, start: start, end: start + 1, marks: false })
+    }
+    if byte == '<' || byte == '>' {
+        if start + 1 < content.len() && content[start + 1] == byte {
+            return .Some(TextMarksToken { kind: byte, start: start, end: start + 2, marks: false })
+        }
+        if byte == '<' {
+            return text_marks_hex(content, start)
+        }
+        return .None
+    }
+    if byte != '/' && !text_marks_is_regular(byte) {
+        return .None
+    }
+    let end = start + 1
+    while (end < content.len() && text_marks_is_regular(content[end])) {
+        end += 1
+    }
+    let kind = if byte == '/' { byte } else { TEXT_MARKS_WORD }
+    return .Some(TextMarksToken { kind: kind, start: start, end: end, marks: false })
+}
+
+/// Skips white space and comments, which end with their line.
+priv fn text_marks_skip(content: [u8], from: u64) -> u64 {
+    let i = from
+    let in_comment = false
+    while (i < content.len()) {
+        let byte = content[i]
+        if in_comment {
+            in_comment = byte != 10 && byte != 13
+        } else if byte == '%' {
+            in_comment = true
+        } else if !text_marks_is_space(byte) {
+            return i
+        }
+        i += 1
+    }
+    return i
+}
+
+/// Reads a literal string. Returns `None` when it does not end.
+priv fn text_marks_literal(content: [u8], start: u64) -> Option<TextMarksToken> {
+    let marks = false
+    let depth: u64 = 1
+    let i = start + 1
+    while (i < content.len()) {
+        let byte = content[i]
+        i += 1
+        if byte == TEXT_MARKS_BACKSLASH {
+            if i == content.len() {
+                return .None
+            }
+            if text_marks_is_octal(content[i]) {
+                let code: u64 = 0
+                let limit = i + 3
+                while (i < limit && i < content.len() && text_marks_is_octal(content[i])) {
+                    code = code * 8 + (content[i] - '0').to_u64()
+                    i += 1
+                }
+                // PDF ignores the overflow of a three digit code.
+                if !text_marks_is_blank((code % 256).to_u8()) {
+                    marks = true
+                }
+            } else {
+                if !text_marks_is_blank_escape(content[i]) {
+                    marks = true
+                }
+                i += 1
+            }
+            continue
+        }
+        if byte == ')' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(TextMarksToken { kind: '(', start: start, end: i, marks: marks })
+            }
+        } else if byte == '(' {
+            depth += 1
+        }
+        // Nested parentheses are part of the text.
+        if !text_marks_is_blank(byte) {
+            marks = true
+        }
+    }
+    return .None
+}
+
+/// Reads a hex string. Returns `None` when it does not end or has another character.
+priv fn text_marks_hex(content: [u8], start: u64) -> Option<TextMarksToken> {
+    let marks = false
+    let code: u64 = 0
+    let half = false
+    let i = start + 1
+    while (i < content.len()) {
+        let byte = content[i]
+        i += 1
+        if byte == '>' {
+            // A missing last digit counts as zero.
+            if half && !text_marks_is_blank((code * 16).to_u8()) {
+                marks = true
+            }
+            return .Some(TextMarksToken { kind: '(', start: start, end: i, marks: marks })
+        }
+        if text_marks_is_space(byte) {
+            continue
+        }
+        let .Some(digit) = text_marks_hex_digit(byte) else { return .None }
+        if half {
+            if !text_marks_is_blank((code * 16 + digit).to_u8()) {
+                marks = true
+            }
+            half = false
+        } else {
+            code = digit
+            half = true
+        }
+    }
+    return .None
+}
+
+priv fn text_marks_hex_digit(byte: u8) -> Option<u64> {
+    if byte >= '0' && byte <= '9' {
+        return .Some((byte - '0').to_u64())
+    }
+    if byte >= 'A' && byte <= 'F' {
+        return .Some((byte - 'A').to_u64() + 10)
+    }
+    if byte >= 'a' && byte <= 'f' {
+        return .Some((byte - 'a').to_u64() + 10)
+    }
+    return .None
+}
+
+/// Finds the end of inline image data, which may contain any bytes.
+/// `from` is the position after the `ID` operator. Data that itself contains a
+/// separate `EI` ends early.
+priv fn text_marks_image_end(content: [u8], from: u64) -> Option<u64> {
+    let i = from + 1
+    while (i + 1 < content.len()) {
+        if content[i] == 'E' && content[i + 1] == 'I' && text_marks_is_space(content[i - 1]) {
+            if i + 2 == content.len() || !text_marks_is_regular(content[i + 2]) {
+                return .Some(i + 2)
+            }
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn text_marks_is_space(byte: u8) -> bool {
+    return byte == 0 || byte == 9 || byte == 10 || byte == 12 || byte == 13 || byte == 32
+}
+
+/// Tells whether a byte can continue a name, a number or an operator.
+priv fn text_marks_is_regular(byte: u8) -> bool {
+    if text_marks_is_space(byte) || byte == '(' || byte == ')' || byte == '<' || byte == '>' {
+        return false
+    }
+    return byte != '[' && byte != ']' && byte != '{' && byte != '}' && byte != '/' && byte != '%'
+}
+
+/// Tells whether a character code normally shows nothing.
+/// Other control codes count as text because embedded fonts often assign them glyphs.
+priv fn text_marks_is_blank(byte: u8) -> bool {
+    return byte == 0 || byte == 32 || (byte >= 8 && byte <= 13)
+}
+
+/// Tells whether the byte after a backslash gives a blank character or a line continuation.
+priv fn text_marks_is_blank_escape(byte: u8) -> bool {
+    return byte == 'n' || byte == 'r' || byte == 't' || byte == 'b' || byte == 'f' || text_marks_is_blank(byte)
+}
+
+priv fn text_marks_is_octal(byte: u8) -> bool {
+    return byte >= '0' && byte <= '7'
+}
+
+priv fn text_marks_test(content: str) -> bool {
+    return appearance_shows_text(std.bytes.of_str(content).view_of())
+}
+
+/// Tells whether instructions that start by selecting a font show exactly this value.
+priv fn text_marks_test_match(show: str, value: str) -> bool {
+    let content = std.bytes.of_str("BT /F0 9 Tf $show ET")
+    let .Some(shown) = appearance_read_text(content.view_of()) else { return false }
+    return text_marks_match(shown.codes.view_of(), std.bytes.of_str(value).view_of())
+}
+
+priv fn text_marks_test_unreadable(content: str) -> bool {
+    return appearance_read_text(std.bytes.of_str(content).view_of()).is_none()
+}
+
+test "shown text is read from every string form" {
+    assert(text_marks_test_match("(Bob Tan) Tj", "Bob Tan"))
+    assert(text_marks_test_match("<426F622054616E> Tj", "Bob Tan"))
+    assert(text_marks_test_match("<42 6f 62 2> Tj <54616E> Tj", "Bob Tan"))
+    assert(text_marks_test_match("[(Bo) 20 <62> -250 (Tan)] TJ", "Bob Tan"))
+    assert(text_marks_test_match("(Bob) Tj 0 -9 Td (Tan) Tj", "Bob Tan"))
+    assert(text_marks_test_match("(Bob) Tj (Tan) '", "Bob Tan"))
+    assert(text_marks_test_match("( ) Tj (Bob  Tan ) Tj", "Bob Tan"))
+    assert(text_marks_test_match(r"(\102ob\040T\141n) Tj", "Bob Tan"))
+    assert(text_marks_test_match(r"(a\(b\)\\(c)) Tj", r"a(b)\(c)"))
+    assert(text_marks_test_match("(Bob \\\r\nTan) Tj", "Bob Tan"))
+    assert(text_marks_test_match("(Bob Tan) Tj % (Alice) Tj\n", "Bob Tan"))
+}
+
+test "shown text must equal the whole value" {
+    assert(!text_marks_test_match("[(Bob) 0 (Tan)] TJ", "Bob Tan"))
+    assert(!text_marks_test_match("[(Bob) 20 (Tan)] TJ", "Bob Tan"))
+    assert(text_marks_test_match("[(Bob) 0 (Tan)] TJ", "BobTan"))
+    assert(!text_marks_test_match("(Alice Young) Tj", "Bob Tan"))
+    assert(!text_marks_test_match("<416C69636520596F756E67> Tj", "Bob Tan"))
+    assert(!text_marks_test_match("(Bob) Tj", "Bob Tan"))
+    assert(!text_marks_test_match("(Bob Tan) Tj (ner) Tj", "Bob Tan"))
+    assert(!text_marks_test_match("(BobTan) Tj", "Bob Tan"))
+    assert(!text_marks_test_match("(Bob) Tj (Tan) Tj", "Bob Tan"))
+    assert(!text_marks_test_match("(Bob Tan) Tj", "BobTan"))
+    assert(!text_marks_test_match("(bob tan) Tj", "Bob Tan"))
+}
+
+test "shown text is unknown without a font or with nested drawing" {
+    assert(text_marks_test_unreadable("BT (a) Tj ET"))
+    assert(text_marks_test_unreadable("BT 9 Tf (a) Tj ET"))
+    assert(text_marks_test_unreadable("BT /F0 9 Tf (a) Tj ET /Fm0 Do"))
+    assert(text_marks_test_unreadable("BT /F0 9 Tf (a) Tj (b"))
+    assert(!text_marks_test_unreadable("BT /F0 9 Tf (a) Tj ET"))
+    assert(!text_marks_test_unreadable(""))
+}
+
+test "text marks accept every text operator" {
+    assert(text_marks_test("BT /F0 9 Tf (a) Tj ET"))
+    assert(text_marks_test("BT <41> Tj ET"))
+    assert(text_marks_test("BT [( ) -20 <41>] TJ ET"))
+    assert(text_marks_test("BT (a) ' ET"))
+    assert(text_marks_test("BT 1 2 (a) \" ET"))
+    assert(text_marks_test("BT(a)Tj ET"))
+    assert(text_marks_test("BT () Tj (a) Tj ET"))
+}
+
+test "text marks refuse blank strings" {
+    assert(!text_marks_test(""))
+    assert(!text_marks_test("BT () Tj <> Tj ( ) Tj <20> Tj <2> Tj <00 20> Tj ET"))
+    assert(!text_marks_test("BT [( ) -20 <20>] TJ [] TJ ( ) ' 1 2 ( ) \" ET"))
+    assert(!text_marks_test(r"BT (\040\n\t) Tj ET"))
+    assert(!text_marks_test("BT (\\\n) Tj ET"))
+}
+
+test "text marks refuse strings that are not shown" {
+    assert(!text_marks_test("(a)"))
+    assert(!text_marks_test("% (a) Tj\n0 g"))
+    assert(!text_marks_test("(a) % Tj\r0 g"))
+    assert(!text_marks_test("/Span << /ActualText (abc) >> BDC BT ( ) Tj ET EMC"))
+    assert(!text_marks_test("/Span << /X [(abc)] >> BDC EMC"))
+    assert(!text_marks_test("(a) 0 g Tj"))
+    assert(!text_marks_test("(a) 5 Tj"))
+    assert(!text_marks_test("(a) TJ"))
+    assert(!text_marks_test("[(a)] Tj"))
+    assert(!text_marks_test("[[(a)]] TJ"))
+    assert(!text_marks_test("[<< /X (a) >>] TJ"))
+    assert(!text_marks_test("(a) Tjx"))
+    assert(!text_marks_test("(a) /Tj gs"))
+}
+
+test "text marks read escapes and nested parentheses" {
+    assert(text_marks_test(r"(\101) Tj"))
+    assert(text_marks_test(r"(\)) Tj"))
+    assert(text_marks_test(r"(\\) Tj"))
+    assert(text_marks_test("(()) Tj"))
+    assert(text_marks_test("(% a) Tj"))
+    assert(!text_marks_test("((a) Tj) 0 g"))
+    assert(!text_marks_test(r"(a\) Tj"))
+}
+
+test "text marks skip comments between tokens" {
+    assert(text_marks_test("(a) % shown (\nTj"))
+    assert(text_marks_test("[(a) % ]\r] TJ"))
+}
+
+test "text marks refuse malformed syntax" {
+    assert(!text_marks_test("(a Tj"))
+    assert(!text_marks_test("(a\\"))
+    assert(!text_marks_test("<41 Tj"))
+    assert(!text_marks_test("<4x> Tj"))
+    assert(!text_marks_test("<4x> Tj (a) Tj"))
+    assert(!text_marks_test(") (a) Tj"))
+    assert(!text_marks_test("> (a) Tj"))
+    assert(!text_marks_test("] (a) Tj"))
+    assert(!text_marks_test("[(a) TJ"))
+    assert(!text_marks_test("<< [ >> (a) ] TJ"))
+}
+
+test "text marks bound the nesting" {
+    let deepest = choice_repeat("[", TEXT_MARKS_MAX_DEPTH)
+    deepest.push(choice_repeat("]", TEXT_MARKS_MAX_DEPTH))
+    assert(text_marks_test("${deepest} (a) Tj"))
+    assert(!text_marks_test("[${deepest}] (a) Tj"))
+}
+
+test "text marks accept nested XObjects as possible text" {
+    assert(text_marks_test("q /Fm0 Do Q"))
+    assert(text_marks_test("/Fm0 Do"))
+    assert(!text_marks_test("Do"))
+    assert(!text_marks_test("(Fm0) Do"))
+    assert(!text_marks_test("/Done gs /Do gs"))
+    assert(!text_marks_test("% /Fm0 Do"))
+}
+
+test "text marks skip inline image data" {
+    assert(!text_marks_test("BI /W 1 /H 1 ID (a) Tj\nEI Q"))
+    assert(text_marks_test("BI /W 1 /H 1 ID )<(\nEI (a) Tj"))
+    assert(!text_marks_test("BI /W 1 /H 1 ID x (a) Tj"))
+}

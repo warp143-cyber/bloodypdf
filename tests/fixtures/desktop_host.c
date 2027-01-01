@@ -19,6 +19,7 @@
  * A malformed script or a misuse of the interface ends the process with code 70.
  */
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -135,7 +136,9 @@ static uint64_t read_position(char **cursor)
 
     require(*cursor != NULL, "missing position");
     require(**cursor >= '0' && **cursor <= '9', "invalid position");
+    errno = 0;
     value = strtoull(*cursor, &end, 10);
+    require(errno != ERANGE, "invalid position");
     require(*end == '\0' || *end == '\t', "invalid position");
     *cursor = *end == '\t' ? end + 1 : NULL;
     return value;
@@ -178,6 +181,7 @@ int32_t bp_ui_next(void)
     if (rest != NULL) {
         *rest++ = '\0';
     }
+    require(!cancel_countdown || strcmp(line, "save") == 0, "missing save after a cancel line");
     action = find_action(line);
     require(action != NULL, "unknown action");
     if (strcmp(line, "add-more") == 0 || strcmp(line, "save-target") == 0) arguments[1] = 1;

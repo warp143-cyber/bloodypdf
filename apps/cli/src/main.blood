@@ -1,17 +1,11 @@
 namespace cli
 
-priv fn line(text: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? std.sys.Stdio.eprintln("Could not write stdout")
+priv fn reply(json: bool, value: str, message: str, status: u8) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if json { return send_line(value, false, status) }
+    send_line(message, status != 0, status)
 }
 
-priv fn reply(json: bool, value: str, message: str, status: u8) -> u8 needs { std.sys.Stdio } {
-    if json { line(value) }
-    else if status == 0 { line(message) }
-    else { std.sys.Stdio.eprintln(message) }
-    status
-}
-
-priv fn bad(json: bool, reason: str, path: str) -> u8 needs { std.sys.Stdio } {
+priv fn bad(json: bool, reason: str, path: str) -> u8 needs { std.sys.Stdio, output.Publication } {
     reply(json, error_json("invalid_input", reason, path), "$reason $path", 3)
 }
 
@@ -60,7 +54,7 @@ priv fn publish_saved(opts: Options, count: u64, size: u64, warnings: [str]) -> 
 }
 
 /// Borrow a standard descriptor without closing it. Pipes have no file destination.
-priv fn redirected_file(number: i32) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+priv fn redirected_file(number: i32) -> Option<std.sys.FileId> needs { std.os.Libc, std.sys.Fs } {
     let fd = std.os.from_raw(number)
     let info = try std.sys.Fs.stat_fd(fd)
     let _ = std.os.into_raw(move fd)
@@ -70,8 +64,12 @@ priv fn redirected_file(number: i32) -> Option<std.sys.FileId> needs { std.sys.F
     .None
 }
 
-priv fn input_identity(name: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+priv fn input_identity(name: str) -> Option<std.sys.FileId> needs { std.os.Libc, std.sys.Fs } {
     if name == "-" { return redirected_file(0) }
+    file_identity(name)
+}
+
+priv fn file_identity(name: str) -> Option<std.sys.FileId> needs { std.os.Libc, std.sys.Fs } {
     // Fs.stat is lstat. Compare the target we actually read, even for a symlink.
     let fd = std.sys.Fs.open(name, .ReadNonBlock) ?? return .None
     defer std.sys.close_quiet(move fd)
@@ -81,7 +79,7 @@ priv fn input_identity(name: str) -> Option<std.sys.FileId> needs { std.sys.Fs }
 
 /// Check every declared input before the first diagnostic, even if an earlier file is missing.
 /// When the report itself would modify the source there is no safe channel for the error.
-priv fn unsafe_report(opts: Options) -> bool needs { std.sys.Fs } {
+priv fn unsafe_report(opts: Options) -> bool needs { std.os.Libc, std.sys.Fs } {
     let err = redirected_file(2)
     let out: Option<std.sys.FileId> = if to_stdout(opts) { .None } else { redirected_file(1) }
     if err.is_none() && out.is_none() { return false }
@@ -96,7 +94,7 @@ priv fn unsafe_report(opts: Options) -> bool needs { std.sys.Fs } {
 
 /// Without parsed options we cannot tell every operand from a proposed input.
 /// Suppress a usage report if it would write to any of those files.
-priv fn unsafe_usage(args: [str], stderr: bool) -> bool needs { std.sys.Fs } {
+priv fn unsafe_usage(args: [str], stderr: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     if args.is_empty() || (args[0] != "prepare" && args[0] != "batch") { return false }
     let .Some(dest) = redirected_file(if stderr { 2 } else { 1 }) else { return false }
     for i in 1..args.len() {
@@ -107,7 +105,7 @@ priv fn unsafe_usage(args: [str], stderr: bool) -> bool needs { std.sys.Fs } {
 }
 
 priv fn execute(opts: Options) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder } {
     if opts.before.is_none() && unsafe_report(opts) { return 4 }
     if to_stdout(opts) && std.sys.Stdio.is_tty(1) { return refuse_terminal(opts) }
     let sources: Vec<bloodypdf.Source> = Vec.new()
@@ -169,7 +167,7 @@ priv fn execute(opts: Options) -> u8
 }
 
 priv fn settings_failure(args: [str], json: bool, reason: str, path: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, output.Publication } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication } {
     let batch = !args.is_empty() && args[0] == "batch"
     let stderr = batch || requests_binary(args) || !json
     if unsafe_usage(args, stderr) { return 4 }
@@ -178,106 +176,98 @@ priv fn settings_failure(args: [str], json: bool, reason: str, path: str) -> u8
     send_line(message, true, 3)
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn command_arguments() -> (Vec<str>, bool) needs { std.sys.Env } {
     let args: Vec<str> = Vec.new()
     let json = false
     while std.sys.Env.arg(args.len()) is .Some(arg) {
         if arg == "--json" { json = true }
         args.push(arg)
     }
-    if args.len() > 0 && (args[0] == "inspect" || args[0] == "chapters" || args[0] == "annotations") {
-        return inspect_command(args.view_of(), json)
+    (move args, json)
+}
+
+priv fn run_common(move input: Vec<str>, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder, std.tasks.Tasks } {
+    let args = move input
+    let inspecting = !args.is_empty() && (args[0] == "inspect" || args[0] == "chapters" || args[0] == "annotations")
+    if inspecting || (!args.is_empty() && args[0] == "split") {
+        // Check both channels before any output, including usage errors and split warnings.
+        if unsafe_settings_usage(args.view_of(), true) || unsafe_settings_usage(args.view_of(), false) { return 4 }
     }
-    if !args.is_empty() && is_save_command(args[0]) {
-        provide { output.Publication } {
-            if output.Publication.watch() != 0 {
-                return reply(json, error_json("output_error", "write_failed", ""), "Could not monitor cancellation", 4)
-            }
-            provide { output.SignalGate } {
-                return run_save_command(args.view_of(), json)
-            }
+    if inspecting { return inspect_command(args.view_of(), json) }
+    match expand_settings(args.view_of()) {
+        .Unchanged => {}
+        .Expanded(values) => {
+            // Check report redirects before expansion discards the name of the preset.
+            if unsafe_usage(args.view_of(), false) || unsafe_usage(args.view_of(), true) { return 4 }
+            args = values
         }
-    }
-    provide { output.Publication } {
-        match expand_settings(args.view_of()) {
-            .Unchanged => {}
-            .Expanded(values) => {
-                // Check report redirects before expansion discards the name of the preset.
-                if unsafe_usage(args.view_of(), false) || unsafe_usage(args.view_of(), true) { return 4 }
-                args = values
-            }
-            .Invalid(path) => return settings_failure(args.view_of(), json, "invalid_settings", path)
-            .Usage => return settings_failure(args.view_of(), json, "invalid_arguments", "")
-        }
+        .Invalid(path) => return settings_failure(args.view_of(), json, "invalid_settings", path)
+        .Usage => return settings_failure(args.view_of(), json, "invalid_arguments", "")
     }
     if !args.is_empty() && args[0] == "batch" {
-        provide { output.Publication, photocodec.PhotoDecoder, std.tasks.PoolTasks } {
-            if output.Publication.watch() != 0 {
-                return send_line(error_json("output_error", "write_failed", ""), true, 4)
-            }
-            provide { output.SignalGate } { return batch_command(args.view_of()) }
+        if output.Publication.watch() != 0 {
+            return send_line(error_json("output_error", "write_failed", ""), true, 4)
         }
+        return batch_command(args.view_of())
     }
     let usage = "Usage: bloodypdf prepare INPUT... --output FILE | split INPUT --before N --output-dir DIR"
     if args.len() == 1 && args[0] == "--help" {
-        line(usage)
-        save_help()
-        line("  prepare and batch accept --settings FILE. Each option may appear only once.")
-        line("  batch INPUT... --output-dir NEW [--recursive] [--jobs 1..8] [--format jsonl|json|csv]")
-        line("  Each input becomes a numbered PDF. Batch reports follow input order.")
-        line("  inspect INPUT [--json] shows document properties and features.")
-        line("  annotations INPUT [--json] lists notes and form values by page.")
-        line("  chapters INPUT [--json] lists ranges from top-level bookmarks.")
-        line("  prepare [--pages LIST] INPUT ... --output PATH [--target SIZE] [--json]")
-        line("  prepare accepts - once for stdin. --output - sends PDF to stdout and diagnostics including JSON to stderr.")
-        line("  --pages 2,1,2 or 2-5 selects pages from the next PDF only.")
-        line("  --page-rotate 90|180|270 turns the pages of the next input clockwise.")
-        line("  --page-crop X,Y,WIDTH,HEIGHT shows only that area of the next input's pages, in points from the top left.")
-        line("  The rest of a cropped page stays hidden in the file.")
-        line("  --target 2MB means 2,000,000 bytes. B, KB and MB are decimal.")
-        line("  --streams keep|compress keeps existing encodings or compresses eligible raw streams without loss.")
-        line("  --quality-floor N (1 to 100, default 55) restricts JPEG retries at 85, 70 and 55.")
-        line("  --max-edge PX bounds the long side of added photos without enlarging them.")
-        line("  Photo sheets: --paper A4|A3|Letter|120x120mm --orientation auto|declared|portrait|landscape")
-        line("  --margin-mm MM --fit fit|fill|original|stretch --align center|top-left|... --per-sheet 1|2")
-        line("  --source-dpi N --dpi N --grayscale --rotate 0|90|180|270 --crop X,Y,WIDTH,HEIGHT")
-        line("  --preset lossless|lossy. Detail may be lost with lossy compression.")
-        line("  split FILE --bookmarks --output-dir DIR [--json] writes numbered chapter files.")
-        line("  split FILE --before N[,N...] --output-dir DIR [--json] starts a new part at each page N.")
-        line("  --version prints the version.")
-        line("  Destinations must be new. Inputs together may use up to 512 MiB, each photo up to 40 MP.")
-        line("  HEIC and WebP require optional decoders. Inputs after conversion also have a 512 MiB total limit.")
-        line("  Exit codes 0 saved, 2 limit missed, 3 input error, 4 output error, 130 interrupted.")
-        return 0
+        let lines: Vec<str> = [
+            usage,
+            save_help(),
+            "  prepare and batch accept --settings FILE. Each option may appear only once.",
+            "  batch INPUT... --output-dir NEW [--recursive] [--jobs 1..8] [--format jsonl|json|csv]",
+            "  Each input becomes a numbered PDF. Batch reports follow input order.",
+            "  inspect INPUT [--json] shows document properties and features.",
+            "  annotations INPUT [--json] lists notes and form values by page.",
+            "  chapters INPUT [--json] lists ranges from top-level bookmarks.",
+            "  prepare [--pages LIST] INPUT ... --output PATH [--target SIZE] [--json]",
+            "  prepare accepts - once for stdin. --output - sends PDF to stdout and diagnostics including JSON to stderr.",
+            "  --pages 2,1,2 or 2-5 selects pages from the next PDF only.",
+            "  --page-rotate 90|180|270 turns the pages of the next input clockwise.",
+            "  --page-crop X,Y,WIDTH,HEIGHT shows only that area of the next input's pages, in points from the top left.",
+            "  The rest of a cropped page stays hidden in the file.",
+            "  --target 2MB means 2,000,000 bytes. B, KB and MB are decimal.",
+            "  --streams keep|compress keeps existing encodings or compresses eligible raw streams without loss.",
+            "  --quality-floor N (1 to 100, default 55) restricts JPEG retries at 85, 70 and 55.",
+            "  --max-edge PX bounds the long side of added photos without enlarging them.",
+            "  Photo sheets: --paper A4|A3|Letter|120x120mm --orientation auto|declared|portrait|landscape",
+            "  --margin-mm MM --fit fit|fill|original|stretch --align center|top-left|... --per-sheet 1|2",
+            "  --source-dpi N --dpi N --grayscale --rotate 0|90|180|270 --crop X,Y,WIDTH,HEIGHT",
+            "  --preset lossless|lossy. Detail may be lost with lossy compression.",
+            "  split FILE --bookmarks --output-dir DIR [--json] writes numbered chapter files.",
+            "  split FILE --before N[,N...] --output-dir DIR [--json] starts a new part at each page N.",
+            "  --version prints the version.",
+            "  Destinations must be new. Inputs together may use up to 512 MiB, each photo up to 40 MP.",
+            "  HEIC and WebP require optional decoders. Inputs after conversion also have a 512 MiB total limit.",
+            "  Exit codes 0 saved, 2 limit missed, 3 input error, 4 output error, 130 interrupted.",
+        ]
+        return send_line(std.text.join(lines, "\n"), false, 0)
     }
     if args.len() == 1 && args[0] == "--version" {
-        line("bloodypdf $VERSION")
-        return 0
+        return send_line("bloodypdf $VERSION", false, 0)
     }
     if args.len() > 2 && args[0] == "split" && (args[2] == "--bookmarks"
         || (args.len() > 4 && args[2] == "--output-dir" && args[4] == "--bookmarks")) {
-        provide { output.Publication } {
-            if output.Publication.watch() != 0 {
-                return reply(json, error_json("output_error", "write_failed", ""),
-                    "Could not monitor cancellation", 4)
-            }
-            provide { output.SignalGate } { return bookmark_command(args.view_of(), json) }
+        if output.Publication.watch() != 0 {
+            return reply(json, error_json("output_error", "write_failed", ""),
+                "Could not monitor cancellation", 4)
         }
+        return bookmark_command(args.view_of(), json)
     }
     let .Some(options) = parse_args(args.view_of()) else {
         let error = error_json("invalid_input", "invalid_arguments", "")
         let binary = requests_binary(args.view_of())
         if unsafe_usage(args.view_of(), binary || !json) { return 4 }
         if binary {
-            provide { output.Publication } { return binary_reply(json, error, usage, 3) }
+            return binary_reply(json, error, usage, 3)
         }
         return reply(json, error, usage, 3)
     }
-    provide { output.Publication, photocodec.PhotoDecoder } {
-        if output.Publication.watch() != 0 {
-            return prepare_reply(options, error_json("output_error", "write_failed", options.output),
-                "Could not monitor cancellation", 4)
-        }
-        provide { output.SignalGate } { execute(options) }
+    if output.Publication.watch() != 0 {
+        return prepare_reply(options, error_json("output_error", "write_failed", options.output),
+            "Could not monitor cancellation", 4)
     }
+    execute(options)
 }

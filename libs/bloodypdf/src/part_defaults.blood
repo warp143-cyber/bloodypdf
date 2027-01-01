@@ -396,25 +396,53 @@ priv fn defaults_fonts_match(appearance: [u8], fonts: Set<str>) -> bool {
     let selected = false
     for i in 0..tokens.len() {
         if tokens[i] == "Tf" {
-            if i < 2 || !fonts.contains(tokens[i - 2]) || !defaults_is_size(tokens[i - 1]) {
-                return false
-            }
+            if i < 2 || !defaults_is_size(tokens[i - 1]) { return false }
+            let name = defaults_font_token(tokens[i - 2]) ?? return false
+            if !fonts.contains(name) { return false }
             selected = true
         }
     }
     return selected
 }
 
+/// Match the escaped spelling used by copy_key without changing the saved DA.
+priv fn defaults_font_token(token: str) -> Option<str> {
+    if !token.starts_with("/") { return .None }
+    let name = std.bytes.Bytes.new()
+    name.push_str("/")
+    let at: u64 = 1
+    while at < token.len() {
+        let byte = token.byte(at)
+        at += 1
+        if byte == '#' {
+            if token.len() - at < 2 { return .None }
+            let high = std.enc.hex_nibble(token.byte(at)) ?? return .None
+            let low = std.enc.hex_nibble(token.byte(at + 1)) ?? return .None
+            byte = high * 16 + low
+            at += 2
+        }
+        if part_value_is_regular(byte) {
+            name.push_byte(byte)
+        } else {
+            name.push_byte('#')
+            name.push_byte(part_value_hex_digit(byte.to_u64() / 16))
+            name.push_byte(part_value_hex_digit(byte.to_u64() % 16))
+        }
+    }
+    return .Some(name.to_str() ?? return .None)
+}
+
 priv fn defaults_is_space(byte: u8) -> bool {
     return byte == 0x20 || byte == 0x00 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
 }
 
-/// Accepts an unsigned decimal number.
+/// Accepts a nonnegative decimal number with an optional plus sign.
 priv fn defaults_is_size(text: str) -> bool {
     let digits: u64 = 0
     let points: u64 = 0
     for i in 0..text.len() {
         let byte = text.byte(i)
+        if i == 0 && byte == '+' { continue }
         if is_part_digit(byte) {
             digits += 1
         } else if byte == '.' {

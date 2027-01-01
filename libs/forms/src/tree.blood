@@ -1,0 +1,628 @@
+namespace forms
+
+/// Most field dictionaries visited in one form.
+priv const TREE_NODES: u64 = 16384
+
+/// Most bytes of full field names built in one form.
+priv const TREE_NAME_BYTES: u64 = 16777216
+
+/// Most page annotations compared with the form.
+priv const TREE_ANNOTATIONS: u64 = 1000000
+
+/// A widget found below the form, with the object number of its named field.
+@derive(Copy)
+priv struct TreeWidget {
+    priv dict: pdf.ObjId,
+    priv owner: u32,
+}
+
+/// What a field passes on to its kids. `num` is zero above the root fields.
+priv struct TreeParent {
+    priv num: u32,
+    priv name: str,
+    /// Field type without its slash, or empty when none is declared yet.
+    priv kind: str,
+}
+
+/// The fields visited so far with the work still allowed.
+priv struct FieldTree {
+    priv operation: str,
+    priv initial: pdf.ArenaMark,
+    priv nodes_left: u64,
+    priv name_bytes_left: u64,
+    priv seen: Map<u32, bool>,
+    priv names: Map<str, u32>,
+    priv widgets: Map<u32, TreeWidget>,
+}
+
+/// Checks that every form field can be edited safely and returns the resolved form.
+/// `widgets` must hold all page widgets of the same document.
+/// Each widget must appear on exactly one page and below exactly one field, and
+/// every field must be an indirect object of generation zero.
+/// Signatures, XFA, actions and `NeedAppearances` are refused for the whole document.
+priv fn check_form_tree(data: [u8], mut doc: pdf.Doc, widgets: [Widget]) -> pdf.ObjId fails { pdf.Error } {
+    return check_form_tree_for(data, mut doc, widgets, "filling")?
+}
+
+/// Uses the caller's operation in diagnostics shared by filling and flattening.
+priv fn check_form_tree_for(
+    data: [u8], mut doc: pdf.Doc, widgets: [Widget], operation: str,
+) -> pdf.ObjId fails { pdf.Error } {
+    let tree = FieldTree {
+        operation: operation.clone(),
+        initial: pdf.arena_mark(doc.arena),
+        nodes_left: TREE_NODES,
+        name_bytes_left: TREE_NAME_BYTES,
+        seen: Map.new(),
+        names: Map.new(),
+        widgets: Map.new(),
+    }
+    let form = tree_form(data, mut doc, operation)?
+    tree_check_form(data, mut doc, form, operation)?
+    let fields = inherited_lookup(data, mut doc, form, "Fields")?
+    let .Some(list) = fields else {
+        fail .InvalidPageTree { msg: "the form has no field list" }
+    }
+    let above = TreeParent { num: 0, name: "", kind: "" }
+    tree_visit_list(data, mut doc, mut tree, list, above, 0)?
+    tree_check_widgets(tree, widgets)?
+    tree_check_pages(data, mut doc, tree)?
+    return form
+}
+
+/// Loads the form dictionary, which may be direct or indirect.
+priv fn tree_form(data: [u8], mut doc: pdf.Doc, operation: str) -> pdf.ObjId fails { pdf.Error } {
+    let .Some((root_num, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let root = pdf.get_obj(data, mut doc, root_num)?
+    tree_check_keys(data, doc, root)?
+    if tree_is_active(doc, inherited_lookup(data, mut doc, root, "Perms")?) {
+        fail .Unsupported { what: "$operation signed documents" }
+    }
+    let found = inherited_lookup(data, mut doc, root, "AcroForm")?
+    let .Some(form) = found else {
+        fail .Unsupported { what: "$operation documents without a form" }
+    }
+    tree_check_keys(data, doc, form)?
+    return form
+}
+
+/// Refuses form features that would make the filled values misleading.
+priv fn tree_check_form(data: [u8], mut doc: pdf.Doc, form: pdf.ObjId, operation: str) fails { pdf.Error } {
+    if inherited_lookup(data, mut doc, form, "XFA")?.is_some() {
+        fail .Unsupported { what: "$operation XFA forms" }
+    }
+    let signed = inherited_lookup(data, mut doc, form, "SigFlags")?
+    if signed is .Some(id) {
+        if inherited_unsigned(doc, id, "form signature flags")? != 0 {
+            fail .Unsupported { what: "$operation signed documents" }
+        }
+    }
+    let regenerate = inherited_lookup(data, mut doc, form, "NeedAppearances")?
+    if regenerate is .Some(id) {
+        let .Bool(needed) = pdf.arena_get(doc.arena, id) else {
+            fail .InvalidPageTree { msg: "NeedAppearances is not a boolean" }
+        }
+        if needed {
+            fail .Unsupported { what: "$operation forms that set NeedAppearances" }
+        }
+    }
+    let order = inherited_lookup(data, mut doc, form, "CO")?
+    if tree_has_items(doc, order, "the form calculation order is not an array")? {
+        fail .Unsupported { what: "$operation forms with calculations" }
+    }
+}
+
+/// Visits the root fields or the kids of one field.
+priv fn tree_visit_list(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut tree: FieldTree,
+    list: pdf.ObjId,
+    parent: TreeParent,
+    depth: u64,
+) fails { pdf.Error } {
+    if depth >= INHERITED_DEPTH {
+        fail .DepthLimitExceeded
+    }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .InvalidPageTree { msg: "a form field list is not an array" }
+    }
+    if len.to_u64() > tree.nodes_left {
+        fail .LimitExceeded { what: "form fields" }
+    }
+    tree.nodes_left -= len.to_u64()
+    let has_fields = false
+    let has_widgets = false
+    for i in 0..len.to_u64() {
+        let item = doc.arena.items()[start.to_u64() + i]
+        if tree_visit_field(data, mut doc, mut tree, item, parent, depth)? {
+            has_fields = true
+        } else {
+            has_widgets = true
+        }
+    }
+    if has_fields && has_widgets {
+        fail .InvalidPageTree { msg: "a form field mixes widgets with named fields" }
+    }
+}
+
+/// Checks one node and everything below it.
+/// Returns whether the node is a named field, rather than a widget of its parent.
+priv fn tree_visit_field(
+    data: [u8],
+    mut doc: pdf.Doc,
+    mut tree: FieldTree,
+    item: pdf.ObjId,
+    parent: TreeParent,
+    depth: u64,
+) -> bool fails { pdf.Error } {
+    let num = tree_object_number(doc, item)?
+    // Visiting each object once also stops cycles.
+    if tree.seen.contains(num) {
+        fail .InvalidPageTree { msg: "a form field is listed more than once" }
+    }
+    tree.seen.insert(num, true)
+    let dict = pdf.resolve_obj(data, mut doc, item)?
+    check_form_arena(doc, tree.initial)?
+    tree_check_keys(data, doc, dict)?
+    tree_check_parent(data, mut doc, dict, parent.num)?
+    tree_check_actions(data, mut doc, dict, tree.operation)?
+
+    let is_widget = tree_is_widget(data, mut doc, dict)?
+    let partial = inherited_lookup(data, mut doc, dict, "T")?
+    let named = partial.is_some()
+    let name = parent.name.clone()
+    if partial is .Some(id) {
+        name = tree_add_name(data, doc, mut tree, parent.name, id, num)?
+    } else {
+        if parent.num == 0 || !is_widget {
+            fail .InvalidPageTree { msg: "a form field has no name" }
+        }
+        // A value here would hide the new value written to the parent field.
+        if inherited_lookup(data, mut doc, dict, "V")?.is_some() {
+            fail .Unsupported { what: "form widgets with their own value" }
+        }
+    }
+    let kind = tree_field_type(data, mut doc, dict, parent.kind, named, tree.operation)?
+    let kids = inherited_lookup(data, mut doc, dict, "Kids")?
+    let has_kids = tree_has_items(doc, kids, "a form field list is not an array")?
+    check_form_arena(doc, tree.initial)?
+
+    if is_widget {
+        if has_kids {
+            fail .InvalidPageTree { msg: "a form widget has kids" }
+        }
+        if kind.is_empty() {
+            fail .InvalidPageTree { msg: "a form field has no type" }
+        }
+        let owner = if named { num } else { parent.num }
+        tree.widgets.insert(num, TreeWidget { dict: dict, owner: owner })
+        return named
+    }
+    if has_kids && kids is .Some(list) {
+        let below = TreeParent { num: num, name: move name, kind: move kind }
+        tree_visit_list(data, mut doc, mut tree, list, below, depth + 1)?
+    }
+    return named
+}
+
+/// Returns the object number of a reference that an incremental update can replace.
+priv fn tree_object_number(doc: pdf.Doc, id: pdf.ObjId) -> u32 fails { pdf.Error } {
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "direct form fields" }
+    }
+    // Zero marks a missing number elsewhere and is never a usable object.
+    if num == 0 {
+        fail .InvalidPageTree { msg: "a form field has object number zero" }
+    }
+    if gen != 0 {
+        fail .Unsupported { what: "form fields with a nonzero generation" }
+    }
+    return num
+}
+
+/// Refuses repeated keys, because readers disagree about which entry counts.
+priv fn tree_check_keys(data: [u8], doc: pdf.Doc, dict: pdf.ObjId) fails { pdf.Error } {
+    inherited_check_dict(doc, dict)?
+    let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else { return }
+    let keys: Map<str, bool> = Map.new()
+    for i in 0..len.to_u64() {
+        let key = pdf.span_to_str_lossy(
+            data,
+            doc.arena.pool(),
+            doc.objstm_pool.view_of(),
+            doc.arena.entries()[start.to_u64() + i].key,
+        )
+        if keys.contains(key) {
+            fail .InvalidPageTree { msg: "a form dictionary repeats a key" }
+        }
+        keys.insert(move key, true)
+    }
+}
+
+/// The Parent entry must name the field whose list holds this node.
+priv fn tree_check_parent(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, expected: u32) fails { pdf.Error } {
+    if expected == 0 {
+        if inherited_lookup(data, mut doc, dict, "Parent")?.is_some() {
+            fail .InvalidPageTree { msg: "a root form field has a parent" }
+        }
+        return
+    }
+    let .Some(raw) = tree_raw(data, doc, dict, "Parent") else {
+        fail .InvalidPageTree { msg: "a form field does not name its parent" }
+    }
+    if tree_object_number(doc, raw)? != expected {
+        fail .InvalidPageTree { msg: "a form field names another parent" }
+    }
+}
+
+priv fn tree_check_actions(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, operation: str) fails { pdf.Error } {
+    let action = inherited_lookup(data, mut doc, dict, "A")?
+    let triggers = inherited_lookup(data, mut doc, dict, "AA")?
+    if tree_is_active(doc, action) || tree_is_active(doc, triggers) {
+        fail .Unsupported { what: "$operation forms with field actions" }
+    }
+}
+
+priv fn tree_is_widget(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> bool fails { pdf.Error } {
+    let subtype = inherited_lookup(data, mut doc, dict, "Subtype")?
+    let .Some(id) = subtype else { return false }
+    if !inherited_is_name(data, doc, id, "Widget") {
+        fail .InvalidPageTree { msg: "a form field is another kind of annotation" }
+    }
+    return true
+}
+
+/// Joins the full name of a field and refuses a name that is already taken.
+priv fn tree_add_name(
+    data: [u8],
+    doc: pdf.Doc,
+    mut tree: FieldTree,
+    prefix: str,
+    id: pdf.ObjId,
+    num: u32,
+) -> str fails { pdf.Error } {
+    let .Some(part) = inherited_text(data, doc, id, "form field name")? else {
+        fail .InvalidPageTree { msg: "a form field name is not text" }
+    }
+    if part.is_empty() {
+        fail .InvalidPageTree { msg: "a form field has no name" }
+    }
+    let name = if prefix.is_empty() { part.clone() } else { "$prefix.${part}" }
+    if name.len() > INHERITED_NAME_BYTES || name.len() > tree.name_bytes_left {
+        fail .LimitExceeded { what: "form field name" }
+    }
+    tree.name_bytes_left -= name.len()
+    if tree.names.contains(name) {
+        fail .InvalidPageTree { msg: "several form fields share a name" }
+    }
+    tree.names.insert(name.clone(), num)
+    return name
+}
+
+/// Returns the declared or inherited field type, or an empty string without one.
+/// A widget of its parent field may repeat the type but not change it.
+priv fn tree_field_type(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+    inherited: str,
+    named: bool,
+    operation: str,
+) -> str fails { pdf.Error } {
+    let declared = inherited_lookup(data, mut doc, dict, "FT")?
+    let .Some(id) = declared else { return inherited.clone() }
+    if inherited_is_name(data, doc, id, "Sig") {
+        fail .Unsupported { what: "$operation forms with signature fields" }
+    }
+    let known: Vec<str> = ["Tx", "Btn", "Ch"]
+    for i in 0..known.len() {
+        if inherited_is_name(data, doc, id, known[i]) {
+            if !named && !inherited.is_empty() && inherited != known[i] {
+                fail .InvalidPageTree { msg: "a form widget changes the type of its field" }
+            }
+            return known[i].clone()
+        }
+    }
+    fail .InvalidPageTree { msg: "a form field has an invalid type" }
+}
+
+/// Matches the page widgets with the widgets below the form, in both directions.
+priv fn tree_check_widgets(tree: FieldTree, widgets: [Widget]) fails { pdf.Error } {
+    let seen: Map<u32, bool> = Map.new()
+    // Index of the first widget of each owner.
+    let first: Map<u32, u64> = Map.new()
+    for i in 0..widgets.len() {
+        let num = widgets[i].widget_num
+        if num == 0 {
+            fail .Unsupported { what: "direct form widgets" }
+        }
+        if seen.contains(num) {
+            fail .InvalidPageTree { msg: "a form widget is placed more than once" }
+        }
+        seen.insert(num, true)
+        let .Some(entry) = tree.widgets.lookup(num) else {
+            fail .InvalidPageTree { msg: "a page widget is missing from the form" }
+        }
+        if entry.owner != widgets[i].owner_num {
+            fail .InvalidPageTree { msg: "a form widget has conflicting owners" }
+        }
+        if first.lookup(entry.owner) is .Some(at) {
+            if widgets[at].field.kind != widgets[i].field.kind {
+                fail .InvalidPageTree { msg: "the widgets of a form field differ in kind" }
+            }
+            if widgets[i].field.kind == "combo"
+                && !inherited_same_choices(widgets[at].field.choices, widgets[i].field.choices) {
+                fail .Unsupported { what: "conflicting dropdown options" }
+            }
+        } else {
+            first.insert(entry.owner, i)
+        }
+    }
+    // All page widgets were found, so a different count means some are on no page.
+    if widgets.len() != tree.widgets.len() {
+        fail .InvalidPageTree { msg: "a form widget is not on any page" }
+    }
+}
+
+/// Checks how pages refer to the form widgets. Other annotations are ignored.
+priv fn tree_check_pages(data: [u8], mut doc: pdf.Doc, tree: FieldTree) fails { pdf.Error } {
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let remaining = TREE_ANNOTATIONS
+    for i in 0..pages.len() {
+        let page_num = pages[i].obj_num
+        let page = pdf.get_obj(data, mut doc, page_num)?
+        let annots = inherited_lookup(data, mut doc, page, "Annots")?
+        check_form_arena(doc, tree.initial)?
+        let .Some(list) = annots else { continue }
+        let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+            fail .InvalidPageTree { msg: "invalid annotations" }
+        }
+        if len.to_u64() > remaining {
+            fail .LimitExceeded { what: "annotations" }
+        }
+        remaining -= len.to_u64()
+        for pos in 0..len.to_u64() {
+            let item = doc.arena.items()[start.to_u64() + pos]
+            let .Ref { num, .. } = pdf.arena_get(doc.arena, item) else { continue }
+            if !tree.widgets.contains(num) { continue }
+            // This also refuses a nonzero generation.
+            let checked = tree_object_number(doc, item)?
+            let .Some(widget) = tree.widgets.lookup(checked) else { continue }
+            tree_check_page(data, doc, widget.dict, page_num)?
+        }
+    }
+}
+
+/// The optional P entry must agree with the page that lists the widget.
+priv fn tree_check_page(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, page_num: u32) fails { pdf.Error } {
+    let .Some(raw) = tree_raw(data, doc, dict, "P") else { return }
+    let matches = match (pdf.arena_get(doc.arena, raw)) {
+        .Null => true,
+        .Ref { num, .. } => num == page_num,
+        _ => false,
+    }
+    if !matches {
+        fail .InvalidPageTree { msg: "a form widget names another page" }
+    }
+}
+
+/// Finds `key` on `dict` without following a reference.
+priv fn tree_raw(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let name = std.bytes.of_str(key)
+    return pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, name.view_of())
+}
+
+/// An absent value and an empty dictionary do nothing. Anything else counts.
+priv fn tree_is_active(doc: pdf.Doc, value: Option<pdf.ObjId>) -> bool {
+    let .Some(id) = value else { return false }
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Dict { len, .. } => len > 0,
+        _ => true,
+    }
+}
+
+/// Returns whether an optional array has items and fails for other objects.
+priv fn tree_has_items(doc: pdf.Doc, value: Option<pdf.ObjId>, problem: str) -> bool fails { pdf.Error } {
+    let .Some(id) = value else { return false }
+    let .Array { len, .. } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: problem.clone() }
+    }
+    return len > 0
+}
+
+/// Builds a one page PDF. Object 3 is the page and the extras start at object 4.
+priv fn tree_sample_pdf(catalog: str, annots: str, extras: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R ${catalog} >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Annots [${annots}] >>",
+    ]
+    for i in 0..extras.len() {
+        objects.push(extras[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    let size = objects.len() + 1
+    out.push_str("xref\n0 ${size}\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn tree_check_sample(catalog: str, annots: str, extras: Vec<str>) fails { pdf.Error } {
+    let bytes = tree_sample_pdf(catalog, annots, extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let pages = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    let widgets = scan_widgets(bytes.view_of(), mut doc, pages.view_of())?
+    let form = check_form_tree(bytes.view_of(), mut doc, widgets.view_of())?
+    assert(pdf.arena_get(doc.arena, form) is .Dict { .. })
+}
+
+/// Returns "ok" or the class of the failure.
+priv fn tree_outcome(catalog: str, annots: str, extras: Vec<str>) -> str {
+    return match (try tree_check_sample(catalog, annots, extras)) {
+        .Ok(_) => "ok",
+        .Err(error) => match (error) {
+            .Unsupported { .. } => "unsupported",
+            .InvalidPageTree { .. } => "malformed",
+            .DepthLimitExceeded => "depth",
+            .LimitExceeded { .. } => "limit",
+            _ => "other",
+        },
+    }
+}
+
+/// Checks a form whose only field is object 4, a merged text field.
+priv fn tree_text_outcome(form: str, entries: str) -> str {
+    return tree_outcome("/AcroForm << /Fields [4 0 R] $form >>", "4 0 R", [
+        "<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Tx $entries >>",
+    ])
+}
+
+/// Checks a text field in object 4 whose only kid is the widget in object 5.
+priv fn tree_kid_outcome(entries: str) -> str {
+    return tree_outcome("/AcroForm << /Fields [4 0 R] >>", "5 0 R", [
+        "<< /T (a) /FT /Tx /Kids [5 0 R] >>",
+        "<< /Subtype /Widget /Rect [0 0 10 10] $entries >>",
+    ])
+}
+
+/// Builds `length` nested fields without widgets.
+priv fn tree_chain(length: u64) -> Vec<str> {
+    let extras: Vec<str> = []
+    for i in 0..length {
+        let parent = if i == 0 { "" } else { "/Parent ${i + 3} 0 R" }
+        let kids = if i + 1 == length { "" } else { "/Kids [${i + 5} 0 R]" }
+        extras.push("<< /T (a) $parent $kids >>")
+    }
+    return extras
+}
+
+test "form tree accepts merged fields" {
+    assert(tree_text_outcome("", "") == "ok")
+    assert(tree_text_outcome("/SigFlags 0 /NeedAppearances false /CO []", "/P 3 0 R /AA << >> /Kids []") == "ok")
+}
+
+test "form tree accepts an indirect form" {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Tx >>",
+        "<< /Fields 6 0 R >>",
+        "[4 0 R]",
+    ]
+    assert(tree_outcome("/AcroForm 5 0 R", "4 0 R", extras) == "ok")
+}
+
+test "form tree accepts separate widgets and field groups" {
+    assert(tree_kid_outcome("/Parent 4 0 R") == "ok")
+    assert(tree_kid_outcome("/Parent 4 0 R /FT /Tx") == "ok")
+    assert(tree_kid_outcome("/Parent 4 0 R /T (b)") == "ok")
+}
+
+test "form tree accepts radio groups" {
+    let kid = "<< /Subtype /Widget /Rect [0 0 10 10] /Parent 4 0 R /FT /Btn /AS /Off /AP << /N << /Yes 7 0 R /Off 7 0 R >> >> >>"
+    let extras: Vec<str> = [
+        "<< /T (pick) /FT /Btn /Ff 32768 /V /Off /Kids [5 0 R 6 0 R] >>",
+        kid.clone(),
+        kid.clone(),
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "5 0 R 6 0 R", extras) == "ok")
+}
+
+test "form tree ignores unrelated annotations" {
+    let annots = "4 0 R << /Subtype /Link /Rect [0 0 1 1] /A << /S /URI /URI (x) >> >>"
+    let extras: Vec<str> = ["<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Tx >>"]
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", annots, extras) == "ok")
+}
+
+test "form tree refuses unsupported forms" {
+    assert(tree_outcome("", "", []) == "unsupported")
+    assert(tree_text_outcome("/XFA (x)", "") == "unsupported")
+    assert(tree_text_outcome("/SigFlags 3", "") == "unsupported")
+    assert(tree_text_outcome("/NeedAppearances true", "") == "unsupported")
+    assert(tree_text_outcome("/CO [4 0 R]", "") == "unsupported")
+    let extras: Vec<str> = ["<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Tx >>"]
+    let signed = "/Perms << /DocMDP 9 0 R >> /AcroForm << /Fields [4 0 R] >>"
+    assert(tree_outcome(signed, "4 0 R", extras) == "unsupported")
+}
+
+test "form tree refuses signature fields without a widget" {
+    let extras: Vec<str> = ["<< /T (sign) /FT /Sig >>"]
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "", extras) == "unsupported")
+}
+
+test "form tree refuses field actions" {
+    assert(tree_text_outcome("", "/AA << /C << /S /JavaScript /JS (x) >> >>") == "unsupported")
+    assert(tree_text_outcome("", "/A << /S /ResetForm >>") == "unsupported")
+}
+
+test "form tree refuses malformed forms" {
+    assert(tree_text_outcome("/NeedAppearances 1", "") == "malformed")
+    assert(tree_text_outcome("/CO 1", "") == "malformed")
+    assert(tree_text_outcome("", "/Kids 7") == "malformed")
+    assert(tree_text_outcome("", "/T (b)") == "malformed")
+    assert(tree_text_outcome("", "/P 2 0 R") == "malformed")
+    assert(tree_outcome("/AcroForm << /DA (x) >>", "", []) == "malformed")
+}
+
+test "form tree refuses conflicting parents" {
+    assert(tree_kid_outcome("") == "malformed")
+    assert(tree_kid_outcome("/Parent 3 0 R") == "malformed")
+    assert(tree_kid_outcome("/Parent 4 1 R") != "ok")
+    assert(tree_text_outcome("", "/Parent 2 0 R") == "malformed")
+}
+
+test "form tree refuses widgets that override their field" {
+    assert(tree_kid_outcome("/Parent 4 0 R /FT /Ch") == "malformed")
+    assert(tree_kid_outcome("/Parent 4 0 R /V (x)") == "unsupported")
+}
+
+test "form tree refuses missing and repeated ownership" {
+    let field = "<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Tx >>"
+    let one: Vec<str> = [field.clone()]
+    assert(tree_outcome("/AcroForm << /Fields [] >>", "4 0 R", one) == "malformed")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "", one) == "malformed")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R 4 0 R] >>", "4 0 R", one) == "malformed")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "4 0 R 4 0 R", one) == "malformed")
+    let same_name: Vec<str> = [field.clone(), field.clone()]
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R 5 0 R] >>", "4 0 R 5 0 R", same_name) == "malformed")
+}
+
+test "form tree refuses mixed kids" {
+    let extras: Vec<str> = [
+        "<< /T (a) /FT /Tx /Kids [5 0 R 6 0 R] >>",
+        "<< /Subtype /Widget /Rect [0 0 10 10] /Parent 4 0 R >>",
+        "<< /Subtype /Widget /Rect [0 0 10 10] /Parent 4 0 R /T (b) >>",
+    ]
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "5 0 R 6 0 R", extras) == "malformed")
+}
+
+test "form tree refuses direct fields and nonzero generations" {
+    let field = "<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Tx >>"
+    let one: Vec<str> = [field.clone()]
+    assert(tree_outcome("/AcroForm << /Fields [$field] >>", "", []) == "unsupported")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "4 0 R $field", one) == "unsupported")
+    assert(tree_outcome("/AcroForm << /Fields [4 1 R] >>", "4 0 R", one) == "unsupported")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "4 1 R", one) != "ok")
+}
+
+test "form tree refuses cycles and bounds depth" {
+    let cycle: Vec<str> = [
+        "<< /T (a) /Kids [5 0 R] >>",
+        "<< /T (b) /Parent 4 0 R /Kids [4 0 R] >>",
+    ]
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "", cycle) == "malformed")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "", tree_chain(64)) == "ok")
+    assert(tree_outcome("/AcroForm << /Fields [4 0 R] >>", "", tree_chain(65)) == "depth")
+}

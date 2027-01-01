@@ -167,6 +167,20 @@ static volatile LONG interrupted;
 static SRWLOCK stream_lock = SRWLOCK_INIT;
 static HANDLE stream_thread; /* Kept for the life of the process. */
 static int stream_armed;     /* Guarded by stream_lock. */
+static HANDLE cancel_event;  /* Optional. Kept for the life of the process. */
+
+/* Document Tools has no console to send Ctrl+C through. It names a private
+ * event in the environment and keeps it open until this process exits.
+ * Returns 0 if a name was given but cancellation could not be honored. */
+static int open_cancel_event(void) {
+    wchar_t name[128];
+    DWORD capacity = (DWORD)(sizeof name / sizeof *name);
+    DWORD length = GetEnvironmentVariableW(L"BLOODYPDF_CANCEL_EVENT", name, capacity);
+    if (length == 0) return 1;
+    if (length >= capacity) return 0;
+    cancel_event = OpenEventW(SYNCHRONIZE, FALSE, name);
+    return cancel_event != NULL;
+}
 
 /* The lock keeps a late cancel from reaching I/O issued after disarming. */
 static int cancel_armed_stream(int expected) {
@@ -191,6 +205,7 @@ static BOOL WINAPI watch_ctrl(DWORD event) {
 }
 int32_t bp_watch_cancel(void) {
     if (stream_thread != NULL) return 0;
+    if (cancel_event == NULL && !open_cancel_event()) return 1;
     /* CancelSynchronousIo requires THREAD_TERMINATE access. */
     HANDLE thread = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId());
     if (thread == NULL) return 1;
@@ -202,6 +217,10 @@ int32_t bp_watch_cancel(void) {
     return 0;
 }
 int32_t bp_cancelled(void) {
+    if (cancel_event != NULL &&
+        WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
+        InterlockedExchange(&interrupted, 1);
+    }
     return InterlockedCompareExchange(&interrupted, 0, 0) != 0;
 }
 int32_t bp_stream_fd(int32_t fd) {

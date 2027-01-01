@@ -77,8 +77,11 @@ def button_pdf(field_state="", widget_state=""):
     )
 
 
-def delivery_pdf(state, inherited=False):
-    """Two named radio buttons share a field without a positional Opt array."""
+def delivery_pdf(state, inherited=False, second="Courier"):
+    """Two named radio buttons share a field without a positional Opt array.
+
+    `second` is the value of the unselected button on page 2.
+    """
     appearance = "/Type /XObject /Subtype /Form /BBox [0 0 80 20] /Resources << >>"
     selected = "Off" if "/V /Off" in state else "Pickup"
     field_type = "/Parent 14 0 R" if inherited else "/FT /Btn"
@@ -89,10 +92,44 @@ def delivery_pdf(state, inherited=False):
         [
             f"<< {field_type} /Ff 32768 /T (Delivery) {state} /Kids [10 0 R 11 0 R] >>",
             widget("WidgetOne", 3, f"/Parent 9 0 R /AS /{selected} /AP << /N << /Off 12 0 R /Pickup 13 0 R >> >>"),
-            widget("WidgetTwo", 4, "/Parent 9 0 R /AS /Off /AP << /N << /Off 12 0 R /Courier 13 0 R >> >>"),
+            widget("WidgetTwo", 4, f"/Parent 9 0 R /AS /Off /AP << /N << /Off 12 0 R /{second} 13 0 R >> >>"),
             stream("1 1 14 14 re S", appearance),
             stream("1 1 14 14 re S 4 4 8 8 re f", appearance),
             *parent,
+        ],
+    )
+
+
+def marked_pdf(field="", first="/AS /Pickup", second="/AS /Off", groups=False, values=("Pickup", "Pickup"), drawn=(1, 1), own_type=False, entry="", flags=(4, 4), marks=(13, 13), one_stream=False, layer="", kind=32768):
+    """Two buttons whose own states decide what a reader sees, whatever the field value says.
+
+    With `groups`, each button hangs below an extra parent without a name. A zero in
+    `drawn` leaves that button without an appearance. With `own_type`, only the buttons
+    say that they are buttons. `entry` is an extra entry of both and `layer` one of the
+    second. `flags` holds the annotation flags, `marks` the stream that each button draws
+    when it is on and `kind` the field flags. With `one_stream`, no state chooses it.
+    """
+    appearance = "/Type /XObject /Subtype /Form /BBox [0 0 80 20] /Resources << >>"
+    above = ("14 0 R", "15 0 R") if groups else ("9 0 R", "9 0 R")
+    shared, own = ("", f"/FT /Btn /Ff {kind}") if own_type else (f"/FT /Btn /Ff {kind}", "")
+    buttons = []
+    for i, (name, parent, state) in enumerate(zip(WIDGETS, above, (first, second))):
+        states = f"{marks[i]} 0 R" if one_stream else f"<< /Off 12 0 R /{values[i]} {marks[i]} 0 R >>"
+        entries = f"/Parent {parent} {state} {own} {entry} {layer * i}" + f" /AP << /N {states} >>" * drawn[i]
+        buttons.append(widget(name, 3 + i, entries).replace("/F 4 ", f"/F {flags[i]} "))
+    below = "14 0 R 15 0 R" if groups else "10 0 R 11 0 R"
+    return form_pdf(
+        ("10 0 R", "11 0 R"),
+        "/Fields [9 0 R]",
+        [
+            f"<< {shared} /T (Delivery) {field} /Kids [{below}] >>",
+            *buttons,
+            stream("1 1 14 14 re S", appearance),
+            stream("1 1 14 14 re S 4 4 8 8 re f", appearance),
+            "<< /Parent 9 0 R /Kids [10 0 R] >>",
+            "<< /Parent 9 0 R /Kids [11 0 R] >>",
+            "16 0 R",
+            "<< /Type /OCG /Name (Notes) >>",
         ],
     )
 
@@ -148,11 +185,11 @@ def font_pdf():
     )
 
 
-def font_pdf_without_appearances():
+def font_pdf_without_appearances(appearance=APPEARANCE):
     """The fields and default fonts of font_pdf, with the appearances left to the viewer."""
     return form_pdf(
         ("9 0 R", "10 0 R"),
-        f"/Fields [9 0 R 10 0 R] /DA ({APPEARANCE}) /NeedAppearances true"
+        f"/Fields [9 0 R 10 0 R] /DA ({appearance}) /NeedAppearances true"
         " /DR << /Font << /Helv 5 0 R /ZaDb 6 0 R >> >>",
         [
             widget("WidgetOne", 3, "/FT /Tx /T (first) /V (ABC)"),
@@ -194,7 +231,7 @@ class FieldSplitTest(unittest.TestCase):
             directory = Path(temporary)
             result = self.run_split(directory, source)
             self.assertEqual(result.returncode, INVALID_INPUT, result.stdout + result.stderr)
-            self.assertIsInstance(json.loads(result.stdout or result.stderr), dict)
+            self.assertEqual(json.loads(result.stdout or result.stderr)["reason"], "unsupported_pdf")
             self.assertEqual([path.name for path in directory.iterdir()], [SOURCE])
             self.assertEqual((directory / SOURCE).read_bytes(), source)
 
@@ -211,6 +248,24 @@ class FieldSplitTest(unittest.TestCase):
             self.assertEqual(page_markers(data), [marker(number)])
             self.assertEqual(present(data, WIDGETS), {name})
         return [Document(data) for data in parts]
+
+    def prepare(self, source, pages):
+        """Returns the exit code after checking that only success leaves a copy behind."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / SOURCE).write_bytes(source)
+            result = subprocess.run(
+                [cli_path(), "prepare", "--pages", pages, SOURCE, "--output", "Delivery.pdf", "--json"],
+                cwd=directory, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                timeout=TIMEOUT_SECONDS, check=False,
+            )
+            report = json.loads(result.stdout or result.stderr)
+            if result.returncode:
+                self.assertEqual(report["reason"], "unsupported_pdf")
+            names = {path.name for path in directory.iterdir()}
+            self.assertEqual(names, {SOURCE} if result.returncode else {SOURCE, "Delivery.pdf"})
+            self.assertEqual((directory / SOURCE).read_bytes(), source)
+            return result.returncode
 
     def local_widget(self, part):
         [(_, annotation)] = part.annotations("Widget")
@@ -231,10 +286,123 @@ class FieldSplitTest(unittest.TestCase):
         for state in ("/V /Pickup", "/V /Off /DV /Pickup"):
             with self.subTest(state=state):
                 self.refuse(delivery_pdf(state))
+        # Both buttons export Pickup, but only the one on page 1 is selected.
+        self.refuse(delivery_pdf("/V /Pickup", second="Pickup"))
+
+    def test_unselected_buttons_with_equal_values_can_be_split(self):
+        for part in self.split(delivery_pdf("/V /Off /DV /Pickup", second="Pickup")):
+            self.assertEqual(self.local_widget(part)["AS"], "Off")
+
+    def test_marked_button_cannot_disappear_whatever_the_field_says(self):
+        both = "/AS /Pickup"
+        cases = {
+            "no value": {},
+            "value Off": {"field": "/V /Off"},
+            "another value": {"field": "/V /Pickup", "first": "/AS /Courier", "values": ("Courier", "Pickup")},
+            "invalid options": {"field": "/V /Pickup /Opt (test)"},
+            "looping options": {"field": "/V /Pickup /Opt 16 0 R"},
+            "unnamed groups": {"field": "/V /Pickup", "groups": True},
+            "type on the buttons": {"own_type": True},
+            "empty list of kids": {"entry": "/Kids []"},
+            "list with an empty kid": {"entry": "/Kids [<< >>]"},
+            "empty names": {"entry": "/T ()"},
+            "no drawn mark left": {"second": both, "values": ("Pickup", "Courier")},
+            "no appearance left": {"second": both, "drawn": (1, 0)},
+            "no appearances at all": {"drawn": (0, 0)},
+            "one stream": {"one_stream": True},
+            "one stream for both marks": {"second": both, "one_stream": True, "marks": (13, 12)},
+            "hidden button left": {"second": both, "flags": (4, 6)},
+            "button left only on paper": {"second": both, "flags": (4, 36)},
+            "button left only on screen": {"second": both, "flags": (4, 0)},
+            "button left on a layer": {"second": both, "layer": "/OC 17 0 R"},
+            "same look in both states": {"second": both, "marks": (13, 12)},
+        }
+        for name, options in cases.items():
+            with self.subTest(name):
+                self.refuse(marked_pdf(**options))
+                for pages in ("2", "1,2,2"):
+                    self.assertEqual(self.prepare(marked_pdf(**options), pages), INVALID_INPUT, pages)
+                self.assertEqual(self.prepare(marked_pdf(**options), "1,2"), 0)
+        # The same structures save when the other button shows the mark too, or none does.
+        for name in ("no value", "value Off", "invalid options", "looping options", "unnamed groups", "type on the buttons", "empty list of kids"):
+            for states in ((both, both), ("/AS /Off", "/AS /Off")):
+                with self.subTest(name, states=states):
+                    options = {**cases[name], "first": states[0], "second": states[1]}
+                    parts = self.split(marked_pdf(**options))
+                    self.assertEqual(["/AS /" + self.local_widget(part)["AS"] for part in parts], list(states))
+        # A visible mark replaces a hidden one. A push button has no answer to lose.
+        self.assertEqual(self.prepare(marked_pdf(second=both, flags=(6, 4)), "2"), 0)
+        self.assertEqual(self.prepare(marked_pdf(second=both), "1,2,2"), 0)
+        self.assertEqual(self.prepare(marked_pdf(second=both, drawn=(0, 0)), "2"), 0)
+        for name, options in {
+            "both hidden": {"second": both, "flags": (6, 6)},
+            "push buttons": {"kind": 65536},
+            "push button type on the buttons": {"kind": 65536, "own_type": True},
+        }.items():
+            with self.subTest(name):
+                self.split(marked_pdf(**options))
+                self.assertEqual(self.prepare(marked_pdf(**options), "2"), 0)
+
+    def test_checked_copy_must_remain_visible(self):
+        """Two widgets hold the same answer. Only a visible one can replace the other."""
+        import pymupdf
+
+        appearance = "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>"
+        ink = "0 g 1 1 18 18 re f"
+
+        def source(rect, drawing, filters=""):
+            # No optional /P on the second widget. Its actual page decides visibility.
+            shared = "/Parent 9 0 R /AS /Yes /AP << /N << /Off 12 0 R /Yes"
+            second = widget(WIDGETS[1], 4, f"{shared} 14 0 R >> >>")
+            return form_pdf(("10 0 R", "11 0 R"), "/Fields [9 0 R]", [
+                "<< /FT /Btn /T (Agree) /V /Yes /Kids [10 0 R 11 0 R] >>",
+                widget(WIDGETS[0], 3, f"{shared} 13 0 R >> >>"),
+                second.replace("[10 10 90 30] /NM", f"[{rect}] /NM").replace("/P 4 0 R", ""),
+                stream("q Q", appearance),
+                stream(ink, appearance),
+                stream(drawing, appearance + filters),
+            ])
+
+        def visible(data):
+            with pymupdf.open(stream=data, filetype="pdf") as doc:
+                result = []
+                for page in doc:
+                    self.assertEqual(next(page.widgets()).field_value, "Yes")
+                    # Exclude the page marker at the top.
+                    samples = page.get_pixmap(clip=pymupdf.Rect(0, 100, 200, 200),
+                                              colorspace=pymupdf.csGRAY).samples
+                    result.append(min(samples) < 120)
+                return result
+
+        rect = "10 10 90 30"
+        control = source(rect, ink)
+        self.assertEqual(visible(control), [True, True])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            result = self.run_split(folder, control)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual([visible(f.read_bytes()) for f in (folder / "parts").iterdir()],
+                             [[True], [True]])
+        self.assertEqual(self.prepare(control, "1,2,2"), 0)
+        for name, data in (
+            ("off page", source("210 10 290 30", ink)),
+            ("zero area", source("10 10 10 10", ink)),
+            ("same bytes as Off", source(rect, "q Q")),
+            ("same decoded bytes as Off", source(rect, "712051>", " /Filter /ASCIIHexDecode")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(visible(data), [True, False])
+                self.assertEqual(self.prepare(data, "1"), 0)
+                self.assertEqual(self.prepare(data, "1,2"), 0)
+                for selection in ("2", "1,2,2"):
+                    with self.subTest(selection=selection):
+                        self.assertEqual(self.prepare(data, selection), INVALID_INPUT)
+                self.refuse(data)
 
     def test_prepare_cannot_orphan_a_selected_button(self):
         named = delivery_pdf("/V /Pickup")
         nested = delivery_pdf("/V /Pickup", inherited=True)
+        equal = delivery_pdf("/V /Pickup", second="Pickup")
         for source, pages, code in [
             (button_pdf(field_state="/V /1"), "1,2", 0),
             (named, "1,2", 0),
@@ -244,9 +412,14 @@ class FieldSplitTest(unittest.TestCase):
             (nested, "1", 0),
             (nested, "2", INVALID_INPUT),
             (nested, "1,2,2", INVALID_INPUT),
+            (equal, "1,2", 0),
+            (equal, "1", 0),
+            (equal, "1,1,2", 0),
+            (equal, "2", INVALID_INPUT),
+            (equal, "1,2,2", INVALID_INPUT),
             (direct_widget_pdf(), "1,2", INVALID_INPUT),
         ]:
-            with self.subTest(pages=pages, nested=source is nested), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(pages=pages, nested=source is nested, equal=source is equal), tempfile.TemporaryDirectory() as temp:
                 folder = Path(temp)
                 (folder / SOURCE).write_bytes(source)
                 output = folder / "Delivery.pdf"
@@ -320,6 +493,31 @@ class FieldSplitTest(unittest.TestCase):
                 self.assertEqual(decode_text({**form, **local}["DA"]), APPEARANCE)
                 normal = part.get(part.get(local["AP"])["N"])
                 self.assertEqual(fonts(part, normal["Resources"]), {"Helv": expected["Helv"]})
+
+    def test_equivalent_default_font_tokens_survive_split(self):
+        import pymupdf
+
+        for selector in ("/Helv 15", "/H#65lv 15", "/Helv +15", "/Hel#76 +15.0"):
+            with self.subTest(selector=selector), tempfile.TemporaryDirectory() as temporary:
+                appearance = f"{selector} Tf 1 0 0 rg"
+                data = font_pdf_without_appearances(appearance)
+                directory = Path(temporary)
+                result = self.run_split(directory, data)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((directory / SOURCE).read_bytes(), data)
+                copies = sorted((directory / "parts").glob("*.pdf"))
+                self.assertEqual(len(copies), 2)
+                for path in copies:
+                    part = Document(path.read_bytes())
+                    form = part.get(part.catalog["AcroForm"])
+                    field = {**form, **self.local_widget(part)}
+                    self.assertIn("DA", field)
+                    self.assertEqual(decode_text(field["DA"]), appearance)
+                    with pymupdf.open(path) as pdf:
+                        spans = [span for block in pdf[0].get_text("dict")["blocks"]
+                                 for line in block.get("lines", []) for span in line["spans"]
+                                 if span["text"] == "ABC"]
+                        self.assertEqual([(s["size"], s["color"]) for s in spans], [(15, 0xFF0000)])
 
     def test_default_fonts_survive_without_appearance_streams(self):
         data = font_pdf_without_appearances()

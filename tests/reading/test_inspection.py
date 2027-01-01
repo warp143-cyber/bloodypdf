@@ -196,6 +196,56 @@ class InspectionTest(unittest.TestCase):
             self.assertIsInstance(json.loads(result.stdout or result.stderr), dict)
         return output
 
+    def test_report_redirection_preserves_inputs(self):
+        cases = [
+            ("inspect", "source.pdf"), ("chapters", "source.pdf"), ("annotations", "source.pdf"),
+            ("inspect", "-"),  # Inspection takes a literal path, even for a file named "-".
+            ("split", "source.pdf", "--before", "2", "--output-dir", "pages"),
+            ("split", "source.pdf", "--bookmarks", "--output-dir", "chapters"),
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                name = self.write(rich_pdf(), args[1])
+                source = self.directory / name
+                before = self.snapshot()
+                with source.open("ab") as report:
+                    result = subprocess.run([self.cli, *args, "--json"], cwd=self.directory,
+                                            stdout=report, stderr=subprocess.PIPE, timeout=TIMEOUT_SECONDS)
+                self.assertEqual(result.returncode, 4, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(before, self.snapshot())
+                control = subprocess.run([self.cli, *args, "--json"], cwd=self.directory,
+                                         capture_output=True, timeout=TIMEOUT_SECONDS)
+                self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+                self.assertTrue(json.loads(control.stdout))
+                self.assertEqual(source.read_bytes(), rich_pdf())
+
+    def test_report_redirection_preserves_input_on_usage_errors(self):
+        for command in (*COMMANDS, "split"):
+            with self.subTest(command=command):
+                name = self.write(rich_pdf())
+                args = (command, name, "--unknown")
+                self.assertIn("Usage", self.reject(*args))
+                before = self.snapshot()
+                with (self.directory / name).open("ab") as report:
+                    result = subprocess.run([self.cli, *args], cwd=self.directory,
+                                            stdout=subprocess.PIPE, stderr=report, timeout=TIMEOUT_SECONDS)
+                self.assertEqual(result.returncode, 4)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(before, self.snapshot())
+
+    def test_report_write_failure_never_reports_success(self):
+        name = self.write(rich_pdf())
+        cases = [(cmd, name, "--json") for cmd in COMMANDS] + [("--version",), ("--help",)]
+        for args in cases:
+            with self.subTest(args=args):
+                self.assertTrue(self.succeed(*args))
+                with (self.directory / self.write(b"", "empty")).open("rb") as unavailable:
+                    failed = subprocess.run([self.cli, *args], cwd=self.directory, stdout=unavailable,
+                                            stderr=subprocess.PIPE, timeout=TIMEOUT_SECONDS)
+                self.assertEqual(failed.returncode, 4, failed.stderr)
+                self.assertEqual((self.directory / name).read_bytes(), rich_pdf())
+
     def test_inspect_json_reports_properties_and_inventory(self):
         found = self.succeed_json("inspect", self.write(rich_pdf()))
         self.assertEqual(list(found), [*PROPERTY_KEYS, "inventory"])
@@ -325,6 +375,22 @@ class InspectionTest(unittest.TestCase):
         self.assertIn("document has no bookmarks", self.reject("chapters", name, "--json"))
         name = self.write(bookmark_pdf("/Dest [3 0 R /Fit] /Next 5 0 R"))
         self.reject("chapters", name, "--json")
+
+    def test_widget_parent_must_resolve_to_a_dictionary(self):
+        widget = "<< /Subtype /Widget /Parent 5 0 R >>"
+        page_entry = "/Annots [<< /Subtype /Text /Contents (first) >> 4 0 R]"
+        for parent, expected in (("<< /T (field) /V (HELLO) >>", ("field", "HELLO")),
+                                 ("null", (None, None)), (None, (None, None))):
+            with self.subTest(parent=parent):
+                data = plain_pdf(page_entry, [widget] + ([parent] if parent else []))
+                _, field = self.succeed_json("annotations", self.write(data))["annotations"]
+                self.assertEqual((field["name"], field["value"]), expected)
+        for parent in ("7", "[]", "<< /Parent (bad) >>"):
+            with self.subTest(parent=parent):
+                data = plain_pdf(page_entry, [widget, parent])
+                error = json.loads(self.reject("annotations", self.write(data), "--json"))
+                self.assertEqual(error["reason"], "invalid page tree: widget field parent is not a dictionary")
+                self.assertNotIn("annotations", error)
 
     def test_malformed_annotations_are_rejected(self):
         cases = {

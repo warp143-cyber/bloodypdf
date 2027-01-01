@@ -1,0 +1,397 @@
+namespace forms
+
+/// Field flag bits from the PDF specification. Their meaning depends on the
+/// field type, so each is only tested for the kind it belongs to.
+priv const TEXT_MULTILINE: u64 = 4096
+priv const TEXT_PASSWORD: u64 = 8192
+priv const TEXT_FILE_SELECT: u64 = 1048576
+priv const TEXT_COMB: u64 = 16777216
+priv const TEXT_RICH: u64 = 33554432
+priv const RADIO_NO_TOGGLE_OFF: u64 = 16384
+priv const CHOICE_MULTI_SELECT: u64 = 2097152
+
+/// Checks each submitted value against the widgets of the field it names.
+/// Returns at most one issue per submitted name, in submission order.
+/// Issues never contain the submitted value.
+priv fn validate_widgets(widgets: [Widget], values: Map<str, str>) -> Vec<Issue> {
+    let names = values.keys_view()
+    let submitted = values.values_view()
+    let groups = group_widgets(widgets, names)
+    let issues: Vec<Issue> = []
+    for i in 0..names.len() {
+        if validate_value(widgets, groups[i].view_of(), submitted[i]) is .Some(code) {
+            issues.push(Issue { name: names[i].clone(), code: code })
+        }
+    }
+    return issues
+}
+
+/// Groups widgets by their position in the submission, retaining page order.
+priv fn group_widgets(widgets: [Widget], names: [str]) -> Vec<Vec<u64>> {
+    let slots: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..names.len() {
+        slots.insert(names[i].clone(), i)
+        groups.push([])
+    }
+    // One pass groups the widgets, so no submitted name rescans the full list.
+    for i in 0..widgets.len() {
+        if slots.lookup(widgets[i].field.name) is .Some(slot) {
+            groups[slot].push(i)
+        }
+    }
+    groups
+}
+
+/// Returns the first error code for one value. `members` indexes the widgets
+/// that carry the submitted name.
+priv fn validate_value(widgets: [Widget], members: [u64], value: str) -> Option<str> {
+    if members.len() == 0 {
+        return .Some("unknown_field")
+    }
+    let first = members[0]
+    let read_only = false
+    let required = false
+    let supported = true
+    let max_length = std.u64.MAX
+    for i in 0..members.len() {
+        let index = members[i]
+        if i > 0 && !validate_same_field(widgets[first], widgets[index]) {
+            return .Some("ambiguous_field")
+        }
+        read_only = read_only || widgets[index].field.read_only
+        required = required || widgets[index].field.required
+            || (widgets[index].field.kind == "radio" && (widgets[index].flags & RADIO_NO_TOGGLE_OFF) != 0)
+        supported = supported && validate_is_supported(widgets[index])
+        if widgets[index].field.max_length is .Some(limit) {
+            if limit < max_length {
+                max_length = limit
+            }
+        }
+    }
+    if read_only {
+        return .Some("read_only")
+    }
+    if !supported {
+        return .Some("unsupported_field")
+    }
+    let is_off = validate_is_toggle(widgets[first]) && value == "Off"
+    if required && (is_off || value.is_empty()) {
+        return .Some("required")
+    }
+    if widgets[first].field.kind == "text" {
+        return validate_text(value, max_length, required)
+    }
+    if is_off || validate_is_offered(widgets, members, value) {
+        return .None
+    }
+    return .Some("invalid_choice")
+}
+
+/// Widgets sharing a name are one field only when they share an indirect owner.
+priv fn validate_same_field(a: Widget, b: Widget) -> bool {
+    return a.owner_num != 0 && a.owner_num == b.owner_num && a.field.kind == b.field.kind
+}
+
+priv fn validate_is_toggle(widget: Widget) -> bool {
+    return widget.field.kind == "checkbox" || widget.field.kind == "radio"
+}
+
+priv fn validate_is_supported(widget: Widget) -> bool {
+    if widget.field.kind == "text" {
+        let refused = TEXT_MULTILINE | TEXT_PASSWORD | TEXT_FILE_SELECT | TEXT_COMB | TEXT_RICH
+        return (widget.flags & refused) == 0
+    }
+    if widget.field.kind == "combo" || widget.field.kind == "list" {
+        return (widget.flags & CHOICE_MULTI_SELECT) == 0
+    }
+    return validate_is_toggle(widget)
+}
+
+/// An export value must identify one exclusive radio button unambiguously.
+/// Only a group that selects in unison can activate several matching buttons.
+priv fn validate_is_offered(widgets: [Widget], members: [u64], value: str) -> bool {
+    let found = false
+    let exclusive = false
+    for i in 0..members.len() {
+        let index = members[i]
+        for j in 0..widgets[index].field.choices.len() {
+            if widgets[index].field.choices[j].value != value { continue }
+            if widgets[index].field.kind != "radio" {
+                return validate_has_one_label(widgets[index].field.choices.view_of(), value)
+            }
+            if (widgets[index].flags & RADIO_IN_UNISON) == 0 { exclusive = true }
+            if found && exclusive { return false }
+            found = true
+            break
+        }
+    }
+    return found
+}
+
+/// Options that share a value but show different labels cannot be told apart.
+priv fn validate_has_one_label(choices: [Choice], value: str) -> bool {
+    let first: Option<u64> = .None
+    for i in 0..choices.len() {
+        if choices[i].value != value { continue }
+        if first is .Some(j) {
+            if choices[i].label != choices[j].label { return false }
+        } else {
+            first = .Some(i)
+        }
+    }
+    return first is .Some(_)
+}
+
+/// Counts characters rather than bytes, because MaxLen limits characters.
+priv fn validate_text(value: str, max_length: u64, required: bool) -> Option<str> {
+    let count: u64 = 0
+    let printable = true
+    let blank = true
+    for c in value.chars() {
+        count += 1
+        // Both the ordinary space and the WinAnsi nonbreaking space are printable.
+        if c != 32 && c != 160 { blank = false }
+        printable = printable && validate_is_printable(c)
+    }
+    if required && blank { return .Some("required") }
+    if count > max_length {
+        return .Some("too_long")
+    }
+    if !printable {
+        return .Some("unsupported_text")
+    }
+    return .None
+}
+
+/// Accepts printable ASCII and U+00A0 to U+00FF except the soft hyphen, U+00AD.
+priv fn validate_is_printable(c: u32) -> bool {
+    return (c >= 32 && c <= 126) || (c >= 160 && c <= 255 && c != 173)
+}
+
+/// Loads an object from a minimal document, since widgets need object handles.
+priv fn validate_sample_id() -> pdf.ObjId fails { pdf.Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("%PDF-1.4\n")
+    bytes.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    bytes.push_str("2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+    bytes.push_str("xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n")
+    bytes.push_str("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n110\n%%EOF\n")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    return pdf.get_obj(bytes.view_of(), mut doc, 1)?
+}
+
+priv fn validate_sample(name: str, kind: str, owner_num: u32, exports: [str]) -> Widget fails { pdf.Error } {
+    let id = validate_sample_id()?
+    let choices: Vec<Choice> = []
+    for i in 0..exports.len() {
+        choices.push(Choice { value: exports[i].clone(), label: "label of ${exports[i]}" })
+    }
+    return Widget {
+        field: Field {
+            page: 1,
+            name: name.clone(),
+            kind: kind.clone(),
+            value: .None,
+            bounds: [],
+            choices: choices,
+            read_only: false,
+            required: false,
+            max_length: .None,
+        },
+        widget_num: owner_num,
+        owner_num: owner_num,
+        flags: 0,
+        dict: id,
+        owner: id,
+    }
+}
+
+/// Validates one value and returns its error code, or "ok".
+priv fn validate_outcome(widgets: [Widget], name: str, value: str) -> str {
+    let values: Map<str, str> = Map.new()
+    values.insert(name.clone(), value.clone())
+    let issues = validate_widgets(widgets, values)
+    if issues.is_empty() {
+        return "ok"
+    }
+    if issues.len() != 1 || issues[0].name != name {
+        return "unexpected issues"
+    }
+    return issues[0].code.clone()
+}
+
+priv fn validate_flag_outcome(kind: str, flags: u64) -> str fails { pdf.Error } {
+    let widget = validate_sample("a", kind, 4, ["x"])?
+    widget.flags = flags
+    let widgets: Vec<Widget> = [widget]
+    return validate_outcome(widgets.view_of(), "a", "x")
+}
+
+test "validate accepts a partial update" {
+    let widgets: Vec<Widget> = [
+        validate_sample("a", "text", 4, [])?,
+        validate_sample("b", "combo", 5, ["x"])?,
+    ]
+    assert(validate_outcome(widgets.view_of(), "a", "hello") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "") == "ok")
+    assert(validate_outcome(widgets.view_of(), "missing", "hello") == "unknown_field")
+}
+
+test "validate reports issues in submission order" {
+    let widgets: Vec<Widget> = [
+        validate_sample("a", "combo", 4, ["x"])?,
+        validate_sample("b", "text", 5, [])?,
+        validate_sample("c", "signature", 6, [])?,
+    ]
+    let values: Map<str, str> = Map.new()
+    values.insert("missing", "1")
+    values.insert("c", "2")
+    values.insert("b", "3")
+    values.insert("a", "4")
+    let issues = validate_widgets(widgets.view_of(), values)
+    assert(issues.len() == 3)
+    assert(issues[0].name == "missing" && issues[0].code == "unknown_field")
+    assert(issues[1].name == "c" && issues[1].code == "unsupported_field")
+    assert(issues[2].name == "a" && issues[2].code == "invalid_choice")
+}
+
+test "validate limits text by characters" {
+    let widget = validate_sample("a", "text", 4, [])?
+    widget.field.max_length = .Some(3)
+    let widgets: Vec<Widget> = [widget]
+    assert(validate_outcome(widgets.view_of(), "a", "éÿ~") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "abcd") == "too_long")
+}
+
+test "validate refuses text outside the supported characters" {
+    let widgets: Vec<Widget> = [validate_sample("a", "text", 4, [])?]
+    assert(validate_outcome(widgets.view_of(), "a", "a\nb") == "unsupported_text")
+    assert(validate_outcome(widgets.view_of(), "a", "Ā") == "unsupported_text")
+    let hyphen: Vec<u8> = [194, 173]
+    let soft_hyphen = std.text.from_utf8_slice(hyphen.view_of())?
+    assert(validate_outcome(widgets.view_of(), "a", soft_hyphen) == "unsupported_text")
+}
+
+test "validate character boundaries" {
+    assert(!validate_is_printable(31))
+    assert(validate_is_printable(32))
+    assert(validate_is_printable(126))
+    assert(!validate_is_printable(127))
+    assert(!validate_is_printable(159))
+    assert(validate_is_printable(160))
+    assert(!validate_is_printable(173))
+    assert(validate_is_printable(255))
+    assert(!validate_is_printable(256))
+}
+
+test "validate matches exact export values" {
+    let widgets: Vec<Widget> = [
+        validate_sample("a", "combo", 4, ["x", "y"])?,
+        validate_sample("b", "list", 5, ["x", "y"])?,
+    ]
+    assert(validate_outcome(widgets.view_of(), "a", "y") == "ok")
+    assert(validate_outcome(widgets.view_of(), "b", "x") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "label of x") == "invalid_choice")
+    assert(validate_outcome(widgets.view_of(), "b", "X") == "invalid_choice")
+    assert(validate_outcome(widgets.view_of(), "a", "Off") == "invalid_choice")
+    assert(validate_outcome(widgets.view_of(), "a", "") == "invalid_choice")
+}
+
+test "validate refuses a value that two different options share" {
+    for kind in ["combo", "list"] {
+        let widget = validate_sample("a", kind, 4, ["x", "y", "y"])?
+        let widgets: Vec<Widget> = [widget]
+        assert(validate_outcome(widgets.view_of(), "a", "y") == "ok")
+        widgets[0].field.choices[2].label = "another label"
+        assert(validate_outcome(widgets.view_of(), "a", "y") == "invalid_choice")
+        assert(validate_outcome(widgets.view_of(), "a", "x") == "ok")
+    }
+}
+
+test "validate combines the options of radio widgets" {
+    let widgets: Vec<Widget> = [
+        validate_sample("a", "radio", 4, ["x"])?,
+        validate_sample("b", "checkbox", 5, ["Yes"])?,
+        validate_sample("a", "radio", 4, ["y"])?,
+    ]
+    assert(validate_outcome(widgets.view_of(), "a", "x") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "y") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "Off") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "Yes") == "invalid_choice")
+    assert(validate_outcome(widgets.view_of(), "b", "Yes") == "ok")
+    assert(validate_outcome(widgets.view_of(), "b", "") == "invalid_choice")
+}
+
+test "validate requires one indirect owner for a shared name" {
+    let different: Vec<Widget> = [
+        validate_sample("a", "text", 4, [])?,
+        validate_sample("a", "text", 5, [])?,
+    ]
+    assert(validate_outcome(different.view_of(), "a", "x") == "ambiguous_field")
+    let direct: Vec<Widget> = [
+        validate_sample("a", "text", 0, [])?,
+        validate_sample("a", "text", 0, [])?,
+    ]
+    assert(validate_outcome(direct.view_of(), "a", "x") == "ambiguous_field")
+    let mixed: Vec<Widget> = [
+        validate_sample("a", "text", 4, [])?,
+        validate_sample("a", "combo", 4, ["x"])?,
+    ]
+    assert(validate_outcome(mixed.view_of(), "a", "x") == "ambiguous_field")
+    let single: Vec<Widget> = [validate_sample("a", "text", 0, [])?]
+    assert(validate_outcome(single.view_of(), "a", "x") == "ok")
+}
+
+test "validate refuses empty required fields" {
+    let text = validate_sample("a", "text", 4, [])?
+    text.field.required = true
+    let checkbox = validate_sample("b", "checkbox", 5, ["Yes"])?
+    checkbox.field.required = true
+    let combo = validate_sample("c", "combo", 6, ["Off"])?
+    combo.field.required = true
+    let widgets: Vec<Widget> = [text, checkbox, combo]
+    assert(validate_outcome(widgets.view_of(), "a", "") == "required")
+    assert(validate_outcome(widgets.view_of(), "a", "   ") == "required")
+    assert(validate_outcome(widgets.view_of(), "a", " a ") == "ok")
+    assert(validate_outcome(widgets.view_of(), "a", "Off") == "ok")
+    assert(validate_outcome(widgets.view_of(), "b", "") == "required")
+    assert(validate_outcome(widgets.view_of(), "b", "Off") == "required")
+    assert(validate_outcome(widgets.view_of(), "b", "Yes") == "ok")
+    assert(validate_outcome(widgets.view_of(), "c", "") == "required")
+    assert(validate_outcome(widgets.view_of(), "c", "Off") == "ok")
+}
+
+test "validate refuses a field with any read-only widget" {
+    let locked = validate_sample("a", "radio", 4, ["y"])?
+    locked.field.read_only = true
+    let widgets: Vec<Widget> = [validate_sample("a", "radio", 4, ["x"])?, locked]
+    assert(validate_outcome(widgets.view_of(), "a", "x") == "read_only")
+}
+
+test "validate refuses unsupported kinds and flags" {
+    assert(validate_flag_outcome("signature", 0)? == "unsupported_field")
+    assert(validate_flag_outcome("button", 0)? == "unsupported_field")
+    assert(validate_flag_outcome("unknown", 0)? == "unsupported_field")
+    assert(validate_flag_outcome("text", TEXT_MULTILINE)? == "unsupported_field")
+    assert(validate_flag_outcome("text", TEXT_PASSWORD)? == "unsupported_field")
+    assert(validate_flag_outcome("text", TEXT_FILE_SELECT)? == "unsupported_field")
+    assert(validate_flag_outcome("text", TEXT_COMB)? == "unsupported_field")
+    assert(validate_flag_outcome("text", TEXT_RICH)? == "unsupported_field")
+    assert(validate_flag_outcome("combo", CHOICE_MULTI_SELECT)? == "unsupported_field")
+    assert(validate_flag_outcome("list", CHOICE_MULTI_SELECT)? == "unsupported_field")
+}
+
+test "validate reads flags by field kind" {
+    // The rich text bit means radios in unison on a radio field.
+    assert(validate_flag_outcome("radio", TEXT_RICH)? == "ok")
+    assert(validate_flag_outcome("text", CHOICE_MULTI_SELECT)? == "ok")
+}
+
+test "a radio group can forbid clearing without requiring an answer" {
+    let widget = validate_sample("color", "radio", 3, ["blue"])?
+    widget.flags = RADIO_NO_TOGGLE_OFF
+    let widgets = [widget]
+    assert(validate_outcome(widgets, "color", "blue") == "ok")
+    assert(validate_outcome(widgets, "color", "Off") == "required")
+}

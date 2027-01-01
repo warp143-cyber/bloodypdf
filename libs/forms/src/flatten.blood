@@ -1,0 +1,89 @@
+namespace forms
+
+/// Paints the existing form appearances into a new revision. Earlier values remain recoverable.
+pub fn flatten(data: [u8]) -> Vec<u8> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let widgets = scan_widgets(data, mut doc, pages.view_of())?
+    if widgets.is_empty() { fail .Unsupported { what: "no form widgets to flatten" } }
+    let _ = check_form_tree_for(data, mut doc, widgets.view_of(), "flattening")?
+    check_toggle_groups(data, mut doc, widgets.view_of())?
+    let .Some((number, generation)) = doc.root_ref else { fail .InvalidTrailer }
+    if generation != 0 { fail .Unsupported { what: "nonzero catalog generation" } }
+    let catalog = pdf.get_obj(data, mut doc, number)?
+    let edits = revisions.start_edits(data, doc)?
+    let updated = patched_dict(data, doc, catalog, ["AcroForm"], [])?
+    revisions.replace_object(mut edits, number, move updated)?
+
+    let groups = page_groups(data, mut doc, pages.view_of(), widgets.view_of())?
+    let checks = start_appearance_checks()
+    let balances = start_overlay_balances()
+    let initial = pdf.arena_mark(doc.arena)
+    for i in 0..groups.len() {
+        flatten_group(data, mut doc, pages.view_of(), widgets.view_of(), groups[i].view_of(), mut checks, mut balances, mut edits)?
+        check_form_arena(doc, initial)?
+    }
+    let result = revisions.finish_edits(data, mut doc, edits)?
+    verify_flatten(result.view_of(), pages.len())?
+    return move result
+}
+
+priv fn flatten_group(
+    data: [u8],
+    mut doc: pdf.Doc,
+    pages: [pdf.PageInfo],
+    widgets: [Widget],
+    ranges: [WidgetRange],
+    mut checks: AppearanceChecks,
+    mut balances: OverlayBalances,
+    mut edits: revisions.Edits,
+) fails { pdf.Error } {
+    let initial = pdf.arena_mark(doc.arena)
+    let marks: Vec<Placement> = []
+    let ends: Vec<u64> = []
+    for i in 0..ranges.len() {
+        for cursor in ranges[i].start..ranges[i].end {
+            if placement(data, mut doc, widgets[cursor], mut checks)? is .Some(mark) {
+                marks.push(move mark)
+            }
+            check_form_arena(doc, initial)?
+        }
+        ends.push(marks.len())
+    }
+
+    // Pages with the same effective resources get a single merged dictionary.
+    // Their content streams still draw only the appearances of their own widgets.
+    let plan = group_overlay(data, mut doc, pages[ranges[0].page], marks.view_of())?
+    let resources = plan.resources
+    if marks.is_empty() {
+        resources = []
+    } else if ranges.len() > 1 {
+        let number = revisions.new_object(mut edits, move resources)?
+        resources = std.bytes.of_str("$number 0 R")
+    }
+    let start: u64 = 0
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        let page = pages[range.page]
+        let dict = pdf.get_obj(data, mut doc, page.obj_num)?
+        let others = remaining_annotations(data, mut doc, dict, widgets[range.start..range.end])?
+        let drawing = overlay_commands(plan.commands.view_of()[start..ends[i]])
+        let overlay = PageOverlay { resources: resources.clone(), drawing: move drawing }
+        overlay_page(data, mut doc, page, overlay, .Some(move others), mut balances, mut edits)?
+        check_form_arena(doc, initial)?
+        start = ends[i]
+    }
+}
+
+priv fn verify_flatten(data: [u8], count: u64) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    if pages.len() != count { fail .InvalidPageTree { msg: "page count changed" } }
+    let .Some((number, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let catalog = pdf.get_obj(data, mut doc, number)?
+    if tree_raw(data, doc, catalog, "AcroForm").is_some() {
+        fail .InvalidPageTree { msg: "form still present after flattening" }
+    }
+    let widgets = scan_widgets(data, mut doc, pages.view_of())?
+    if !widgets.is_empty() { fail .InvalidPageTree { msg: "form widget still present" } }
+}

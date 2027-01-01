@@ -30,6 +30,8 @@ priv struct EmbeddedItem {
     priv description: str,
     /// A complete stream object body without its object header and `endobj`.
     priv stream: Vec<u8>,
+    /// Only present when /UF has its own stream rather than sharing /F.
+    priv unicode_stream: Option<Vec<u8>> = .None,
 }
 
 /// The work and output still allowed while reading one document.
@@ -94,6 +96,7 @@ priv fn embedded_bytes_used(files: Vec<EmbeddedItem>) -> u64 {
     let used: u64 = 0
     for i in 0..files.len() {
         used += files[i].name.len() + files[i].file.len() + files[i].unicode_file.len() + files[i].description.len() + files[i].stream.len()
+        if files[i].unicode_stream is .Some(other) { used += other.len() }
     }
     return used
 }
@@ -192,18 +195,20 @@ priv fn embedded_read_file(
     let .Some(key) = embedded_element(data, mut doc, mut scan, at)? else { return .None }
     let .Some(spec) = embedded_element(data, mut doc, mut scan, at + 1)? else { return .None }
     let .Some(versions) = embedded_child(data, mut doc, mut scan, spec.id, "EF")? else { return .None }
-    let source = embedded_child(data, mut doc, mut scan, versions.id, "F")?
-    if source.is_none() {
-        source = embedded_child(data, mut doc, mut scan, versions.id, "UF")?
+    let plain = embedded_child(data, mut doc, mut scan, versions.id, "F")?
+    let unicode = embedded_child(data, mut doc, mut scan, versions.id, "UF")?
+    let source = plain ?? (unicode ?? return .None)
+    let .Some(first) = embedded_payload(data, mut doc, mut scan, source.id)? else { return .None }
+    let second: Option<EmbeddedPayload> = .None
+    let required = first.payload.len + EMBEDDED_HEADER_BYTES
+    if unicode is .Some(other) {
+        if other.id != source.id {
+            let .Some(next) = embedded_payload(data, mut doc, mut scan, other.id)? else { return .None }
+            required += next.payload.len + EMBEDDED_HEADER_BYTES
+            second = .Some(next)
+        }
     }
-    let .Some(stream) = source else { return .None }
-    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, stream.id) else {
-        return .None
-    }
-    if data_len > scan.bytes_left {
-        return .None
-    }
-    let .Some(filter) = embedded_filter(data, mut doc, mut scan, dict)? else { return .None }
+    if required > scan.bytes_left { return .None }
     let .Some(name) = embedded_text(data, doc, mut scan, key.id)? else { return .None }
     let description = embedded_spec_text(data, mut doc, mut scan, spec.id, "Desc")?
     let file = embedded_spec_text(data, mut doc, mut scan, spec.id, "F")?
@@ -211,17 +216,45 @@ priv fn embedded_read_file(
 
     // Checked before the payload is copied, so refused files stay cheap.
     let text_bytes = name.len() + file.len() + unicode_file.len() + description.len()
-    if data_len + text_bytes + EMBEDDED_HEADER_BYTES > scan.bytes_left {
+    if required + text_bytes > scan.bytes_left { return .None }
+    let stream = embedded_stream_body(data, mut doc, mut scan, first)?
+    let unicode_stream: Option<Vec<u8>> = .None
+    if second is .Some(next) {
+        let body = embedded_stream_body(data, mut doc, mut scan, next)?
+        scan.bytes_left -= body.len()
+        unicode_stream = .Some(move body)
+    }
+    scan.bytes_left -= stream.len() + text_bytes
+    return .Some(EmbeddedItem { name, file, unicode_file, description, stream, unicode_stream })
+}
+
+/// Validate both streams and their combined size before copying either payload.
+priv struct EmbeddedPayload {
+    priv dict: pdf.ObjId,
+    priv payload: pdf.ByteSpan,
+    priv filter: str,
+}
+
+priv fn embedded_payload(
+    data: [u8], mut doc: pdf.Doc, mut scan: EmbeddedScan, id: pdf.ObjId,
+) -> Option<EmbeddedPayload> fails { pdf.Error } {
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, id) else {
         return .None
     }
-    let out = std.bytes.Bytes.with_capacity(data_len + EMBEDDED_HEADER_BYTES)
-    embedded_write_dict(mut out, data, mut doc, mut scan, dict, data_len, filter)?
-    out.push_str("\nstream\n")
+    let .Some(filter) = embedded_filter(data, mut doc, mut scan, dict)? else { return .None }
     let payload = pdf.ByteSpan { src: data_src, start: data_start, len: data_len }
-    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), payload)
+    return .Some(EmbeddedPayload { dict, payload, filter })
+}
+
+priv fn embedded_stream_body(
+    data: [u8], mut doc: pdf.Doc, mut scan: EmbeddedScan, source: EmbeddedPayload,
+) -> Vec<u8> fails { pdf.Error } {
+    let out = std.bytes.Bytes.with_capacity(source.payload.len + EMBEDDED_HEADER_BYTES)
+    embedded_write_dict(mut out, data, mut doc, mut scan, source.dict, source.payload.len, source.filter)?
+    out.push_str("\nstream\n")
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), source.payload)
     out.push_str("\nendstream")
-    scan.bytes_left -= out.len() + text_bytes
-    return .Some(EmbeddedItem { name, file, unicode_file, description, stream: out.into_vec() })
+    return out.into_vec()
 }
 
 /// Preserve usable file names and descriptions independently of the tree key.
@@ -379,8 +412,8 @@ priv fn embedded_load(
         _ => .None,
     }
     let target: Option<pdf.ObjId> = .Some(value)
-    if obj_num is .Some(num) {
-        target = match (try pdf.get_obj(data, mut doc, num)) {
+    if obj_num.is_some() {
+        target = match (try pdf.resolve_obj(data, mut doc, value)) {
             .Ok(id) => .Some(id),
             .Err(error) => null_if_missing(move error)?,
         }
@@ -547,4 +580,19 @@ test "attachments count files from earlier inputs" {
     assert(files.len() == 1)
     assert(embedded_sample(mut files, tree, extras, 2, EMBEDDED_MAX_BYTES)?)
     assert(files.len() == 2)
+}
+
+test "attachments count both file streams without charging shared data twice" {
+    let tree = embedded_tree("/Names [(a) << /EF << /F 4 0 R /UF 5 0 R >> >>]")
+    let streams: Vec<str> = ["<< /Length 3 >>\nstream\nabc\nendstream", "<< /Length 3 >>\nstream\nxyz\nendstream"]
+    let one = EMBEDDED_HEADER_BYTES + 4
+    assert(embedded_outcome_within(tree, streams, 1, one) == "partial")
+    assert(embedded_outcome_within(tree, streams, 1, one * 2) == "all a:")
+    let shared = embedded_tree("/Names [(a) << /EF << /F 4 0 R /UF 4 0 R >> >>]")
+    assert(embedded_outcome_within(shared, streams, 1, one) == "all a:")
+    let unsupported: Vec<str> = [
+        "<< /Length 3 >>\nstream\nabc\nendstream",
+        "<< /Length 3 /Filter /Unknown >>\nstream\nxyz\nendstream",
+    ]
+    assert(embedded_outcome(tree, unsupported) == "partial")
 }

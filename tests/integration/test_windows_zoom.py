@@ -24,6 +24,16 @@ LIBRARIES = (
 TIME_LIMIT = 400  # The program takes about two minutes.
 
 
+SUCCESS = rf"(?m)^{NAME}: [1-9][0-9]* checks passed\n?\Z"
+
+
+class FixtureReportTest(unittest.TestCase):
+    def test_zero_checks_are_rejected(self):
+        self.assertRegex(f"Memory at 96 DPI\n{NAME}: 5 checks passed\n", SUCCESS)
+        self.assertNotRegex(f"{NAME}: 0 checks passed\n", SUCCESS)
+        self.assertNotRegex(f"{NAME}: 5 checks passed but failed\n", SUCCESS)
+
+
 def compiler():
     chosen = os.environ.get("BLOODYPDF_WINDOWS_CC")
     if chosen:
@@ -81,7 +91,7 @@ class WindowsZoomTest(unittest.TestCase):
             capture_output=True, text=True, timeout=TIME_LIMIT, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertRegex(result.stdout, rf"{NAME}: \d+ checks passed")
+        self.assertRegex(result.stdout, SUCCESS)
 
 
 if __name__ == "__main__":

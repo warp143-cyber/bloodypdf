@@ -33,7 +33,7 @@ pub fn mark_hidden(data: [u8]) -> Outcome {
         .Ok(doc) => { return mark_document(body, Source { doc, work: 0 }) }
         .Err(_) => {}
     }
-    if start >= HEADER_BYTES {
+    if start >= HEADER_BYTES && body.len() >= HEADER_BYTES {
         // The table counts from the first byte, so the header moves there instead.
         let moved = data.to_vec()
         for i in 0..HEADER_BYTES { moved[i] = data[start + i] }
@@ -70,7 +70,7 @@ priv fn mark_document(data: [u8], move source: Source) -> Outcome {
     }
     let digest = std.enc.hex_32(std.crypto.sha256(data))
     let name = "bloodypdf:hidden:${digest[0..32]}"
-    return match (try write_marks(data, source, mut marks, name)) {
+    return match (try write_marks(data, mut source, mut marks, name)) {
         .Ok(updated) => Outcome { marked: .Some(move updated), name, checked: marks.complete },
         .Err(_) => Outcome { marked: .None, checked: false },
     }
@@ -92,8 +92,8 @@ priv fn read_catalog(data: [u8], mut source: Source) -> Catalog fails { pdf.Erro
 }
 
 /// Appends the update. An object that cannot be written again stays as it is.
-priv fn write_marks(data: [u8], source: Source, mut marks: Marks, name: str) -> Vec<u8> fails { pdf.Error } {
-    let edits = revisions.start_edits(source.doc)?
+priv fn write_marks(data: [u8], mut source: Source, mut marks: Marks, name: str) -> Vec<u8> fails { pdf.Error } {
+    let edits = revisions.start_edits(data, source.doc)?
     let blank = "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream"
     for number in marks.emptied.items_view() {
         let stored = try revisions.replace_object(mut edits, number, std.bytes.of_str(blank))
@@ -105,7 +105,7 @@ priv fn write_marks(data: [u8], source: Source, mut marks: Marks, name: str) -> 
         let stored = try rewrite(data, source.doc, marks.named, name, mut edits, number, root)
         if stored is .Err(_) { marks.complete = false }
     }
-    return revisions.finish_edits(data, source.doc, edits)?
+    return revisions.finish_edits(data, mut source.doc, edits)?
 }
 
 /// Writes one object again with the reserved name on every marked dictionary.

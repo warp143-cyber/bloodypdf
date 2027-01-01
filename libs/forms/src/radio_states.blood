@@ -1,0 +1,713 @@
+namespace forms
+
+/// The RadiosInUnison field flag, which is bit 26. It only applies to radio fields.
+priv const RADIO_IN_UNISON: u64 = 33554432
+
+/// Checks the selected states of each checkbox and radio field across all pages.
+/// A selected field needs at least one widget that shows its value, and no widget
+/// may show another value. Only one radio widget may be selected, unless the
+/// field turns on its radio buttons in unison.
+/// The caller has already checked the form tree, so every owner number is usable
+/// and `widgets` holds all widgets of each field.
+priv fn check_toggle_groups(data: [u8], mut doc: pdf.Doc, widgets: [Widget]) fails { pdf.Error } {
+    let initial = pdf.arena_mark(doc.arena)
+    // Owners whose value selects a state.
+    let expected: Set<u32> = Set.new()
+    // Owners with a selected widget, and whether that widget allows others.
+    let selected: Map<u32, bool> = Map.new()
+    for i in 0..widgets.len() {
+        if !validate_is_toggle(widgets[i]) {
+            continue
+        }
+        let owner = widgets[i].owner_num
+        let value = placement_button_value(widgets[i])
+        if value != "Off" {
+            expected.insert(owner)
+        }
+        let state = placement_state(data, mut doc, widgets[i])?
+        check_form_arena(doc, initial)?
+        if state == "Off" {
+            continue
+        }
+        if state != value {
+            fail .Unsupported { what: "a button whose appearance state conflicts with its value" }
+        }
+        // Checkboxes that share a value are always selected together.
+        let shared = widgets[i].field.kind != "radio" || (widgets[i].flags & RADIO_IN_UNISON) != 0
+        if selected.lookup(owner) is .Some(first_shared) {
+            if !first_shared || !shared {
+                fail .Unsupported { what: "a radio field with several selected buttons" }
+            }
+        }
+        selected.insert(owner, shared)
+    }
+    // Every selected owner is also expected, so equal counts mean equal sets.
+    if selected.len() != expected.len() {
+        fail .Unsupported { what: "a button field whose value selects none of its widgets" }
+    }
+}
+
+/// A shared appearance can be compared against a different Off stream on each widget.
+/// Cache the drawing summary, never the result of a comparison.
+priv struct ButtonInk {
+    priv marks: Vec<str>,
+    priv painted: Map<str, bool>,
+}
+
+priv fn button_add(mut ink: ButtonInk, move mark: str) {
+    if !ink.painted.contains(mark) {
+        ink.painted.insert(mark.clone(), true)
+        ink.marks.push(move mark)
+    }
+}
+
+@derive(Copy)
+priv struct ButtonColors {
+    priv fill: u64,
+    priv stroke: u64,
+    priv x: f64,
+    priv y: f64,
+    priv clip: GeometryBox,
+}
+
+priv struct ButtonState {
+    priv colors: ButtonColors,
+    priv width: f64,
+}
+
+priv const BUTTON_WHITE: u64 = 16777215
+
+/// Normalize ordinary device colors, so 0 g and 0 0 0 rg agree.
+priv fn button_color(numbers: [f64]) -> u64 {
+    let rgb: u64 = 0
+    for j in 0..3 {
+        let value = numbers[if numbers.len() == 1 { 0 } else { j }]
+        if numbers.len() == 4 { value = 1.0 - geometry_min(1.0, value + numbers[3]) }
+        rgb = rgb * 256 + (value * 255.0 + 0.5).to_u64()
+    }
+    if rgb / 65536 > 204 && (rgb / 256) % 256 > 204 && rgb % 256 > 204 { return BUTTON_WHITE }
+    return rgb
+}
+
+priv fn button_contains(outer: GeometryBox, inner: GeometryBox) -> bool {
+    return outer.left <= inner.left && outer.bottom <= inner.bottom
+        && outer.right >= inner.right && outer.top >= inner.top
+}
+
+@derive(Copy)
+priv struct ButtonLayer {
+    priv bounds: GeometryBox,
+    priv color: u64,
+}
+
+priv fn button_union(a: GeometryBox, b: GeometryBox) -> GeometryBox {
+    return GeometryBox {
+        left: geometry_min(a.left, b.left), bottom: geometry_min(a.bottom, b.bottom),
+        right: geometry_max(a.right, b.right), top: geometry_max(a.top, b.top),
+    }
+}
+
+/// The last enclosing opaque fill determines the backdrop. A partial overlap
+/// or a repaint that could erase an earlier mark needs a renderer.
+priv fn button_backdrop(layers: [ButtonLayer], bounds: GeometryBox) -> Option<u64> {
+    let i = layers.len()
+    while (i > 0) {
+        i -= 1
+        let prior = layers[i].bounds
+        if button_contains(prior, bounds) { return .Some(layers[i].color) }
+        if bounds.left < prior.right && prior.left < bounds.right
+            && bounds.bottom < prior.top && prior.bottom < bounds.top { return .None }
+    }
+    return .Some(BUTTON_WHITE)
+}
+
+priv fn button_segment(x: f64, y: f64, end_x: f64, end_y: f64) -> str {
+    if x < end_x || (x == end_x && y < end_y) { return "segment $x $y $end_x $end_y" }
+    return "segment $end_x $end_y $x $y"
+}
+
+priv fn button_inset(frames: [GeometryBox], mark: GeometryBox) -> bool {
+    for j in 0..frames.len() {
+        let frame = frames[j]
+        if mark.left <= frame.left || mark.bottom <= frame.bottom
+            || mark.right >= frame.right || mark.top >= frame.top { return false }
+    }
+    return true
+}
+
+/// A quarter oval starts and ends with perpendicular, axis-aligned
+/// tangents. Require four equal quadrants with continuous tangents.
+@derive(Copy)
+priv struct ButtonQuarters {
+    priv count: u64,
+    priv dx: f64,
+    priv dy: f64,
+    priv vertical: bool,
+}
+
+priv fn button_quarter(
+    mut quarters: ButtonQuarters, x: f64, y: f64, ax: f64, ay: f64,
+    bx: f64, by: f64, end_x: f64, end_y: f64,
+) {
+    let dx = end_x - x
+    let dy = end_y - y
+    if dx == 0.0 || dy == 0.0 { return }
+    let vertical = ax == x && by == end_y
+    if !vertical && !(ay == y && bx == end_x) { return }
+    let horizontal_ratio = if vertical { (end_x - bx) / dx } else { (ax - x) / dx }
+    let vertical_ratio = if vertical { (ay - y) / dy } else { (end_y - by) / dy }
+    if horizontal_ratio < 0.5 || horizontal_ratio > 0.6
+        || vertical_ratio < 0.5 || vertical_ratio > 0.6 { return }
+    if quarters.count > 0 {
+        if quarters.vertical == vertical { return }
+        if vertical {
+            if dx != -quarters.dx || dy != quarters.dy { return }
+        } else if dx != quarters.dx || dy != -quarters.dy { return }
+    }
+    quarters.count += 1
+    quarters.dx = dx
+    quarters.dy = dy
+    quarters.vertical = vertical
+}
+
+priv const BUTTON_MARK_ERROR: str = "a selected button without a distinct visible mark"
+
+priv fn button_check_mark(
+    data: [u8], mut doc: pdf.Doc, states: pdf.ObjId, selected: PlacementStream, mut checks: AppearanceChecks,
+) fails { pdf.Error } {
+    let on = button_ink(data, mut doc, selected, mut checks)?
+    if placement_stream(data, mut doc, states, "Off")? is .Some(stream) {
+        let off = button_ink(data, mut doc, stream, mut checks)?
+        for i in 0..checks.marks[on].marks.len() {
+            if !checks.marks[off].painted.contains(checks.marks[on].marks[i]) { return }
+        }
+    } else if !checks.marks[on].marks.is_empty() {
+        return
+    }
+    fail .Unsupported { what: BUTTON_MARK_ERROR }
+}
+
+priv fn button_ink(
+    data: [u8], mut doc: pdf.Doc, stream: PlacementStream, mut checks: AppearanceChecks,
+) -> u64 fails { pdf.Error } {
+    if checks.buttons.lookup(stream.number) is .Some(ink) { return ink }
+    let content = placement_content(data, doc, stream)?
+    if content.len() > checks.remaining {
+        fail .LimitExceeded { what: "decoded form appearances" }
+    }
+    checks.remaining -= content.len()
+    let .Some(id) = inherited_lookup(data, mut doc, stream.dict, "BBox")? else {
+        fail .InvalidPageTree { msg: "a form appearance has no BBox" }
+    }
+    let corners = geometry_numbers(data, mut doc, id, 4)?
+    let box = geometry_box(corners.view_of())?
+    let .Some(ink) = button_drawing(content.view_of(), box) else {
+        fail .Unsupported { what: BUTTON_MARK_ERROR }
+    }
+    let slot = checks.marks.len()
+    checks.marks.push(move ink)
+    checks.buttons.insert(stream.number, slot)
+    return slot
+}
+
+/// Compare distinct painted segments rather than counting a frame present in both states.
+/// Refuse drawing modes we cannot check, such as nonrectangular clipping or transparency.
+priv fn button_drawing(content: [u8], box: GeometryBox) -> Option<ButtonInk> {
+    let ink = ButtonInk { marks: [], painted: Map.new() }
+    let colors = ButtonColors { fill: 0, stroke: 0, x: 0.0, y: 0.0, clip: box }
+    let layers: Vec<ButtonLayer> = []
+    let frames: Vec<GeometryBox> = []
+    let detail = false
+    let quarters = ButtonQuarters { count: 0, dx: 0.0, dy: 0.0, vertical: false }
+    let closed = false
+    let round = true
+    let arc_height: f64 = 0.0
+    let subpaths: u64 = 0
+    let extent = box
+    let clipped_stroke = false
+    let clearance: f64 = 0.0
+    let initial_frame = false
+    let rectangle = box
+    let rectangular = false
+    let stack: Vec<ButtonState> = []
+    let width: f64 = 1.0
+    let numbers: Vec<f64> = []
+    let point = false
+    let path: Vec<str> = []
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    let last_x: f64 = 0.0
+    let last_y: f64 = 0.0
+    let area: f64 = 0.0
+    let codes: Vec<u8> = []
+    let collapsed = false
+    let name = ""
+    let font = ""
+    let size: f64 = 0.0
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let array = false
+    let text = false
+    let i: u64 = 0
+    while (i < content.len()) {
+        if path.len() > 512 || ink.marks.len() > 1024 { return .None }
+        let .Some(token) = text_marks_token(content, i) else { return .None }
+        i = token.end
+        if token.kind == TEXT_MARKS_END { break }
+        if token.kind == '[' {
+            if text {
+                if array { return .None }
+                array = true
+                continue
+            }
+            // An empty dash array with phase zero restores a solid line.
+            let .Some(end) = text_marks_token(content, i) else { return .None }
+            let .Some(phase) = text_marks_token(content, end.end) else { return .None }
+            let .Some(dash) = text_marks_token(content, phase.end) else { return .None }
+            if end.kind != ']' || !text_marks_is_word(content[phase.start..phase.end], "0")
+                || !text_marks_is_word(content[dash.start..dash.end], "d") { return .None }
+            i = dash.end
+            continue
+        }
+        if token.kind == ']' && array {
+            array = false
+            continue
+        }
+        if token.kind == '/' {
+            if token.end - token.start > 128 { return .None }
+            name = std.text.from_utf8_slice(content[token.start..token.end]) ?? ""
+            continue
+        }
+        if token.kind == '(' {
+            if !text || token.end - token.start > 128 || codes.len() > 128 { return .None }
+            let before = codes.len()
+            let count = text_marks_add_string(content[token.start..token.end], mut codes)
+            if codes.len() != before + count { collapsed = true }
+            continue
+        }
+        if token.kind != TEXT_MARKS_WORD { return .None }
+        let word = content[token.start..token.end]
+        if word.len() > 32 { return .None }
+        let op = std.text.from_utf8_slice(word) ?? ""
+        if array {
+            if !text_marks_is_number(word) { return .None }
+            let .Some(offset) = choice_decimal_text(op) else { return .None }
+            let .Ok(shift) = try std.num.parse_f64(offset) else { return .None }
+            if shift != 0.0 { return .None }
+            continue
+        }
+        if text_marks_is_number(word) {
+            if numbers.len() >= 6 { return .None }
+            let .Some(raw) = choice_decimal_text(op) else { return .None }
+            let .Ok(number) = try std.num.parse_f64(raw) else { return .None }
+            numbers.push(number)
+            continue
+        }
+        if op == "q" {
+            if stack.len() >= 32 { return .None }
+            stack.push(ButtonState { colors: colors, width: width })
+        } else if op == "Q" {
+            let .Ok(saved) = try stack.pop() else { return .None }
+            colors = saved.colors
+            width = saved.width
+        } else if op == "w" {
+            if numbers.len() != 1 || numbers[0] < 0.0 { return .None }
+            width = numbers[0]
+        } else if op == "g" || op == "G" || op == "rg" || op == "RG" || op == "k" || op == "K" {
+            let cmyk = op == "k" || op == "K"
+            let count: u64 = if cmyk { 4 } else if op == "rg" || op == "RG" { 3 } else { 1 }
+            if numbers.len() != count { return .None }
+            for j in 0..count {
+                if numbers[j] < 0.0 || numbers[j] > 1.0 { return .None }
+            }
+            let color = button_color(numbers.view_of())
+            if op == "g" || op == "rg" || op == "k" { colors.fill = color } else { colors.stroke = color }
+        } else if op == "cm" {
+            if numbers.len() != 6 || numbers[0] != 1.0 || numbers[1] != 0.0 || numbers[2] != 0.0
+                || numbers[3] != 1.0 { return .None }
+            colors.x += numbers[4]
+            colors.y += numbers[5]
+        } else if op == "W" || op == "W*" {
+            if !rectangular { return .None }
+            let .Some(end) = text_marks_token(content, i) else { return .None }
+            if !text_marks_is_word(content[end.start..end.end], "n") { return .None }
+            colors.clip = rectangle
+        } else if op == "re" {
+            if numbers.len() != 4 { return .None }
+            let x = colors.x + numbers[0]
+            let y = colors.y + numbers[1]
+            let left = geometry_max(colors.clip.left, geometry_min(x, x + numbers[2]))
+            let bottom = geometry_max(colors.clip.bottom, geometry_min(y, y + numbers[3]))
+            let right = geometry_min(colors.clip.right, geometry_max(x, x + numbers[2]))
+            let top = geometry_min(colors.clip.top, geometry_max(y, y + numbers[3]))
+            rectangular = false
+            subpaths += 1
+            round = false
+            if right > left && top > bottom {
+                rectangular = path.is_empty()
+                initial_frame = rectangular
+                clearance = right - left
+                rectangle = GeometryBox { left: left, bottom: bottom, right: right, top: top }
+                extent = if path.is_empty() { rectangle } else { button_union(extent, rectangle) }
+                if left != geometry_min(x, x + numbers[2]) || right != geometry_max(x, x + numbers[2])
+                    || bottom != geometry_min(y, y + numbers[3]) || top != geometry_max(y, y + numbers[3]) {
+                    clipped_stroke = true
+                }
+                area += 2.0 * (right - left) * (top - bottom)
+                path.push(button_segment(left, bottom, right, bottom))
+                path.push(button_segment(right, bottom, right, top))
+                path.push(button_segment(right, top, left, top))
+                path.push(button_segment(left, top, left, bottom))
+            }
+            point = false
+        } else if op == "m" || op == "l" || op == "c" || op == "v" || op == "y" {
+            let count: u64 = if op == "c" { 6 } else if op == "v" || op == "y" { 4 } else { 2 }
+            if numbers.len() != count { return .None }
+            let x = colors.x + numbers[count - 2]
+            let y = colors.y + numbers[count - 1]
+            let inside = x >= colors.clip.left && x <= colors.clip.right
+                && y >= colors.clip.bottom && y <= colors.clip.top
+            rectangular = false
+            // Never ignore out-of-clip vertices. Their connecting edges
+            // can enclose a visible area even when all vertices lie outside.
+            if !inside { return .None }
+            // The width can change or be restored before S. Keep the
+            // minimum clearance across the entire inset until paint time.
+            if initial_frame {
+                let dx = geometry_min(x - rectangle.left, rectangle.right - x)
+                let dy = geometry_min(y - rectangle.bottom, rectangle.top - y)
+                clearance = if count == 2 { geometry_min(clearance, geometry_min(dx, dy)) } else { 0.0 }
+            }
+            if op == "m" {
+                subpaths += 1
+                closed = false
+                start_x = x
+                start_y = y
+            } else if !point || closed { return .None }
+            else if last_x != x || last_y != y {
+                let segment = GeometryBox {
+                    left: geometry_min(last_x, x), bottom: geometry_min(last_y, y),
+                    right: geometry_max(last_x, x), top: geometry_max(last_y, y),
+                }
+                extent = if path.is_empty() { segment } else { button_union(extent, segment) }
+                // The triangle with the subpath start contributes twice its signed area.
+                // A single line, even a diagonal one, cannot produce a filled mark.
+                area += (last_x - start_x) * (y - start_y) - (last_y - start_y) * (x - start_x)
+                if count > 2 {
+                    // Include the curve's midpoint. The chord alone misses a semicircle.
+                    let ax = if op == "v" { last_x } else { colors.x + numbers[0] }
+                    let ay = if op == "v" { last_y } else { colors.y + numbers[1] }
+                    let bx = if op == "y" { x } else { colors.x + numbers[count - 4] }
+                    let by = if op == "y" { y } else { colors.y + numbers[count - 3] }
+                    button_quarter(mut quarters, last_x, last_y, ax, ay, bx, by, x, y)
+                    let mx = (last_x + 3.0 * (ax + bx) + x) / 8.0
+                    let my = (last_y + 3.0 * (ay + by) + y) / 8.0
+                    area += (mx - last_x) * (y - last_y) - (my - last_y) * (x - last_x)
+                    // Symmetric half-ovals reach their exact y extremum
+                    // at t=1/2. Other curves use their control hull.
+                    let arc = last_y == y && ax == last_x && bx == x && ay == by && ay != y
+                    if !arc || (!path.is_empty() && (my - y) * arc_height >= 0.0) { round = false }
+                    arc_height = my - y
+                    if arc {
+                        extent.bottom = geometry_min(extent.bottom, my)
+                        extent.top = geometry_max(extent.top, my)
+                    } else {
+                        extent = button_union(extent, GeometryBox {
+                            left: geometry_min(ax, bx), bottom: geometry_min(ay, by),
+                            right: geometry_max(ax, bx), top: geometry_max(ay, by),
+                        })
+                    }
+                    if !button_contains(colors.clip, extent) { return .None }
+                    if last_x < x || (last_x == x && last_y < y) {
+                        path.push("curve $last_x $last_y $ax $ay $bx $by $x $y")
+                    } else {
+                        path.push("curve $x $y $bx $by $ax $ay $last_x $last_y")
+                    }
+                } else {
+                    round = false
+                    path.push(button_segment(last_x, last_y, x, y))
+                }
+            } else if count > 2 { return .None }
+            last_x = x
+            last_y = y
+            point = inside
+        } else if op == "h" {
+            if point && !closed && (last_x != start_x || last_y != start_y) {
+                path.push(button_segment(last_x, last_y, start_x, start_y))
+            }
+            closed = true
+        } else if op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b"
+            || op == "b*" || op == "S" || op == "s" || op == "n" {
+            let stroke = op == "S" || op == "s"
+            if op != "n" {
+                // Winding can cancel the signed area of separate visible
+                // regions. Refuse compound or degenerate fills.
+                if !stroke && (subpaths != 1 || geometry_abs(area) <= 0.000001) { return .None }
+                let filled = !stroke
+                let ring = subpaths == 1 && last_x == start_x && last_y == start_y
+                    && ((round && path.len() == 2) || (quarters.count == 4 && path.len() == 4))
+                if point && !closed && (op == "s" || op == "b" || op == "b*")
+                    && (last_x != start_x || last_y != start_y) {
+                    path.push(button_segment(last_x, last_y, start_x, start_y))
+                }
+                let outline = stroke || op == "B" || op == "B*" || op == "b" || op == "b*"
+                // Clipping a fill is safe. Clipping a rectangle before stroking
+                // would create new edges where there was no ink.
+                if outline && clipped_stroke { return .None }
+                // A sharp join or projecting cap can extend beyond the
+                // half-width box and cover an earlier fill.
+                if outline && !rectangular && !ring && path.len() > 1 && !layers.is_empty() { return .None }
+                if outline && ring && (width * 4.0 >= extent.right - extent.left || width * 4.0 >= extent.top - extent.bottom) {
+                    return .None
+                }
+                let half = width / 2.0
+                let painted = extent
+                if outline {
+                    painted = GeometryBox {
+                        left: extent.left - half, bottom: extent.bottom - half,
+                        right: extent.right + half, top: extent.top + half,
+                    }
+                }
+                let .Some(backdrop) = button_backdrop(layers.view_of(), painted) else { return .None }
+                let show_fill = filled && colors.fill != backdrop
+                // A stroke matching the background can erase an earlier
+                // mark, even when its centreline misses it.
+                if outline && colors.stroke == backdrop && (show_fill || !ink.marks.is_empty()) { return .None }
+                // A path or glyph can be the last detail only. Earlier
+                // frames and solid layers must leave room for this paint.
+                if detail || !button_inset(frames.view_of(), painted) { return .None }
+                if show_fill || outline {
+                    for j in 0..layers.len() {
+                        let prior = layers[j].bounds
+                        if button_contains(prior, painted) && (painted.left <= prior.left
+                            || painted.right >= prior.right || painted.bottom <= prior.bottom
+                            || painted.top >= prior.top) { return .None }
+                    }
+                }
+                if filled && outline && (extent.right - extent.left <= width
+                    || extent.top - extent.bottom <= width) { return .None }
+                if show_fill {
+                    if rectangular {
+                        if layers.len() >= 64 { return .None }
+                        layers.push(ButtonLayer { bounds: rectangle, color: colors.fill })
+                    } else { detail = true }
+                }
+                if outline && !path.is_empty() && colors.stroke != backdrop {
+                    if rectangular || ring {
+                        if frames.len() >= 64 { return .None }
+                        // Use an interior rectangle for an oval, excluding
+                        // its corners as well as the stroke itself.
+                        let pad_x = if ring { (extent.right - extent.left - width) * 0.17 } else { 0.0 }
+                        let pad_y = if ring { (extent.top - extent.bottom - width) * 0.17 } else { 0.0 }
+                        frames.push(GeometryBox {
+                            left: extent.left + half + pad_x, bottom: extent.bottom + half + pad_y,
+                            right: extent.right - half - pad_x, top: extent.top - half - pad_y,
+                        })
+                    } else { detail = true }
+                }
+                // Equivalent rectangles can be encoded as a path or with re.
+                // Equal color and bounds alone cannot prove a distinct fill.
+                if show_fill {
+                    button_add(mut ink, "fill ${colors.fill} ${extent.left} ${extent.bottom} ${extent.right} ${extent.top}")
+                }
+                if outline && !path.is_empty() && colors.stroke != backdrop {
+                    // Compare the entire stroke, so splitting a line or
+                    // retracing part of it does not create another mark.
+                    button_add(mut ink, "stroke ${colors.stroke} ${extent.left} ${extent.bottom} ${extent.right} ${extent.top}")
+                    if initial_frame && clearance > width && !rectangular && subpaths == 2 && path.len() > 4 {
+                        // An inset distinguishes a marked frame from an
+                        // empty one. Segment order cannot distinguish two ticks.
+                        button_add(mut ink, "inset ${colors.stroke}")
+                    }
+                }
+            }
+            rectangular = false
+            clipped_stroke = false
+            round = true
+            quarters.count = 0
+            closed = false
+            clearance = 0.0
+            initial_frame = false
+            subpaths = 0
+            path.clear()
+            area = 0.0
+            point = false
+        } else if op == "BT" {
+            text = true
+            tx = 0.0
+            ty = 0.0
+        } else if op == "ET" {
+            text = false
+        } else if op == "Tf" {
+            if name.is_empty() || numbers.len() != 1 { return .None }
+            font = name.clone()
+            size = numbers[0]
+        } else if op == "Td" {
+            if numbers.len() != 2 { return .None }
+            tx += numbers[0]
+            ty += numbers[1]
+        } else if op == "Tm" {
+            if numbers.len() != 6 || numbers[0] != 1.0 || numbers[1] != 0.0
+                || numbers[2] != 0.0 || numbers[3] != 1.0 { return .None }
+            tx = numbers[4]
+            ty = numbers[5]
+        } else if op == "Tj" || op == "TJ" {
+            let x = colors.x + tx
+            let y = colors.y + ty
+            let inside = x >= colors.clip.left && x < colors.clip.right
+                && y >= colors.clip.bottom && y < colors.clip.top
+            // An all-space Off state is blank. Do not measure a visible
+            // glyph at the origin after dropping spaces before it.
+            text_marks_trim(mut codes)
+            if codes.is_empty() {
+                // Spaces advance the text position even without ink.
+                // Treat this as a show for the one-detail limit.
+                detail = true
+                numbers.clear()
+                collapsed = false
+                continue
+            }
+            if detail || collapsed { return .None }
+            detail = true
+            // A plain Latin cross or numeral has no descender. Its
+            // baseline can sit on the lower edge of the appearance.
+            let descent: f64 = 0.2
+            if codes.len() == 1 {
+                let c = codes[0]
+                if c == 120 || c == 88 || (c >= 48 && c <= 57) { descent = 0.0 }
+            }
+            // A baseline origin alone says nothing about clipping or
+            // contrast across the glyph. Require room for a full em per code.
+            let glyph_box = GeometryBox {
+                left: x, bottom: y - size * descent, right: x + size * codes.len().to_f64(), top: y + size,
+            }
+            if !button_inset(frames.view_of(), glyph_box) || !button_contains(colors.clip, glyph_box) { return .None }
+            let .Some(backdrop) = button_backdrop(layers.view_of(), glyph_box) else { return .None }
+            for j in 0..codes.len() {
+                if codes[j] == 160 { return .None }
+            }
+            if !codes.is_empty() && inside && text && size > 0.0 && colors.fill != backdrop {
+                let glyphs = std.enc.hex_str(codes.view_of())
+                button_add(mut ink, "text ${colors.fill} $font $size $x $y $glyphs")
+            }
+            codes.clear()
+        } else if op == "J" {
+            if numbers.len() != 1 || numbers[0] == 2.0 { return .None }
+        } else if !(op == "j" || op == "M"
+            || op == "BMC" || op == "EMC") {
+            return .None
+        }
+        numbers.clear()
+    }
+    if !stack.is_empty() || text { return .None }
+    return .Some(move ink)
+}
+
+/// Returns the entries of a widget that offers one state besides `Off`.
+priv fn radio_states_kid(offered: str, entries: str) -> str {
+    return "/AP << /N << /$offered 6 0 R /Off 6 0 R >> >> $entries"
+}
+
+/// Checks a field in object 4 with one widget on each of two pages.
+/// Another field in object 5 is always selected, so that it would hide mistakes
+/// that mix up the owners.
+priv fn radio_states_check(field: str, left: str, right: str) fails { pdf.Error } {
+    let widget = "/Subtype /Widget /Rect [0 0 10 10]"
+    let other = radio_states_kid("x", "/AS /x")
+    let bytes = tree_sample_pdf("", "", [
+        "<< /T (a) /FT /Btn $field /Kids [7 0 R 8 0 R] >>",
+        "<< /T (b) /FT /Btn /Ff 32768 /V /x /Kids [9 0 R] >>",
+        placement_sample_form(""),
+        "<< $widget /Parent 4 0 R $left >>",
+        "<< $widget /Parent 4 0 R $right >>",
+        "<< $widget /Parent 5 0 R $other >>",
+    ])
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let first = pdf.get_obj(bytes.view_of(), mut doc, 7)?
+    let second = pdf.get_obj(bytes.view_of(), mut doc, 8)?
+    let third = pdf.get_obj(bytes.view_of(), mut doc, 9)?
+    let widgets: Vec<Widget> = [
+        describe_widget(bytes.view_of(), mut doc, 1, 7, first)?,
+        describe_widget(bytes.view_of(), mut doc, 1, 9, third)?,
+        describe_widget(bytes.view_of(), mut doc, 2, 8, second)?,
+    ]
+    check_toggle_groups(bytes.view_of(), mut doc, widgets.view_of())?
+}
+
+/// Returns "ok", the unsupported feature or the class of another failure.
+priv fn radio_states_outcome(field: str, left: str, right: str) -> str {
+    return match (try radio_states_check(field, left, right)) {
+        .Ok(_) => "ok",
+        .Err(error) => match (error) {
+            .Unsupported { what } => what.clone(),
+            .InvalidPageTree { .. } => "malformed",
+            _ => "other",
+        },
+    }
+}
+
+test "toggle groups accept one selected radio button on either page" {
+    let x_on = radio_states_kid("x", "/AS /x")
+    let x_off = radio_states_kid("x", "/AS /Off")
+    let y_on = radio_states_kid("y", "/AS /y")
+    let y_off = radio_states_kid("y", "/AS /Off")
+    assert(radio_states_outcome("/Ff 32768 /V /x", x_on, y_off) == "ok")
+    assert(radio_states_outcome("/Ff 32768 /V /y", x_off, y_on) == "ok")
+}
+
+test "toggle groups accept fields without a selection" {
+    let x_off = radio_states_kid("x", "/AS /Off")
+    let y_off = radio_states_kid("y", "/AS /Off")
+    assert(radio_states_outcome("/Ff 32768 /V /Off", x_off, y_off) == "ok")
+    assert(radio_states_outcome("/Ff 32768", x_off, y_off) == "ok")
+    assert(radio_states_outcome("/Ff 32768", radio_states_kid("x", ""), y_off) == "ok")
+}
+
+test "toggle groups refuse a value that no widget shows" {
+    let problem = "a button field whose value selects none of its widgets"
+    let x_off = radio_states_kid("x", "/AS /Off")
+    let y_off = radio_states_kid("y", "/AS /Off")
+    assert(radio_states_outcome("/Ff 32768 /V /x", x_off, y_off) == problem)
+    assert(radio_states_outcome("/Ff 32768 /V /z", x_off, y_off) == problem)
+    assert(radio_states_outcome("/V /x", x_off, y_off) == problem)
+}
+
+test "toggle groups let one of several equal radio buttons be selected" {
+    let on = radio_states_kid("x", "/AS /x")
+    let off = radio_states_kid("x", "/AS /Off")
+    assert(radio_states_outcome("/Ff 32768 /V /x", on, off) == "ok")
+    assert(radio_states_outcome("/Ff 32768 /V /x", off, on) == "ok")
+}
+
+test "toggle groups allow several selected radio buttons only in unison" {
+    let problem = "a radio field with several selected buttons"
+    let on = radio_states_kid("x", "/AS /x")
+    assert(radio_states_outcome("/Ff 32768 /V /x", on, on) == problem)
+    // This is the radio flag together with RadiosInUnison.
+    assert(radio_states_outcome("/Ff 33587200 /V /x", on, on) == "ok")
+}
+
+test "toggle groups accept checkboxes that share a value" {
+    let on = radio_states_kid("x", "/AS /x")
+    assert(radio_states_outcome("/V /x", on, on) == "ok")
+}
+
+test "toggle groups refuse states that differ from the value" {
+    let problem = "a button whose appearance state conflicts with its value"
+    let x_on = radio_states_kid("x", "/AS /x")
+    let y_on = radio_states_kid("y", "/AS /y")
+    let y_off = radio_states_kid("y", "/AS /Off")
+    assert(radio_states_outcome("/Ff 32768 /V /x", x_on, y_on) == problem)
+    assert(radio_states_outcome("/Ff 33587200 /V /x", x_on, y_on) == problem)
+    assert(radio_states_outcome("/Ff 32768 /V /Off", x_on, y_off) == problem)
+    assert(radio_states_outcome("/Ff 32768", x_on, y_off) == problem)
+}
+
+test "toggle groups refuse missing and malformed states" {
+    let x_on = radio_states_kid("x", "/AS /x")
+    let missing = radio_states_kid("y", "")
+    let malformed = radio_states_kid("y", "/AS (y)")
+    let problem = "a selected button without an appearance state"
+    assert(radio_states_outcome("/Ff 32768 /V /x", x_on, missing) == problem)
+    assert(radio_states_outcome("/Ff 32768 /V /x", x_on, malformed) == "malformed")
+}

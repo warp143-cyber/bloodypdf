@@ -16,6 +16,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+import test_archive_codecs as fixtures
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "bloodypdf_archive", ROOT / "packaging" / "cli" / "archive.py"
@@ -91,7 +93,7 @@ class ArchiveTest(unittest.TestCase):
 
     def synthetic(self, target, label):
         path = self.root / f"{target}-{label}"
-        path.write_bytes(HEADERS[target] + label.encode())
+        path.write_bytes(fixtures.image(target, fixtures.LEAN[target]) + label.encode())
         return path
 
     def package(self, binary, revision, target, name="package"):
@@ -138,6 +140,27 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(set(prefix.iterdir()), set(documents))
         for path, data in documents.items():
             self.assertEqual(path.read_bytes(), data)
+
+    def test_incomplete_executable_never_published(self):
+        for target, prefix in HEADERS.items():
+            binary = self.synthetic(target, "control")
+            whole = binary.read_bytes()
+            code, package = self.package(binary, NEW, target, target)
+            self.assertEqual(code, 0, self.stderr.getvalue())
+            self.assertEqual(read_package(package)[archive.EXECUTABLES[target]][1], whole)
+            image = fixtures.image(target, fixtures.LEAN[target])
+            tail = 1 + (len(b"\0libpdfium.so\0") if target.startswith("linux") else 0)
+            for label, data in (("signature", prefix), ("cut", image[:len(image) // 2]),
+                                ("missing payload", image[:-tail])):
+                with self.subTest(target=target, label=label):
+                    binary.write_bytes(data)
+                    before = set(self.root.iterdir())
+                    code, path = self.package(binary, NEW, target, target + label)
+                    self.assertEqual(code, 1)
+                    self.assertIn("archive: cli", self.stderr.getvalue())
+                    self.assertFalse(path.exists())
+                    self.assertEqual(binary.read_bytes(), data)
+                    self.assertEqual(set(self.root.iterdir()), before)
 
     def test_layout_and_reproducible_bytes(self):
         for target, executable in archive.EXECUTABLES.items():

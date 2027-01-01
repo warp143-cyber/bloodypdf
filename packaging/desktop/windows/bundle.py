@@ -18,7 +18,7 @@ archive = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(archive)
 
 TARGET = "windows-x64"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 pe = archive.reader(TARGET)
 pe_kind = pe.pe_kind
 

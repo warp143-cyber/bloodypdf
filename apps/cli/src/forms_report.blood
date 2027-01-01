@@ -1,0 +1,336 @@
+namespace cli
+
+// Output of the read-only commands `forms inspect` and `forms validate`.
+
+/// Whole numbers below this magnitude convert to i64 without loss.
+priv const MAX_WHOLE_BOUND: f64 = 1000000000000000.0
+
+/// Reports one record per widget in the given order. Only JSON lists unsupported
+/// names, and only when there are any.
+priv fn fields_report(fields: Vec<forms.Field>, blocker: Option<pdf.Error>, unsupported: [str]) -> Answer {
+    let out: str = "{"
+    let text: str = ""
+    if blocker is .Some(error) {
+        let reason = inspect_error(error)
+        out.push("\"fill_blocker\":")
+        push_quoted(mut out, reason)
+        out.push(",")
+        text.push("Cannot fill this form: $reason\n\n")
+    }
+    if unsupported.len() > 0 {
+        out.push("\"unsupported_fields\":[")
+        for i in 0..unsupported.len() {
+            if i > 0 { out.push(",") }
+            push_quoted(mut out, unsupported[i])
+        }
+        out.push("],")
+    }
+    push_fields_json(mut out, fields)
+    text.push(fields_text(fields))
+    Answer { json: move out, text: move text }
+}
+
+/// Reports validation issues in the given order. No issues means the values are valid.
+priv fn issues_report(issues: Vec<forms.Issue>) -> Answer {
+    Answer { json: issues_json(issues), text: issues_text(issues) }
+}
+
+/// Every key is always present. An absent value or maximum length encodes as null.
+priv fn push_fields_json(mut out: str, fields: Vec<forms.Field>) {
+    out.push("\"fields\":[")
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        push_field_json(mut out, fields[i])
+    }
+    out.push("]}")
+}
+
+priv fn push_field_json(mut out: str, field: forms.Field) {
+    out.push("{\"page\":")
+    out.push("${field.page}")
+    out.push(",\"name\":")
+    push_quoted(mut out, field.name)
+    out.push(",\"kind\":")
+    push_quoted(mut out, field.kind)
+    push_property(mut out, "value", field.value)
+    out.push(",\"bounds\":[")
+    for i in 0..field.bounds.len() {
+        if i > 0 { out.push(",") }
+        push_bound(mut out, field.bounds[i])
+    }
+    out.push("],\"choices\":[")
+    for i in 0..field.choices.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"value\":")
+        push_quoted(mut out, field.choices[i].value)
+        out.push(",\"label\":")
+        push_quoted(mut out, field.choices[i].label)
+        out.push("}")
+    }
+    out.push("],\"read_only\":")
+    out.push(if field.read_only { "true" } else { "false" })
+    out.push(",\"required\":")
+    out.push(if field.required { "true" } else { "false" })
+    out.push(",\"max_length\":")
+    push_max_length(mut out, field.max_length, "null")
+    out.push("}")
+}
+
+/// Writes whole numbers without a fraction. JSON has no form for infinity or NaN,
+/// so those become null instead of making the whole reply unreadable.
+priv fn push_bound(mut out: str, value: f64) {
+    // Subtracting infinity or NaN from itself gives NaN, which never equals zero.
+    if value - value != 0.0 {
+        out.push("null")
+        return
+    }
+    if value > 0.0 - MAX_WHOLE_BOUND && value < MAX_WHOLE_BOUND {
+        let whole = value.to_i64()
+        if whole.to_f64() == value {
+            out.push("$whole")
+            return
+        }
+    }
+    out.push("$value")
+}
+
+priv fn push_max_length(mut out: str, value: Option<u64>, absent: str) {
+    if value is .Some(limit) {
+        out.push("$limit")
+    } else {
+        out.push(absent)
+    }
+}
+
+/// One block per widget, separated by blank lines.
+priv fn fields_text(fields: Vec<forms.Field>) -> str {
+    if fields.is_empty() { return "No form fields" }
+    let out: str = ""
+    for i in 0..fields.len() {
+        if i > 0 { out.push("\n\n") }
+        push_field_text(mut out, fields[i])
+    }
+    out
+}
+
+priv fn push_field_text(mut out: str, field: forms.Field) {
+    out.push("Page ${field.page}  ")
+    push_printable(mut out, field.kind)
+    out.push("\nName: ")
+    push_printable(mut out, field.name)
+    push_labeled(mut out, "Value", field.value)
+    out.push("\nBounds: ")
+    for i in 0..field.bounds.len() {
+        if i > 0 { out.push(", ") }
+        push_bound(mut out, field.bounds[i])
+    }
+    out.push("\nRead only: ")
+    out.push(if field.read_only { "yes" } else { "no" })
+    out.push("\nRequired: ")
+    out.push(if field.required { "yes" } else { "no" })
+    out.push("\nMaximum length: ")
+    push_max_length(mut out, field.max_length, "not set")
+    push_choices_text(mut out, field.choices)
+}
+
+/// One indented line per choice. The label follows in parentheses when it differs from the value.
+priv fn push_choices_text(mut out: str, choices: Vec<forms.Choice>) {
+    out.push("\nChoices:")
+    if choices.is_empty() {
+        out.push(" none")
+        return
+    }
+    for i in 0..choices.len() {
+        out.push("\n  ")
+        push_printable(mut out, choices[i].value)
+        if choices[i].label != choices[i].value {
+            out.push(" (")
+            push_printable(mut out, choices[i].label)
+            out.push(")")
+        }
+    }
+}
+
+priv fn issues_json(issues: Vec<forms.Issue>) -> str {
+    let out: str = "{\"valid\":"
+    out.push(if issues.is_empty() { "true" } else { "false" })
+    out.push(",\"errors\":[")
+    for i in 0..issues.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":")
+        push_quoted(mut out, issues[i].name)
+        out.push(",\"code\":")
+        push_quoted(mut out, issues[i].code)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// One line per issue with the code before the field name.
+priv fn issues_text(issues: Vec<forms.Issue>) -> str {
+    if issues.is_empty() { return "Values are valid" }
+    let out: str = "Values are not valid"
+    for i in 0..issues.len() {
+        out.push("\n")
+        push_printable(mut out, issues[i].code)
+        out.push("  ")
+        push_printable(mut out, issues[i].name)
+    }
+    out
+}
+
+priv fn bound_text(value: f64) -> str {
+    let out: str = ""
+    push_bound(mut out, value)
+    out
+}
+
+priv fn plain_test_field() -> forms.Field {
+    forms.Field {
+        page: 1,
+        name: "a",
+        kind: "text",
+        value: .None,
+        bounds: [10.0, 20.0, 90.0, 40.0],
+        choices: [],
+        read_only: false,
+        required: false,
+        max_length: .None,
+    }
+}
+
+priv fn combo_test_field() -> forms.Field {
+    forms.Field {
+        page: 2,
+        name: "trip.city",
+        kind: "combo",
+        value: .Some("osl"),
+        bounds: [0.0, 0.5, 90.0, 40.0],
+        choices: [
+            forms.Choice { value: "osl", label: "Oslo \"S\"" },
+            forms.Choice { value: "Rome", label: "Rome" },
+        ],
+        read_only: true,
+        required: true,
+        max_length: .Some(12),
+    }
+}
+
+test "form report accepts a document without widgets" {
+    let fields: Vec<forms.Field> = []
+    let answer = fields_report(fields, .None, [])
+    assert(answer.json == "{\"fields\":[]}")
+    assert(answer.text == "No form fields")
+}
+
+test "form report lists unsupported names in json only" {
+    let fields: Vec<forms.Field> = []
+    let answer = fields_report(fields, .None, ["notes", "a\"b"])
+    assert(answer.json == "{\"unsupported_fields\":[\"notes\",\"a\\\"b\"],\"fields\":[]}")
+    assert(answer.text == "No form fields")
+}
+
+test "form report keeps every key when details are absent" {
+    let fields: Vec<forms.Field> = [plain_test_field()]
+    let answer = fields_report(fields, .None, [])
+    assert(answer.json == "{\"fields\":[{\"page\":1,\"name\":\"a\",\"kind\":\"text\",\"value\":null,\"bounds\":[10,20,90,40],\"choices\":[],\"read_only\":false,\"required\":false,\"max_length\":null}]}")
+    assert(answer.text == "Page 1  text\nName: a\nValue: not set\nBounds: 10, 20, 90, 40\nRead only: no\nRequired: no\nMaximum length: not set\nChoices: none")
+}
+
+test "form report lists choices and limits" {
+    let fields: Vec<forms.Field> = [combo_test_field()]
+    let answer = fields_report(fields, .None, [])
+    assert(answer.json == "{\"fields\":[{\"page\":2,\"name\":\"trip.city\",\"kind\":\"combo\",\"value\":\"osl\",\"bounds\":[0,0.5,90,40],\"choices\":[{\"value\":\"osl\",\"label\":\"Oslo \\\"S\\\"\"},{\"value\":\"Rome\",\"label\":\"Rome\"}],\"read_only\":true,\"required\":true,\"max_length\":12}]}")
+    assert(answer.text == "Page 2  combo\nName: trip.city\nValue: osl\nBounds: 0, 0.5, 90, 40\nRead only: yes\nRequired: yes\nMaximum length: 12\nChoices:\n  osl (Oslo \"S\")\n  Rome")
+}
+
+test "form report keeps the given order" {
+    let fields: Vec<forms.Field> = [combo_test_field(), plain_test_field()]
+    let answer = fields_report(fields, .None, [])
+    assert(answer.json.starts_with("{\"fields\":[{\"page\":2,"))
+    assert(answer.json.contains("\"max_length\":12},{\"page\":1,"))
+    assert(answer.text.contains("\n  Rome\n\nPage 1  text\n"))
+}
+
+test "form text escapes controls in every document string" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0x1B)
+    raw.push_str("[2J\n")
+    let unsafe_text = raw.to_str()?
+    let fields: Vec<forms.Field> = [
+        forms.Field {
+            page: 1,
+            name: unsafe_text.clone(),
+            kind: "list",
+            value: .Some(unsafe_text.clone()),
+            bounds: [1.0, 2.0, 3.0, 4.0],
+            choices: [forms.Choice { value: unsafe_text.clone(), label: "${unsafe_text}x" }],
+            read_only: false,
+            required: false,
+            max_length: .None,
+        },
+    ]
+    let safe = "\\u001b[2J\\u000a"
+    let answer = fields_report(fields, .None, [])
+    assert(answer.text == "Page 1  list\nName: ${safe}\nValue: ${safe}\nBounds: 1, 2, 3, 4\nRead only: no\nRequired: no\nMaximum length: not set\nChoices:\n  ${safe} (${safe}x)")
+    assert(answer.json.contains("\"name\":\"\\u001b[2J\\n\""))
+}
+
+test "form report keeps an empty value distinct from an absent value" {
+    let fields: Vec<forms.Field> = [
+        forms.Field {
+            page: 1,
+            name: "a",
+            kind: "text",
+            value: .Some(""),
+            bounds: [1.0, 2.0, 3.0, 4.0],
+            choices: [],
+            read_only: false,
+            required: false,
+            max_length: .Some(0),
+        },
+    ]
+    let answer = fields_report(fields, .None, [])
+    assert(answer.json.contains("\"value\":\"\","))
+    assert(answer.json.contains("\"max_length\":0}"))
+    assert(answer.text.contains("\nValue: \nBounds: "))
+}
+
+test "form bounds are valid json numbers or null" {
+    assert(bound_text(0.0) == "0")
+    assert(bound_text(0.0 - 12.0) == "-12")
+    assert(bound_text(0.0 - 0.5) == "-0.5")
+    assert(bound_text(612.25) == "612.25")
+    // Repeated squaring passes the largest finite f64.
+    let huge: f64 = 1000000000000000.0
+    for _ in 0..6 {
+        huge = huge * huge
+    }
+    assert(bound_text(huge) == "null")
+    assert(bound_text(huge - huge) == "null")
+}
+
+test "issue report without issues is valid" {
+    let issues: Vec<forms.Issue> = []
+    let answer = issues_report(issues)
+    assert(answer.json == "{\"valid\":true,\"errors\":[]}")
+    assert(answer.text == "Values are valid")
+}
+
+test "issue report lists issues in order" {
+    let issues: Vec<forms.Issue> = [
+        forms.Issue { name: "a", code: "too_long" },
+        forms.Issue { name: "b", code: "unknown_field" },
+    ]
+    let answer = issues_report(issues)
+    assert(answer.json == "{\"valid\":false,\"errors\":[{\"name\":\"a\",\"code\":\"too_long\"},{\"name\":\"b\",\"code\":\"unknown_field\"}]}")
+    assert(answer.text == "Values are not valid\ntoo_long  a\nunknown_field  b")
+}
+
+test "issue report escapes field names" {
+    let issues: Vec<forms.Issue> = [forms.Issue { name: "a\"\nb", code: "required" }]
+    let answer = issues_report(issues)
+    assert(answer.json == "{\"valid\":false,\"errors\":[{\"name\":\"a\\\"\\nb\",\"code\":\"required\"}]}")
+    assert(answer.text == "Values are not valid\nrequired  a\"\\u000ab")
+}

@@ -189,9 +189,9 @@ def check_sections(label, data):
 def check_lean(data, label):
     """Refuse optional decoders, and any PDFium import the program may not use."""
     if not has_optional_header(data):
-        return
+        raise ValueError(f"{label} has no PE32+ optional header")
     if label == "cli" and pe_kind(data) != "console":
-        raise ValueError("the standalone CLI must be a Windows x64 console executable")
+        raise ValueError(f"{label} must be a Windows x64 console executable")
     names = read_imports(label, data)
     check_sections(label, data)
     codecs = sorted(name for name in names if CODEC_FAMILY.search(name))

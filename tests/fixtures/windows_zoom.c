@@ -1304,12 +1304,30 @@ static void test_resize(void) {
     check_no_effect(name);
 }
 
-static volatile size_t peak;
+static int within_memory_limit(size_t before, size_t peak) {
+    return before > 0 && peak >= before && ((peak - before) >> 20) < MEMORY_LIMIT_MB;
+}
+
+static int memory_controls(void) {
+    const size_t mb = 1u << 20;
+    return !within_memory_limit(0, 50 * mb) && !within_memory_limit(50 * mb, 0)
+        && !within_memory_limit(50 * mb, 49 * mb) && within_memory_limit(50 * mb, 50 * mb)
+        && within_memory_limit(50 * mb, 149 * mb) && !within_memory_limit(50 * mb, 150 * mb);
+}
+
 static volatile LONG watching;
 
-static DWORD WINAPI watch_memory(void *unused) {
-    (void)unused;
-    while (watching) peak = max(peak, committed());
+/* Only the worker writes the peak. Leave it at zero if any reading fails or no sample arrives. */
+static DWORD WINAPI watch_memory(void *data) {
+    size_t *peak = data;
+    while (InterlockedCompareExchange(&watching, 0, 0)) {
+        size_t sample = committed();
+        if (!sample) {
+            *peak = 0;
+            break;
+        }
+        if (sample > *peak) *peak = sample;
+    }
     return 0;
 }
 
@@ -1318,16 +1336,20 @@ static void test_memory(void) {
     static const TestPage a3[] = {{842, 1191, 10, 40}}, a3_after[] = {{842, 1191, 10, 45}};
     static const char name[] = "Memory";
     TestPdf pdf = make_pdf(a3, 1), after = make_pdf(a3_after, 1);
-    size_t before;
+    size_t before, peak = 0;
     DWORD objects;
     HANDLE thread;
     Shown s;
     int i;
     restart(0);
     resize(4000, 4000); /* Windows limits this to the screen. */
-    before = peak = committed();
-    watching = 1;
-    thread = CreateThread(NULL, 0, watch_memory, NULL, 0, NULL);
+    before = committed();
+    InterlockedExchange(&watching, 1);
+    thread = CreateThread(NULL, 0, watch_memory, &peak, 0, NULL);
+    if (!thread) {
+        check(0, name, "could not start the memory sampler");
+        goto cleanup;
+    }
     bp_ui_preview(pdf.bytes, pdf.len);
     bp_ui_compare(2, after.bytes, after.len);
     update(1, 0);
@@ -1348,12 +1370,20 @@ static void test_memory(void) {
         check(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= objects + 4, name, "%lu graphics objects became %lu",
             objects, GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS));
     }
-    watching = 0;
-    WaitForSingleObject(thread, INFINITE);
+    InterlockedExchange(&watching, 0);
+    if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) {
+        fprintf(stderr, "windows_zoom: could not join the memory sampler\n");
+        exit(1); /* The worker may still use the address of peak. */
+    }
     CloseHandle(thread);
-    check((peak - before) >> 20 < MEMORY_LIMIT_MB, name, "%d MB were in use", (int)((peak - before) >> 20));
+    if (!before || peak < before) {
+        check(0, name, "missing or inconsistent committed memory reading");
+        goto cleanup;
+    }
+    check(within_memory_limit(before, peak), name, "%d MB were in use", (int)((peak - before) >> 20));
     printf("Memory at %d DPI: at most %d MB for a pane of %ldx%ld\n", test_dpi, (int)((peak - before) >> 20),
         ui.preview.right - ui.preview.left, ui.preview.bottom - ui.preview.top);
+cleanup:
     clear_document();
     free(pdf.bytes);
     free(after.bytes);
@@ -1598,6 +1628,10 @@ int main(void) {
     };
     static const int scales[] = {96, 144, 192};
     size_t i, k;
+    if (!memory_controls()) {
+        fprintf(stderr, "windows_zoom: invalid memory verdict\n");
+        return 1;
+    }
     if (!bp_ui_open()) {
         fprintf(stderr, "FAIL workspace did not open\n");
         return 1;

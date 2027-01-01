@@ -357,11 +357,15 @@ static double text_contrast(HWND w, UINT state) {
 /* All memory in use by this process, without its program files. */
 static size_t committed(void) {
     MEMORY_BASIC_INFORMATION m;
-    uint8_t *at = NULL;
+    SYSTEM_INFO system;
+    uintptr_t at = 0;
     size_t total = 0;
-    while (VirtualQuery(at, &m, sizeof m) == sizeof m) {
+    GetSystemInfo(&system);
+    while (at <= (uintptr_t)system.lpMaximumApplicationAddress) {
+        /* An incomplete walk cannot establish a memory bound. */
+        if (VirtualQuery((void *)at, &m, sizeof m) != sizeof m) return 0;
         if (m.State == MEM_COMMIT && m.Type != MEM_IMAGE) total += m.RegionSize;
-        at = (uint8_t *)m.BaseAddress + m.RegionSize;
+        at = (uintptr_t)m.BaseAddress + m.RegionSize;
     }
     return total;
 }

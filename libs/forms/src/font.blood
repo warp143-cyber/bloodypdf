@@ -1,0 +1,712 @@
+namespace forms
+
+/// Longest default appearance string that is parsed.
+priv const FORM_FONT_MAX_APPEARANCE: u64 = 4096
+
+/// Most entries searched in a font resource or font dictionary.
+priv const FORM_FONT_MAX_ENTRIES: u64 = 1024
+
+/// Longest number accepted in a default appearance, which keeps it exact in 64 bits.
+priv const FORM_FONT_MAX_NUMBER: u64 = 16
+
+/// Accepted explicit font sizes. Zero is also accepted and means automatic.
+priv const FORM_FONT_MIN_SIZE: f64 = 1.0
+priv const FORM_FONT_MAX_SIZE: f64 = 1000.0
+
+/// The font that draws the value of one widget.
+priv struct FormFont {
+    /// Object number of the font, which always has generation zero.
+    priv number: u32,
+    priv resource: str,
+    priv compatible: Vec<bool>,
+    /// Name of a standard Helvetica, Times or Courier font, without its slash.
+    priv base: str,
+    /// Font size in points, or zero when the size is automatic.
+    priv size: f64,
+    priv color: str,
+    /// Zero for left, one for centered and two for right.
+    priv alignment: u64,
+}
+
+/// Font name, without its slash, and size selected by a default appearance.
+priv struct FormFontSelection {
+    priv name: str,
+    priv size: f64,
+    priv color: str,
+}
+
+/// The nearest declarations from the widget to its root and then the form.
+@derive(Copy)
+priv struct FormFontStyle {
+    priv appearance: Option<pdf.ObjId>,
+    priv alignment: Option<pdf.ObjId>,
+}
+
+/// Arena sizes that must not be exceeded while resolving one font.
+@derive(Copy)
+priv struct FormFontLimits {
+    priv max_nodes: u64,
+    priv max_pool: u64,
+}
+
+/// Resolves the font, size and alignment used to draw the value of `widget`.
+/// `form` is the resolved AcroForm dictionary.
+/// The font must be an indirect standard Type1 font with compatible glyphs.
+/// Fails for rotated widgets, unsupported styles and exceeded limits. A font is
+/// never replaced by another one.
+priv fn form_font(
+    data: [u8],
+    mut doc: pdf.Doc,
+    form: pdf.ObjId,
+    widget: Widget,
+) -> FormFont fails { pdf.Error } {
+    let limits = FormFontLimits {
+        max_nodes: inherited_arena_nodes(doc) + INHERITED_NEW_NODES,
+        max_pool: pdf.arena_mark(doc.arena).pool + INHERITED_NEW_POOL,
+    }
+    form_font_check_rotation(data, mut doc, limits, widget.dict)?
+    let start = InheritedNode { num: widget.widget_num, id: widget.dict }
+    let style = form_font_style(data, mut doc, limits, form, start)?
+    let alignment = form_font_alignment(doc, style.alignment)?
+    let .Some(appearance) = style.appearance else {
+        fail .Unsupported { what: "form field without a default appearance" }
+    }
+    let selected = form_font_appearance(data, doc, appearance)?
+    let number = form_font_number(data, mut doc, limits, form, widget.dict, selected.name)?
+    let loaded = pdf.get_obj(data, mut doc, number)?
+    let font = pdf.resolve_obj(data, mut doc, loaded)?
+    form_font_check_work(doc, limits)?
+    let base = form_font_base(data, mut doc, limits, font)?
+    let compatible = form_font_encoding(data, mut doc, limits, font)?
+    return FormFont { compatible: move compatible, number: number, resource: move selected.name, base: move base, size: selected.size, color: move selected.color, alignment: alignment }
+}
+
+/// Resolves an entry and checks the work done so far.
+priv fn form_font_lookup(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    dict: pdf.ObjId,
+    key: str,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let found = inherited_lookup(data, mut doc, dict, key)?
+    form_font_check_work(doc, limits)?
+    return found
+}
+
+priv fn form_font_check_work(doc: pdf.Doc, limits: FormFontLimits) fails { pdf.Error } {
+    if inherited_arena_nodes(doc) > limits.max_nodes || pdf.arena_mark(doc.arena).pool > limits.max_pool {
+        fail .LimitExceeded { what: "form font work" }
+    }
+}
+
+priv fn form_font_check_dict(doc: pdf.Doc, id: pdf.ObjId) fails { pdf.Error } {
+    let .Dict { len, .. } = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "form font resource that is not a dictionary" }
+    }
+    if len.to_u64() > FORM_FONT_MAX_ENTRIES {
+        fail .LimitExceeded { what: "form font entries" }
+    }
+}
+
+priv fn form_font_check_rotation(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    widget: pdf.ObjId,
+) fails { pdf.Error } {
+    let .Some(style) = form_font_lookup(data, mut doc, limits, widget, "MK")? else { return }
+    form_font_check_dict(doc, style)?
+    let .Some(rotation) = form_font_lookup(data, mut doc, limits, style, "R")? else { return }
+    let upright = match (pdf.arena_get(doc.arena, rotation)) {
+        .Int(value) => value == 0,
+        _ => false,
+    }
+    if !upright {
+        fail .Unsupported { what: "rotated form field" }
+    }
+}
+
+/// Follows Parent entries to the root field and ends with the form defaults.
+priv fn form_font_style(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    form: pdf.ObjId,
+    widget: InheritedNode,
+) -> FormFontStyle fails { pdf.Error } {
+    let style = FormFontStyle { appearance: .None, alignment: .None }
+    let path: Vec<u32> = []
+    let node = widget
+    for _ in 0..INHERITED_DEPTH {
+        if node.num != 0 {
+            if path.contains(node.num) {
+                fail .CycleDetected { obj_num: node.num.to_u64() }
+            }
+            path.push(node.num)
+        }
+        form_font_visit(data, mut doc, limits, mut style, node.id)?
+        let parent = inherited_parent(data, mut doc, node.id)?
+        form_font_check_work(doc, limits)?
+        let .Some(next) = parent else {
+            form_font_visit(data, mut doc, limits, mut style, form)?
+            return style
+        }
+        node = next
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Records the entries of `dict` that no closer dictionary declared.
+priv fn form_font_visit(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    mut style: FormFontStyle,
+    dict: pdf.ObjId,
+) fails { pdf.Error } {
+    inherited_check_dict(doc, dict)?
+    if style.appearance.is_none() {
+        style.appearance = form_font_lookup(data, mut doc, limits, dict, "DA")?
+    }
+    if style.alignment.is_none() {
+        style.alignment = form_font_lookup(data, mut doc, limits, dict, "Q")?
+    }
+}
+
+priv fn form_font_alignment(doc: pdf.Doc, alignment: Option<pdf.ObjId>) -> u64 fails { pdf.Error } {
+    let .Some(id) = alignment else { return 0 }
+    let .Int(value) = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "form field alignment" }
+    }
+    if value < 0 || value > 2 {
+        fail .Unsupported { what: "form field alignment" }
+    }
+    return value.to_u64()
+}
+
+priv fn form_font_appearance(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> FormFontSelection fails { pdf.Error } {
+    let .Str(span) = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "default appearance that is not a string" }
+    }
+    if span.len > FORM_FONT_MAX_APPEARANCE {
+        fail .LimitExceeded { what: "default appearance" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(span.len)
+    pdf.push_span(mut raw, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    return form_font_select(raw.view_of())?
+}
+
+/// Parses a default appearance that selects one font and may set fill colors.
+/// Any other operator fails, because its effect would be lost in a new appearance.
+priv fn form_font_select(appearance: [u8]) -> FormFontSelection fails { pdf.Error } {
+    let text = form_font_spaced(appearance)?
+    let words = text.split(" ")
+    let selected = FormFontSelection { name: "", size: 0.0, color: "0 g" }
+    let operands: Vec<str> = []
+    for i in 0..words.len() {
+        if !words[i].is_empty() {
+            if words[i].starts_with("/") || form_font_decimal(words[i]).is_some() {
+                operands.push(words[i].clone())
+            } else {
+                form_font_operator(mut selected, words[i], operands)?
+                operands.clear()
+            }
+        }
+    }
+    if !operands.is_empty() || selected.name.is_empty() {
+        fail .Unsupported { what: "default appearance without a complete font selection" }
+    }
+    return selected
+}
+
+/// Separates all tokens with spaces, including names that follow a token directly.
+/// Strings, arrays, comments, escaped names and bytes outside ASCII fail.
+priv fn form_font_spaced(appearance: [u8]) -> str fails { pdf.Error } {
+    let spaced = std.bytes.Bytes.with_capacity(appearance.len())
+    for i in 0..appearance.len() {
+        let byte = appearance[i]
+        if form_font_is_space(byte) {
+            spaced.push_byte(0x20)
+        } else if byte == '/' {
+            spaced.push_str(" /")
+        } else if form_font_is_plain(byte) {
+            spaced.push_byte(byte)
+        } else {
+            fail .Unsupported { what: "default appearance syntax" }
+        }
+    }
+    return match (try spaced.to_str()) {
+        .Ok(text) => text,
+        // Not reachable, because only ASCII bytes are written above.
+        .Err(_) => fail .Unsupported { what: "default appearance syntax" },
+    }
+}
+
+priv fn form_font_is_space(byte: u8) -> bool {
+    return byte == 0x20 || byte == 0x00 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
+}
+
+/// Accepts printable ASCII except delimiters and the number sign.
+priv fn form_font_is_plain(byte: u8) -> bool {
+    // The excluded bytes are # % ( ) / < > [ ] { and }.
+    let excluded = byte == 0x23
+        || byte == 0x25
+        || byte == 0x28
+        || byte == 0x29
+        || byte == 0x2F
+        || byte == 0x3C
+        || byte == 0x3E
+        || byte == 0x5B
+        || byte == 0x5D
+        || byte == 0x7B
+        || byte == 0x7D
+    return byte > 0x20 && byte < 0x7F && !excluded
+}
+
+priv fn form_font_operator(
+    mut selected: FormFontSelection,
+    operator: str,
+    operands: Vec<str>,
+) fails { pdf.Error } {
+    if operator == "Tf" {
+        // A second selection fails instead of guessing which one viewers use.
+        if !selected.name.is_empty() || operands.len() != 2 || !operands[0].starts_with("/") {
+            fail .Unsupported { what: "default appearance font selection" }
+        }
+        let .Some(size) = form_font_decimal(operands[1]) else {
+            fail .Unsupported { what: "default appearance font size" }
+        }
+        if size != 0.0 && (size < FORM_FONT_MIN_SIZE || size > FORM_FONT_MAX_SIZE) {
+            fail .Unsupported { what: "default appearance font size" }
+        }
+        // The slash can only be the first byte of a token.
+        selected.name = operands[0].replace("/", "")
+        selected.size = size
+        return
+    }
+    let components: u64 = match (operator) {
+        "g" => 1,
+        "rg" => 3,
+        "k" => 4,
+        _ => fail .Unsupported { what: "default appearance operator" },
+    }
+    if operands.len() != components {
+        fail .Unsupported { what: "default appearance color" }
+    }
+    let color: str = ""
+    for i in 0..operands.len() {
+        let .Some(value) = form_font_decimal(operands[i]) else {
+            fail .Unsupported { what: "default appearance color" }
+        }
+        if value > 1.0 { fail .Unsupported { what: "default appearance color" } }
+        color.push(form_number(value)?)
+        color.push(" ")
+    }
+    color.push(operator)
+    selected.color = move color
+}
+
+/// Parses a short unsigned decimal, which may start or end with its point.
+priv fn form_font_decimal(text: str) -> Option<f64> {
+    if text.len() > FORM_FONT_MAX_NUMBER {
+        return .None
+    }
+    let value: u64 = 0
+    let scale: u64 = 1
+    let digits: u64 = 0
+    let points: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= '0' && byte <= '9' {
+            value = value * 10 + (byte - '0').to_u64()
+            digits += 1
+            if points > 0 {
+                scale = scale * 10
+            }
+        } else if byte == '.' {
+            points += 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 || points > 1 {
+        return .None
+    }
+    return .Some(value.to_f64() / scale.to_f64())
+}
+
+/// Finds the font in the form resources, or in the widget's current normal
+/// appearance when the form does not define the name.
+priv fn form_font_number(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    form: pdf.ObjId,
+    widget: pdf.ObjId,
+    name: str,
+) -> u32 fails { pdf.Error } {
+    let defaults = form_font_lookup(data, mut doc, limits, form, "DR")?
+    if defaults is .Some(resources) {
+        let found = form_font_in_resources(data, mut doc, limits, resources, name)?
+        if found is .Some(number) {
+            return number
+        }
+    }
+    let current = form_font_widget_resources(data, mut doc, limits, widget)?
+    if current is .Some(resources) {
+        let found = form_font_in_resources(data, mut doc, limits, resources, name)?
+        if found is .Some(number) {
+            return number
+        }
+    }
+    fail .Unsupported { what: "form font missing from the resources" }
+}
+
+/// Returns the resources of the normal appearance when it is a single stream.
+priv fn form_font_widget_resources(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    widget: pdf.ObjId,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(appearances) = form_font_lookup(data, mut doc, limits, widget, "AP")? else { return .None }
+    let .Some(normal) = form_font_lookup(data, mut doc, limits, appearances, "N")? else { return .None }
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, normal) else { return .None }
+    return form_font_lookup(data, mut doc, limits, dict, "Resources")?
+}
+
+/// Returns the object number of a named font, or `None` when the name is absent.
+/// Direct fonts and nonzero generations fail.
+priv fn form_font_in_resources(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    resources: pdf.ObjId,
+    name: str,
+) -> Option<u32> fails { pdf.Error } {
+    form_font_check_dict(doc, resources)?
+    let .Some(fonts) = form_font_lookup(data, mut doc, limits, resources, "Font")? else { return .None }
+    form_font_check_dict(doc, fonts)?
+    let key = std.bytes.of_str(name)
+    let entry = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), fonts, key.view_of())
+    let .Some(raw) = entry else { return .None }
+    if pdf.arena_get(doc.arena, raw) is .Null {
+        return .None
+    }
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, raw) else {
+        fail .Unsupported { what: "direct form font" }
+    }
+    if gen != 0 {
+        fail .Unsupported { what: "form font with a nonzero generation" }
+    }
+    return .Some(num)
+}
+
+/// Checks the font object and returns its standard name.
+/// Custom widths and descriptors fail, because text is measured with standard widths.
+priv fn form_font_base(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    font: pdf.ObjId,
+) -> str fails { pdf.Error } {
+    form_font_check_dict(doc, font)?
+    form_font_unique_keys(data, doc, font, ["Type", "Subtype", "BaseFont", "Encoding", "Widths", "FontDescriptor"])?
+    form_font_require_name(data, mut doc, limits, font, "Type", "Font")?
+    form_font_require_name(data, mut doc, limits, font, "Subtype", "Type1")?
+    let descriptor = form_font_lookup(data, mut doc, limits, font, "FontDescriptor")?
+    let widths = form_font_lookup(data, mut doc, limits, font, "Widths")?
+    if descriptor.is_some() || widths.is_some() {
+        fail .Unsupported { what: "form font with custom metrics" }
+    }
+    let .Some(base) = form_font_lookup(data, mut doc, limits, font, "BaseFont")? else {
+        fail .Unsupported { what: "form font without a base font" }
+    }
+    let names = form_font_standard_names()
+    for i in 0..names.len() {
+        if inherited_is_name(data, doc, base, names[i]) {
+            return names[i].clone()
+        }
+    }
+    fail .Unsupported { what: "form font that is not a standard Latin font" }
+}
+
+priv fn form_font_require_name(
+    data: [u8],
+    mut doc: pdf.Doc,
+    limits: FormFontLimits,
+    font: pdf.ObjId,
+    key: str,
+    expected: str,
+) fails { pdf.Error } {
+    let found = form_font_lookup(data, mut doc, limits, font, key)?
+    if found is .Some(id) {
+        if inherited_is_name(data, doc, id, expected) {
+            return
+        }
+    }
+    fail .Unsupported { what: "form font $key other than $expected" }
+}
+
+priv fn form_font_standard_names() -> Vec<str> {
+    return [
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+        "Times-Roman",
+        "Times-Bold",
+        "Times-Italic",
+        "Times-BoldItalic",
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+    ]
+}
+
+/// Resolves the font of object 4, with object 5 as the form dictionary.
+priv fn form_font_test_run(extras: Vec<str>) -> FormFont fails { pdf.Error } {
+    let bytes = inherited_sample_pdf(extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let form = pdf.get_obj(bytes.view_of(), mut doc, 5)?
+    // Built directly, so that the parent checks of this module are tested.
+    let widget = Widget {
+        field: Field {
+            page: 1,
+            name: "a",
+            kind: "text",
+            value: .None,
+            bounds: [],
+            choices: [],
+            read_only: false,
+            required: false,
+            max_length: .None,
+        },
+        widget_num: 4,
+        owner_num: 4,
+        flags: 0,
+        dict: dict,
+        owner: dict,
+    }
+    return form_font(bytes.view_of(), mut doc, form, widget)?
+}
+
+priv fn form_font_test_error(error: pdf.Error) -> str {
+    return match (error) {
+        .Unsupported { .. } => "unsupported",
+        .LimitExceeded { .. } => "limit",
+        .CycleDetected { .. } => "cycle",
+        .DepthLimitExceeded => "depth",
+        _ => "other",
+    }
+}
+
+/// Returns the base font, or the class of the failure.
+priv fn form_font_test_outcome(extras: Vec<str>) -> str {
+    return match (try form_font_test_run(extras)) {
+        .Ok(font) => font.base.clone(),
+        .Err(error) => form_font_test_error(error),
+    }
+}
+
+priv fn form_font_test_helvetica() -> str {
+    return "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+}
+
+/// Adds `entries` to a widget whose form defines Helv as object 6.
+priv fn form_font_test_widget(entries: str) -> str {
+    return form_font_test_outcome([
+        "<< /Subtype /Widget $entries >>",
+        "<< /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >>",
+        form_font_test_helvetica(),
+    ])
+}
+
+/// Resolves `font`, which is object 6 and named Helv.
+priv fn form_font_test_object(font: str) -> str {
+    return form_font_test_outcome([
+        "<< /Subtype /Widget >>",
+        "<< /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >>",
+        font.clone(),
+    ])
+}
+
+/// Builds a widget below `parents` fields, which start at object 6 before the font.
+priv fn form_font_test_chain(parents: u64) -> Vec<str> {
+    let extras: Vec<str> = [
+        "<< /Subtype /Widget /Parent 6 0 R >>",
+        "<< /DA (/Helv 0 Tf) /DR << /Font << /Helv ${parents + 6} 0 R >> >> >>",
+    ]
+    for i in 1..parents {
+        extras.push("<< /Parent ${i + 6} 0 R >>")
+    }
+    extras.push("<< /T (root) >>")
+    extras.push(form_font_test_helvetica())
+    return extras
+}
+
+priv fn form_font_test_parse(appearance: str) -> FormFontSelection fails { pdf.Error } {
+    let bytes = std.bytes.of_str(appearance)
+    return form_font_select(bytes.view_of())?
+}
+
+/// Returns the selected font name, or the class of the failure.
+priv fn form_font_test_select(appearance: str) -> str {
+    return match (try form_font_test_parse(appearance)) {
+        .Ok(selected) => selected.name.clone(),
+        .Err(error) => form_font_test_error(error),
+    }
+}
+
+test "form font parses a font selection with colors" {
+    let plain = form_font_test_parse("/Helv 12 Tf 0 g")?
+    assert(plain.name == "Helv")
+    assert(plain.size == 12.0)
+    let color_first = form_font_test_parse("0 0 1 rg/Helv\n12.5 Tf")?
+    assert(color_first.name == "Helv")
+    assert(color_first.size == 12.5)
+    let automatic = form_font_test_parse("0 0 0 1 k /F1 0 Tf")?
+    assert(automatic.name == "F1")
+    assert(automatic.size == 0.0)
+}
+
+test "form font rejects incomplete appearances" {
+    assert(form_font_test_select("") == "unsupported")
+    assert(form_font_test_select("0 g") == "unsupported")
+    assert(form_font_test_select("Tf") == "unsupported")
+    assert(form_font_test_select("/Helv Tf") == "unsupported")
+    assert(form_font_test_select("/ 12 Tf") == "unsupported")
+    assert(form_font_test_select("12 /Helv Tf") == "unsupported")
+    assert(form_font_test_select("/Helv 12") == "unsupported")
+    assert(form_font_test_select("/Helv 12 Tf 0") == "unsupported")
+    assert(form_font_test_select("/Helv 12 Tf /Other 12 Tf") == "unsupported")
+}
+
+test "form font rejects unsupported appearance syntax" {
+    assert(form_font_test_select("(/Helv 12 Tf)") == "unsupported")
+    assert(form_font_test_select("% /Helv 12 Tf") == "unsupported")
+    assert(form_font_test_select("/A#20B 12 Tf") == "unsupported")
+    assert(form_font_test_select("/Helv 12 Tf 2 Tr") == "unsupported")
+    assert(form_font_test_select("/Helv 12 Tf 0 0 rg") == "unsupported")
+    assert(form_font_test_select("/Helv 12 Tf /Red g") == "unsupported")
+    assert(form_font_test_select("/Hélv 12 Tf") == "unsupported")
+}
+
+test "form font bounds the font size" {
+    assert(form_font_test_select("/Helv 1 Tf") == "Helv")
+    assert(form_font_test_select("/Helv 1000. Tf") == "Helv")
+    assert(form_font_test_select("/Helv 1001 Tf") == "unsupported")
+    assert(form_font_test_select("/Helv .5 Tf") == "unsupported")
+    assert(form_font_test_select("/Helv -12 Tf") == "unsupported")
+    assert(form_font_test_select("/Helv 1.2.3 Tf") == "unsupported")
+    assert(form_font_test_select("/Helv 00000000000000012 Tf") == "unsupported")
+}
+
+test "form font uses the form defaults" {
+    let font = form_font_test_run([
+        "<< /Subtype /Widget >>",
+        "<< /Q 2 /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >>",
+        form_font_test_helvetica(),
+    ])?
+    assert(font.number == 6)
+    assert(font.base == "Helvetica")
+    assert(font.size == 0.0)
+    assert(font.alignment == 2)
+}
+
+test "form font prefers the nearest declarations" {
+    let font = form_font_test_run([
+        "<< /Subtype /Widget /Q 1 /Parent 7 0 R >>",
+        "<< /Q 2 /DA (/Helv 0 Tf) /DR << /Font << /Helv 6 0 R /Cour 8 0 R >> >> >>",
+        form_font_test_helvetica(),
+        "<< /T (a) /Q 0 /DA (/Cour 9 Tf) >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
+    ])?
+    assert(font.number == 8)
+    assert(font.base == "Courier")
+    assert(font.size == 9.0)
+    assert(font.alignment == 1)
+}
+
+test "form font falls back to the current appearance" {
+    let stream = "<< /Length 0 /Resources << /Font << /Helv 6 0 R >> >> >>\nstream\n\nendstream"
+    let font = form_font_test_run([
+        "<< /Subtype /Widget /DA (/Helv 11 Tf) /AP << /N 7 0 R >> >>",
+        "<< /Fields [4 0 R] >>",
+        form_font_test_helvetica(),
+        stream.clone(),
+    ])?
+    assert(font.number == 6)
+    assert(font.size == 11.0)
+    assert(font.alignment == 0)
+    // An unsupported font in the form resources is not replaced.
+    let unsupported = form_font_test_outcome([
+        "<< /Subtype /Widget /DA (/Helv 11 Tf) /AP << /N 7 0 R >> >>",
+        "<< /DR << /Font << /Helv 8 0 R >> >> >>",
+        form_font_test_helvetica(),
+        stream.clone(),
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ArialMT >>",
+    ])
+    assert(unsupported == "unsupported")
+}
+
+test "form font rejects missing and direct fonts" {
+    assert(form_font_test_widget("") == "Helvetica")
+    assert(form_font_test_widget("/DA (/Other 12 Tf)") == "unsupported")
+    assert(form_font_test_widget("/DA /Helv") == "unsupported")
+    assert(form_font_test_outcome(["<< /Subtype /Widget >>", "<< /Fields [] >>"]) == "unsupported")
+    let helvetica = form_font_test_helvetica()
+    assert(form_font_test_outcome([
+        "<< /Subtype /Widget /DA (/Helv 12 Tf) >>",
+        "<< /DR << /Font << /Helv $helvetica >> >> >>",
+    ]) == "unsupported")
+    assert(form_font_test_outcome([
+        "<< /Subtype /Widget /DA (/Helv 12 Tf) >>",
+        "<< /DR << /Font << /Helv 6 1 R >> >> >>",
+        helvetica.clone(),
+    ]) == "unsupported")
+}
+
+test "form font accepts only standard Latin fonts" {
+    let head = "<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /BaseFont"
+    assert(form_font_test_object("$head /Times-Roman >>") == "Times-Roman")
+    assert(form_font_test_object("$head /Courier-Bold >>") == "Courier-Bold")
+    assert(form_font_test_object("$head /ZapfDingbats >>") == "unsupported")
+    assert(form_font_test_object("$head /ABCDEF+Helvetica >>") == "unsupported")
+    assert(form_font_test_object("$head /Helvetica /Widths [278] /FirstChar 32 /LastChar 32 >>") == "unsupported")
+    assert(form_font_test_object("$head /Helvetica /FontDescriptor << /Flags 32 >> >>") == "unsupported")
+    assert(form_font_test_object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>") == "unsupported")
+    assert(form_font_test_object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>") == "unsupported")
+    assert(form_font_test_object("<< /Type /Font /Subtype /TrueType /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>") == "unsupported")
+    assert(form_font_test_object("[]") == "unsupported")
+}
+
+test "form font rejects unsupported alignment and rotation" {
+    assert(form_font_test_widget("/Q 0 /MK << /R 0 /BG [1] >>") == "Helvetica")
+    assert(form_font_test_widget("/Q 3") == "unsupported")
+    assert(form_font_test_widget("/Q -1") == "unsupported")
+    assert(form_font_test_widget("/Q /Left") == "unsupported")
+    assert(form_font_test_widget("/MK << /R 90 >>") == "unsupported")
+    assert(form_font_test_widget("/MK << /R (0) >>") == "unsupported")
+    assert(form_font_test_widget("/MK 7") == "unsupported")
+}
+
+test "form font bounds parents and appearances" {
+    assert(form_font_test_widget("/Parent 4 0 R") == "cycle")
+    let text = inherited_repeat(FORM_FONT_MAX_APPEARANCE + 1)
+    assert(form_font_test_widget("/DA ($text)") == "limit")
+    // The depth counts the widget together with its parents.
+    assert(form_font_test_outcome(form_font_test_chain(INHERITED_DEPTH - 1)) == "Helvetica")
+    assert(form_font_test_outcome(form_font_test_chain(INHERITED_DEPTH)) == "depth")
+}
+
+test "font selection keeps the last valid text color" {
+    let white = form_font_test_parse("0 g /Helv 12 Tf 1 g")?
+    let red = form_font_test_parse("1 0 0 rg /Helv 12 Tf")?
+    assert(white.color == "1 g")
+    assert(red.color == "1 0 0 rg")
+    assert(form_font_test_select("/Helv 12 Tf 2 g") == "unsupported")
+}

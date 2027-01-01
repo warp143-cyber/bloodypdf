@@ -77,8 +77,14 @@ priv fn save(path: str, bytes: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     } catch {
         std.sys.IoError { .. } => false
     }
-    std.sys.Fs.close(move fd) ?? return OUTPUT_ERROR
-    if !ok { return OUTPUT_ERROR }
+    std.sys.Fs.close(move fd) ?? {
+        std.sys.Fs.remove(path) ?? ()
+        return OUTPUT_ERROR
+    }
+    if !ok {
+        std.sys.Fs.remove(path) ?? ()
+        return OUTPUT_ERROR
+    }
     let size = bytes.len()
     std.sys.Stdio.write_out(std.bytes.of_str("$size")) ?? return OUTPUT_ERROR
     0

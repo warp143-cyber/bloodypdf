@@ -192,6 +192,9 @@ priv fn fields_signed(data: [u8], mut scan: Scan, list: pdf.ObjId, depth: u64) -
 priv fn scan_page(data: [u8], mut scan: Scan, obj_num: u32, mut found: Inventory) fails { pdf.Error } {
     spend(mut scan)?
     let page = pdf.get_obj(data, mut scan.doc, obj_num)?
+    if !found.attachments && has(data, mut scan, page, "AF")? {
+        found.attachments = true
+    }
     let annots = lookup(data, mut scan, page, "Annots")?
     let .Some(list) = annots else { return }
     let .Array { start, len } = pdf.arena_get(scan.doc.arena, list) else {

@@ -1,0 +1,120 @@
+namespace forms
+
+/// Some writers wrap Flate page content in ASCII85. Inspect those bytes without
+/// changing the original streams. Leave all other chains and parameters to pdf.
+priv fn overlay_decode(
+    data: [u8], doc: pdf.Doc, dict: pdf.ObjId, stored: [u8], remaining: u64,
+) -> Vec<u8> fails { pdf.Error } {
+    if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "Filter") is .Some(filter) {
+        let first = filter
+        let flate = false
+        if pdf.arena_get(doc.arena, filter) is .Array { start, len } {
+            if len == 2 {
+                let second = doc.arena.items()[start.to_u64() + 1]
+                flate = inherited_is_name(data, doc, second, "FlateDecode") || inherited_is_name(data, doc, second, "Fl")
+            }
+            if len == 1 || flate { first = doc.arena.items()[start.to_u64()] }
+        }
+        if inherited_is_name(data, doc, first, "ASCII85Decode") || inherited_is_name(data, doc, first, "A85") {
+            if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "DecodeParms").is_none() {
+                let raw = overlay_ascii85(stored, remaining)?
+                if !flate { return raw }
+                let options = std.compress.deflate.Options {
+                    max_out: remaining, max_blocks: pdf.MAX_DEFLATE_BLOCKS, size_hint: 0,
+                }
+                let decoded: Vec<u8> = []
+                match (try std.compress.deflate.inflate_zlib_into(raw.view_of(), options, mut decoded)) {
+                    .Ok(_) => { return decoded },
+                    .Err(.OutputTooLarge) => fail .LimitExceeded { what: "stream decoded size" },
+                    .Err(.BlockLimit) => fail .LimitExceeded { what: "deflate block count" },
+                    .Err(_) => fail .BadDecompress { msg: "FlateDecode after ASCII85Decode" },
+                }
+            }
+        }
+    }
+    return pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, stored, remaining)?
+}
+
+/// Decode five base-85 digits at a time. Use a wide accumulator because not
+/// every group fits in four bytes. A final short group omits its padding bytes.
+priv fn overlay_ascii85(stored: [u8], limit: u64) -> Vec<u8> fails { pdf.Error } {
+    let output: Vec<u8> = []
+    let digits: u64 = 0
+    let value: u64 = 0
+    let ended = false
+    let i: u64 = 0
+    while i < stored.len() {
+        let c = stored[i]
+        i += 1
+        if text_marks_is_space(c) { continue }
+        if ended { fail .BadDecompress { msg: "data after ASCII85 end" } }
+        let count: u64 = 4
+        if c == '~' && i < stored.len() && stored[i] == '>' {
+            ended = true
+            i += 1
+            if digits == 0 { continue }
+            if digits == 1 { fail .BadDecompress { msg: "short ASCII85 group" } }
+            count = digits - 1
+            while digits < 5 {
+                value = value * 85 + 84
+                digits += 1
+            }
+        } else if c >= '!' && c <= 'u' {
+            value = value * 85 + (c - '!').to_u64()
+            digits += 1
+            if digits < 5 { continue }
+        } else if c != 'z' || digits != 0 {
+            fail .BadDecompress { msg: "invalid ASCII85 group" }
+        }
+        if value > 4294967295 { fail .BadDecompress { msg: "ASCII85 group out of range" } }
+        if count > limit - output.len() { fail .LimitExceeded { what: "stream decoded size" } }
+        let divisor: u64 = 16777216
+        for j in 0..count {
+            output.push(((value / divisor) % 256).to_u8())
+            divisor /= 256
+        }
+        digits = 0
+        value = 0
+    }
+    if !ended { fail .BadDecompress { msg: "missing ASCII85 end" } }
+    return output
+}
+
+test "overlay ASCII85 decodes partial groups and zero runs within the limit" {
+    let plain = overlay_ascii85("E? J*~>\n", 3)?
+    assert(text_marks_is_word(plain.view_of(), "q Q"))
+    let zeros = overlay_ascii85("z!!!!!~>", 8)?
+    assert(zeros.len() == 8)
+    for byte in zeros { assert(byte == 0) }
+    let result = try overlay_ascii85("z~>", 3)
+    assert(result is .Err(.LimitExceeded { .. }))
+}
+
+test "overlay ASCII85 refuses incomplete invalid and overflowing groups" {
+    for sample in ["", "~", "!~>", "!z~>", "v~>", "uuuuu~>", "~>!", "E?J*"] {
+        let result = try overlay_ascii85(std.bytes.of_str(sample).view_of(), 8)
+        assert(result is .Err(.BadDecompress { .. }))
+    }
+}
+
+test "overlay ASCII85 reads a plain page and one wrapped around Flate" {
+    let cases: Vec<(str, str)> = [
+        ("/ASCII85Decode", "E?J*~>"),
+        ("[/A85]", "E?J*~>"),
+        ("[/ASCII85Decode /FlateDecode]", "Gap9`#Qt,.k5aN~>"),
+        ("[/A85 /Fl]", "Gap9`#Qt,.k5aN~>"),
+    ]
+    for i in 0..cases.len() {
+        let (filter, encoded) = cases[i]
+        let stream = "<< /Filter $filter /Length ${encoded.len()} >>\nstream\n$encoded\nendstream"
+        let data = page_overlay_sample_of("/Contents 4 0 R", stream, stream)
+        let doc = pdf.parse_doc(data.view_of())?
+        let id = pdf.get_obj(data.view_of(), mut doc, 4)?
+        let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else {
+            fail pdf.Error.InvalidPageTree { msg: "expected stream" }
+        }
+        let stored = data[data_start..data_start + data_len]
+        let decoded = overlay_decode(data.view_of(), doc, dict, stored, 16)?
+        assert(text_marks_is_word(decoded.view_of(), "q Q"))
+    }
+}

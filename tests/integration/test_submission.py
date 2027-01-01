@@ -400,6 +400,10 @@ class RefusalTests(SubmissionCase):
             self.assert_new_files(*winners)
 
     def test_a32_termination_never_exposes_partial_output(self):
+        # A truncated PDF can reopen with all five pages after automatic repair.
+        control = self.prepare(*UPLOAD_INPUTS, "--target", "2MB", output="complete.pdf")
+        self.assertEqual(control["page_count"], 5)
+        expected = digest(self.work / "complete.pdf")
         for delay in (0.0, 0.02, 0.1):
             output = f"stopped-{delay}.pdf"
             options = ("--target", "2MB", "--output", output, "--json")
@@ -408,5 +412,6 @@ class RefusalTests(SubmissionCase):
             process.kill()
             process.communicate(timeout=TIMEOUT_SECONDS)
             if (self.work / output).exists():
+                self.assertEqual(digest(self.work / output), expected, output)
                 with pymupdf.open(self.work / output) as document:
                     self.assertEqual(5, document.page_count)

@@ -1,12 +1,12 @@
 # Feature catalogue
 
-This is the authoritative list of feature IDs, priorities and status. For the scope of v0.3.1, see the [changelog](../CHANGELOG.md).
+This is the authoritative list of feature IDs, priorities and status. For the scope of each version, see the [changelog](../CHANGELOG.md).
 
 **P0** is the minimum for phase one. It includes the offline submission workflow, document generation, extraction, editing and developer interfaces. **P1** identifies candidates for later releases. **P2** records ideas for discussion. See the [roadmap](../ROADMAP.md) for the sequence.
 
 To help, search issues for the ID, then [describe a use case or propose a test](../CONTRIBUTING.md). For example, a rotated phone photo makes a useful test for F-1003. See the [numbering rules](01-documentation-standards.md) before adding an entry.
 
-Every P0 row needs a working demonstration before phase one is complete. Find the [stage for each P0 feature](61-phase-one.md#stage-assignments) and the examples needed to verify it. **Implemented** means the feature has working code and supporting test evidence. **In progress** means work has started and checks remain open. The 57 features assigned to stages 1–3 are implemented. Stage 0 covers portability.
+Every P0 row needs a working demonstration before phase one is complete. Find the [stage for each P0 feature](61-phase-one.md#stage-assignments) and the examples needed to verify it. **Implemented** means the feature has working code and supporting test evidence. **In progress** means work has started and checks remain open. The 57 features assigned to stages 1–3 are implemented. Stage 4 adds nine more, bringing the total to 66. Stage 0 covers portability.
 
 ## Create documents
 
@@ -55,7 +55,7 @@ Every P0 row needs a working demonstration before phase one is complete. Find th
 | F-2010 | Undo and redo changes to page order and appearance. | P0 | Implemented |
 | F-2011 | Insert blank pages. | P1 | Proposed |
 | F-2012 | Interleave front and back scans. | P1 | Proposed |
-| F-2013 | Detect blank pages and ask before removing them. | P0 | Implemented |
+| F-2013 | Flag pages that look blank so you can check them before removing any. | P0 | Implemented |
 | F-2014 | Flag possible duplicate pages for review. | P1 | Proposed |
 | F-2015 | Split at bookmarks. | P0 | Implemented |
 | F-2016 | Split into size-limited files only with permission. | P1 | Proposed |
@@ -109,14 +109,14 @@ Every P0 row needs a working demonstration before phase one is complete. Find th
 | F-5004 | Highlight content. | P1 | Proposed |
 | F-5005 | Place a handwritten signature as a visual mark. | P1 | Proposed |
 | F-5006 | Add watermarks. | P1 | Proposed |
-| F-5007 | Add page numbers. | P0 | Planned |
-| F-5008 | Add headers and footers. | P0 | Planned |
-| F-5009 | Fill existing forms. | P0 | In progress |
-| F-5010 | Flatten filled forms into page content. | P0 | In progress |
+| F-5007 | Add page numbers. | P0 | Implemented |
+| F-5008 | Add headers and footers. | P0 | Implemented |
+| F-5009 | Fill existing forms. | P0 | Implemented |
+| F-5010 | Flatten filled forms into page content. | P0 | Implemented |
 | F-5011 | Edit existing text. | P2 | Proposed |
 | F-5012 | Permanently redact content, including recoverable copies. | P2 | Proposed |
 | F-5013 | Design interactive forms. | P2 | Proposed |
-| F-5014 | List form fields, choices, bounds and validation errors in machine-readable form. | P0 | In progress |
+| F-5014 | List form fields, choices, bounds and validation errors in machine-readable form. | P0 | Implemented |
 
 ## Scan and recognize text
 
@@ -135,11 +135,11 @@ Every P0 row needs a working demonstration before phase one is complete. Find th
 
 | ID | User outcome | Priority | Status |
 |---|---|---|---|
-| F-7001 | Password-protect a new copy. | P0 | Planned |
-| F-7002 | Open a protected document with a supplied password. | P0 | Planned |
+| F-7001 | Password-protect a new copy. | P0 | Implemented |
+| F-7002 | Open a protected document with a supplied password. | P0 | Implemented |
 | F-7003 | Inspect document properties. | P0 | Implemented |
-| F-7004 | Remove document metadata. | P0 | Planned |
-| F-7005 | Sign with a certificate. | P0 | Planned |
+| F-7004 | Remove document metadata. | P0 | Implemented |
+| F-7005 | Sign with a certificate. | P0 | Implemented |
 | F-7006 | Verify digital signatures. | P2 | Proposed |
 | F-7007 | Control access to external assets and cap memory and work for untrusted input. | P0 | Planned |
 

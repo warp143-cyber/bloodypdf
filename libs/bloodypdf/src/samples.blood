@@ -22,7 +22,7 @@ pub fn adjust_photo(data: [u8], options: PhotoAdjust) -> Option<image.Image> {
     if options.turns > 3 { return .None }
     let caps = image.Caps { max_pixels: SAMPLES_MAX_PIXELS }
     let source = image.decode(data, caps) ?? return .None
-    upright_photo(mut source, jpeg_orientation(data), options.turns, options.crop)
+    upright_photo(mut source, photo_orientation(data), options.turns, options.crop)
 }
 
 /// Samples an adjusted photo for its placed size, then applies grayscale and encoding.

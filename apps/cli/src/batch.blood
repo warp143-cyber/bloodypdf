@@ -171,7 +171,7 @@ priv fn run_batch(spec: BatchSpec, items: [BatchItem], mut reported: u64) -> u8
 }
 
 priv fn batch_command(args: [str]) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate, photocodec.PhotoDecoder, std.tasks.Tasks } {
     if unsafe_usage(args, true) { return 4 }
     let .Some(spec) = parse_batch(args) else {
         return send_line(error_json("invalid_input", "invalid_arguments", ""), true, 3)

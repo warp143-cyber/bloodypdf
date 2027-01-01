@@ -27,7 +27,7 @@ priv fn read_layers(data: [u8], mut source: Source, properties: Place) -> Layers
     let starts_on = !entry_is(data, mut source, config, "BaseState", "OFF")?
     let on = numbers(data, mut source, config, "ON")?
     let off = numbers(data, mut source, config, "OFF")?
-    let automatic = view_states(data, mut source, config)?
+    let automatic = view_states(data, mut source, config, listed)?
     let purposes = intents(data, mut source, config)?
     for group in groups {
         let .Some(number) = number_of(group) else { continue }
@@ -61,18 +61,26 @@ priv fn numbers(data: [u8], mut source: Source, place: Place, key: str) -> Set<u
 
 /// Reads the states that the file sets automatically for viewing.
 /// A group that several entries control is shown only when all of them agree.
-priv fn view_states(data: [u8], mut source: Source, config: Place) -> Map<u32, bool> fails { pdf.Error } {
+priv fn view_states(
+    data: [u8], mut source: Source, config: Place, listed: Option<Place>,
+) -> Map<u32, bool> fails { pdf.Error } {
     let states: Map<u32, bool> = Map.new()
     let list = lookup(data, mut source, config, "AS")?
     for usage in members(data, mut source, list)? {
         if !names_view(data, mut source, usage, "Event")? { continue }
         if !names_view(data, mut source, usage, "Category")? { continue }
         let groups = lookup(data, mut source, usage, "OCGs")?
+        // Without an explicit list, a matching view rule covers every listed
+        // group. An explicit empty array covers none. All rules read the same
+        // ViewState, so a rule covering all groups makes further rules redundant.
+        let all = groups.is_none()
+        if all { groups = listed }
         for group in members(data, mut source, groups)? {
             let .Some(number) = number_of(group) else { continue }
             let .Some(state) = view_state(data, mut source, group)? else { continue }
             states.insert(number, state && (states.lookup(number) ?? true))
         }
+        if all { break }
     }
     return states
 }

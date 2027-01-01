@@ -45,20 +45,39 @@ def string_table(data, headers, tags):
     raise ValueError("the dynamic string table is not in a loaded segment")
 
 
-def needed_libraries(data):
+def needed_libraries(data, *, executable=False):
     """Return direct DT_NEEDED names from a 64-bit little-endian ELF file.
 
-    A bare identity prefix has no program headers, so it names no libraries.
+    For standalone archives, also require an executable with intact load segments.
     """
+    if executable:
+        if len(data) < HEADER_SIZE or data[16:18] not in (b"\x02\0", b"\x03\0"):
+            raise ValueError("missing ELF executable header")
+        (entry,) = struct.unpack_from("<Q", data, 24)
+        if not entry:
+            raise ValueError("missing executable entry point")
+        (sections,) = struct.unpack_from("<Q", data, 40)
+        stride, total = struct.unpack_from("<HH", data, 58)
+        if sections and sections + stride * total > len(data):
+            raise ValueError("truncated ELF section table")
     if len(data) < HEADER_SIZE:
         return set()
     (table,) = struct.unpack_from("<Q", data, 32)
     entry_size, count = struct.unpack_from("<HH", data, 54)
-    if count == 0:
+    if count == 0 and not executable:
         return set()
     if entry_size != PROGRAM_HEADER.size or count == PN_XNUM:
         raise ValueError("the program header format is unsupported")
     headers = list(PROGRAM_HEADER.iter_unpack(file_span(data, table, entry_size * count)))
+    if executable:
+        mapped = False
+        for kind, offset, address, length in headers:
+            if length and offset + length > len(data):
+                raise ValueError("truncated ELF segment")
+            if kind == PT_LOAD and address <= entry < address + length:
+                mapped = True
+        if not mapped:
+            raise ValueError("entry point is outside the load segments")
     dynamic = [header for header in headers if header[0] == PT_DYNAMIC]
     if not dynamic:
         return set()
@@ -86,7 +105,7 @@ def is_codec(name):
 def check_lean(data, label):
     """Refuse an executable that links a photo codec library."""
     try:
-        needed = needed_libraries(data)
+        needed = needed_libraries(data, executable=True)
     except ValueError as error:
         raise ValueError(f"{label} has malformed ELF data: {error}") from error
     found = sorted(name for name in needed if is_codec(name))

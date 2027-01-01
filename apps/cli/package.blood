@@ -1,11 +1,13 @@
 Package {
     name: "cli"
     entry: "cli.main"
-    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Process]
     deps: [
         Dep { name: "pdf", source: .Blood, caps: [] }
         Dep { name: "bloodypdf", source: .Path { path: "../../libs/bloodypdf" }, caps: [] }
+        Dep { name: "forms", source: .Path { path: "../../libs/forms" }, caps: [] }
         Dep { name: "photocodec", source: .Path { path: "../../libs/photocodec" }, caps: [], allow_ffi: true }
         Dep { name: "output", source: .Path { path: "../../libs/output" }, caps: [.Fs], allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

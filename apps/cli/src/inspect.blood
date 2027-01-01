@@ -18,7 +18,7 @@ priv struct Feature {
 
 /// Runs `inspect`, `chapters` or `annotations`. `args` starts with the command name and keeps `--json`.
 /// Returns 0 on success and 3 for bad arguments or unusable input.
-pub fn inspect_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn inspect_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, output.Publication } {
     let .Some(path) = inspect_input(args) else {
         return reply(json, error_json("invalid_input", "invalid_arguments", ""),
             "Usage: bloodypdf inspect INPUT [--json] | chapters INPUT [--json] | annotations INPUT [--json]", 3)

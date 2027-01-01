@@ -77,18 +77,15 @@ class PhotoFlagTests(SubmissionCase):
             self.saved.append(output)
             self.assertEqual(1, value["page_count"])
 
-    def refuse(self, *arguments, reason=None, output="refused.pdf"):
-        """Check one refusal. An unset reason accepts any non-empty code."""
+    def refuse(self, *arguments, reason, output="refused.pdf"):
+        """Check both the outcome and the reason for this refusal."""
         with self.subTest(refused=arguments):
             # Clear any earlier wrong write so that each case reports its own fault.
             destination = self.work / output
             if destination not in self.protected:
                 destination.unlink(missing_ok=True)
             value = self.prepare(*arguments, output=output, outcome="invalid_input")
-            self.assertIsInstance(value["reason"], str)
-            self.assertTrue(value["reason"])
-            if reason is not None:
-                self.assertEqual(reason, value["reason"])
+            self.assertEqual(reason, value["reason"])
             self.assert_new_files(*self.saved)
 
     def refuse_syntax(self, *arguments, output="refused.pdf"):
@@ -128,8 +125,13 @@ class PhotoFlagTests(SubmissionCase):
         for index, setting in enumerate([*settings, ("--grayscale",)]):
             directory = f"refused-{index}"
             with self.subTest(setting=setting):
-                code, _, stderr = self.finish(self.start(*base, directory, *setting))
+                code, stdout, stderr = self.finish(self.start(*base, directory, *setting))
                 self.assertEqual(3, code, stderr)
+                self.assertEqual(stdout, b"")
+                self.assertIn("Usage:", stderr)
+                self.assertFalse((self.work / directory).exists())
+                result = self.result(self.start(*base, directory, *setting, "--json"), "invalid_input")
+                self.assertEqual("invalid_arguments", result["reason"])
                 self.assertFalse((self.work / directory).exists())
         self.assert_new_files()
         # The same split works without the setting.
@@ -143,26 +145,26 @@ class PhotoFlagTests(SubmissionCase):
             "30,0,11,20", "0,10,40,11", "40,0,1,1", "0,20,1,1", "0,0,41,20",
             f"{largest},0,1,1", f"1,0,{largest},1", f"0,1,1,{largest}",
         ):
-            self.refuse(PHOTO, "--crop", crop)
+            self.refuse(PHOTO, "--crop", crop, reason="invalid_crop")
 
     def test_crop_bounds_use_rotated_image(self):
         self.accept(PHOTO, "--rotate", "90", "--crop", "0,0,20,40")
-        self.refuse(PHOTO, "--rotate", "90", "--crop", "0,0,40,20")
-        self.refuse(PHOTO, "--rotate", "270", "--crop", "20,0,1,1")
-        self.refuse(PHOTO, "--rotate", "180", "--crop", "0,0,20,40")
+        self.refuse(PHOTO, "--rotate", "90", "--crop", "0,0,40,20", reason="invalid_crop")
+        self.refuse(PHOTO, "--rotate", "270", "--crop", "20,0,1,1", reason="invalid_crop")
+        self.refuse(PHOTO, "--rotate", "180", "--crop", "0,0,20,40", reason="invalid_crop")
 
     def test_crop_must_fit_every_photo(self):
         self.add_photo("small.png", (10, 10))
-        self.refuse(PHOTO, "small.png", "--crop", "0,0,40,20")
-        self.refuse("small.png", PHOTO, "--crop", "0,0,40,20")
+        self.refuse(PHOTO, "small.png", "--crop", "0,0,40,20", reason="invalid_crop")
+        self.refuse("small.png", PHOTO, "--crop", "0,0,40,20", reason="invalid_crop")
 
     def test_margins_that_consume_paper_are_refused(self):
         self.accept(PHOTO, "--paper", "50x50mm", "--margin-mm", "24")
         for margin in ("25", "25.01", "30", "2540"):
-            self.refuse(PHOTO, "--paper", "50x50mm", "--margin-mm", margin)
+            self.refuse(PHOTO, "--paper", "50x50mm", "--margin-mm", margin, reason="invalid_layout")
         # Only one axis is consumed, then the default A4 width.
-        self.refuse(PHOTO, "--paper", "200x40mm", "--margin-mm", "20")
-        self.refuse(PHOTO, "--margin-mm", "105")
+        self.refuse(PHOTO, "--paper", "200x40mm", "--margin-mm", "20", reason="invalid_layout")
+        self.refuse(PHOTO, "--margin-mm", "105", reason="invalid_layout")
 
     def test_bad_settings_keep_occupied_destination(self):
         self.protect("occupied.pdf", b"unrelated content")

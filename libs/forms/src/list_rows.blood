@@ -1,0 +1,349 @@
+namespace forms
+
+/// Dark blue band behind the selected row, and the white text on it.
+priv const LIST_ROWS_BAND_COLOR: str = "0 0 0.5 rg"
+priv const LIST_ROWS_SELECTED_COLOR: str = "1 g"
+
+/// Measurements of a list, which all follow from its selected label.
+priv struct ListRowsLayout {
+    /// WinAnsi codes of the selected label, never empty.
+    priv codes: Vec<u8>,
+    priv line: AppearanceLine,
+    /// Height of one row.
+    priv row: f64,
+    /// Number of rows that fit, at least one.
+    priv visible: u64,
+}
+
+/// Returns the first option to show so that option `selected` is visible.
+/// Lists scroll only as far as needed, so earlier options stay visible when they fit.
+priv fn list_rows_top(
+    frame: AppearanceFrame,
+    font: FormFont,
+    choices: [Choice],
+    selected: u64,
+) -> u64 fails { pdf.Error } {
+    let widths = appearance_widths(font.base)?
+    let layout = list_rows_layout(frame, font, widths.view_of(), choices, selected)?
+    if selected < layout.visible {
+        return 0
+    }
+    return selected + 1 - layout.visible
+}
+
+/// Writes the marked text section of a list that starts at option `top`.
+/// Labels are drawn while a full row fits, and may be clipped on the right.
+/// Fails when the selected label does not fit, when `top` hides the selection or
+/// when a drawn label cannot be encoded.
+/// Labels that are not drawn are never read. All drawn labels share one size limit.
+priv fn list_rows(
+    frame: AppearanceFrame,
+    font: FormFont,
+    choices: [Choice],
+    selected: u64,
+    top: u64,
+) -> str fails { pdf.Error } {
+    let widths = appearance_widths(font.base)?
+    let layout = list_rows_layout(frame, font, widths.view_of(), choices, selected)?
+    if top > selected || selected - top >= layout.visible {
+        fail .InvalidPageTree { msg: "a form list does not show its selection" }
+    }
+    let size = layout.line.size
+    let ceiling = frame.height - frame.border
+    let out = list_rows_band(frame, ceiling - layout.row * (selected - top).to_f64(), layout.row)?
+
+    let end = top + layout.visible
+    if end > choices.len() {
+        end = choices.len()
+    }
+    let total: u64 = 0
+    for index in top..end {
+        total += choices[index].label.len()
+        if total > APPEARANCE_MAX_TEXT {
+            fail .LimitExceeded { what: "form list text" }
+        }
+        let baseline = ceiling - layout.row * (index - top).to_f64() - size * APPEARANCE_ACCENT_ASCENT
+        if index == selected {
+            if layout.row > ceiling - frame.border {
+                // A label without accented capitals can fit where a full row does not.
+                baseline = layout.line.y
+            }
+            let codes = layout.codes.view_of()
+            out.push(list_rows_text(size, LIST_ROWS_SELECTED_COLOR, layout.line.x, baseline, codes)?)
+        } else {
+            out.push(list_rows_label(frame, font, widths.view_of(), choices[index].label, size, baseline)?)
+        }
+    }
+    out.push("Q\nEMC")
+    return out
+}
+
+/// Sizes the rows by the selected label, which must fit on its own.
+priv fn list_rows_layout(
+    frame: AppearanceFrame,
+    font: FormFont,
+    widths: [u64],
+    choices: [Choice],
+    selected: u64,
+) -> ListRowsLayout fails { pdf.Error } {
+    if font.alignment > 2 {
+        fail .InvalidPageTree { msg: "a form field has an unknown text alignment" }
+    }
+    if selected >= choices.len() {
+        fail .InvalidPageTree { msg: "a form list selection is out of range" }
+    }
+    let codes = appearance_encode(choices[selected].label, font.compatible.view_of())?
+    if codes.is_empty() {
+        // A space gives an empty label a measurable line and still shows the band.
+        codes = appearance_encode(" ", font.compatible.view_of())?
+    }
+    let line = appearance_line(frame, font, widths, codes.view_of(), true)?
+    // Every row has room for accented capitals, so rows are even and never overlap.
+    let row = line.size * (APPEARANCE_ACCENT_ASCENT + APPEARANCE_DESCENT)
+    // The largest edge and the smallest font size bound this count.
+    let visible = ((frame.height - frame.border * 2.0 + APPEARANCE_SLACK) / row).to_u64()
+    if visible == 0 {
+        visible = 1
+    }
+    return ListRowsLayout { codes: move codes, line: line, row: row, visible: visible }
+}
+
+/// Clips to the inside of the border and paints the band of the row below `row_top`.
+priv fn list_rows_band(frame: AppearanceFrame, row_top: f64, row: f64) -> str fails { pdf.Error } {
+    let bottom = row_top - row
+    if bottom < frame.border {
+        bottom = frame.border
+    }
+    let left = form_number(frame.border)?
+    let width = form_number(frame.width - frame.border * 2.0)?
+    let inner_height = form_number(frame.height - frame.border * 2.0)?
+    let band_bottom = form_number(bottom)?
+    let band_height = form_number(row_top - bottom)?
+    let out = "/Tx BMC\nq\n${left} ${left} ${width} ${inner_height} re\nW\nn\n"
+    out.push(LIST_ROWS_BAND_COLOR)
+    out.push("\n${left} ${band_bottom} ${width} ${band_height} re\nf\n")
+    return out
+}
+
+/// Draws one label that is not selected. An empty label leaves its row blank.
+priv fn list_rows_label(
+    frame: AppearanceFrame,
+    font: FormFont,
+    widths: [u64],
+    label: str,
+    size: f64,
+    baseline: f64,
+) -> str fails { pdf.Error } {
+    let codes = appearance_encode(label, font.compatible.view_of())?
+    if codes.is_empty() {
+        return ""
+    }
+    let wide = size * appearance_units(widths, codes.view_of()).to_f64() / 1000.0
+    let x = list_rows_start(frame, font.alignment, wide)
+    return list_rows_text(size, font.color, x, baseline, codes.view_of())?
+}
+
+/// Aligns one label. A label that is too wide keeps its start visible.
+priv fn list_rows_start(frame: AppearanceFrame, alignment: u64, wide: f64) -> f64 {
+    let inset = frame.border + APPEARANCE_PADDING
+    let spare = frame.width - inset * 2.0 - wide
+    if spare <= 0.0 || alignment == 0 {
+        return inset
+    }
+    if alignment == 1 {
+        return inset + spare / 2.0
+    }
+    return inset + spare
+}
+
+priv fn list_rows_text(size: f64, color: str, x: f64, y: f64, codes: [u8]) -> str fails { pdf.Error } {
+    let points = form_number(size)?
+    let across = form_number(x)?
+    let up = form_number(y)?
+    let shown = appearance_hex(codes)
+    return "BT\n/F0 ${points} Tf\n${color}\n${across} ${up} Td\n<${shown}> Tj\nET\n"
+}
+
+/// Builds a frame that is 100 points wide.
+priv fn list_rows_test_frame(height: f64, border: f64) -> AppearanceFrame {
+    return AppearanceFrame { width: 100.0, height: height, border: border, border_color: [], background: [] }
+}
+
+/// Builds options whose export values differ from their labels.
+priv fn list_rows_test_choices(labels: Vec<str>) -> Vec<Choice> {
+    let choices: Vec<Choice> = []
+    for i in 0..labels.len() {
+        choices.push(Choice { value: "export", label: labels[i].clone() })
+    }
+    return choices
+}
+
+/// Draws labels from the first option that the list itself needs.
+priv fn list_rows_test_draw(
+    labels: Vec<str>,
+    selected: u64,
+    height: f64,
+    border: f64,
+    font: FormFont,
+) -> str fails { pdf.Error } {
+    let frame = list_rows_test_frame(height, border)
+    let choices = list_rows_test_choices(labels)
+    let top = list_rows_top(frame, font, choices.view_of(), selected)?
+    return list_rows(frame, font, choices.view_of(), selected, top)?
+}
+
+/// Selects the first label in Courier without a border.
+/// Returns the number of text rows, or the kind of failure.
+priv fn list_rows_test_outcome(labels: Vec<str>, height: f64, size: f64) -> str {
+    return list_rows_test_result(labels, 0, height, appearance_test_font("Courier", size, 0))
+}
+
+priv fn list_rows_test_result(labels: Vec<str>, selected: u64, height: f64, font: FormFont) -> str {
+    return match (try list_rows_test_draw(labels, selected, height, 0.0, font)) {
+        .Ok(drawn) => list_rows_test_count(drawn),
+        .Err(error) => list_rows_test_error(error),
+    }
+}
+
+/// Draws four options from a given first option, with 12.2 points for each row.
+priv fn list_rows_test_from(top: u64, selected: u64, height: f64) -> str {
+    let frame = list_rows_test_frame(height, 0.0)
+    let choices = list_rows_test_choices(["a", "b", "c", "d"])
+    let font = appearance_test_font("Courier", 10.0, 0)
+    return match (try list_rows(frame, font, choices.view_of(), selected, top)) {
+        .Ok(drawn) => list_rows_test_count(drawn),
+        .Err(error) => list_rows_test_error(error),
+    }
+}
+
+priv fn list_rows_test_error(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidPageTree { .. } => "malformed",
+        _ => form_dict_error(error),
+    }
+}
+
+priv fn list_rows_test_count(drawn: str) -> str {
+    let rows = drawn.split(" Tj\n").len() - 1
+    return "${rows}"
+}
+
+/// Returns the first option shown by a list of four options at size 10.
+priv fn list_rows_test_top(selected: u64, height: f64, border: f64) -> u64 fails { pdf.Error } {
+    let frame = list_rows_test_frame(height, border)
+    let choices = list_rows_test_choices(["a", "b", "c", "d"])
+    return list_rows_top(frame, appearance_test_font("Courier", 10.0, 0), choices.view_of(), selected)?
+}
+
+test "list rows show the options around the selection inside the border" {
+    let font = FormFont { compatible: [], resource: "F0", color: "1 0 0 rg", number: 9, base: "Courier", size: 10.0, alignment: 0 }
+    let drawn = list_rows_test_draw(["a", "b", "c"], 1, 40.0, 1.0, font)?
+    let head = "/Tx BMC\nq\n1 1 98 38 re\nW\nn\n0 0 0.5 rg\n1 14.6 98 12.2 re\nf\n"
+    let first = "BT\n/F0 10 Tf\n1 0 0 rg\n3 29.3 Td\n<61> Tj\nET\n"
+    let second = "BT\n/F0 10 Tf\n1 g\n3 17.1 Td\n<62> Tj\nET\n"
+    let third = "BT\n/F0 10 Tf\n1 0 0 rg\n3 4.9 Td\n<63> Tj\nET\n"
+    assert(drawn == "${head}${first}${second}${third}Q\nEMC")
+}
+
+test "list rows scroll only as far as the selection needs" {
+    // Four rows need 48.8 points.
+    assert(list_rows_test_top(3, 48.8, 0.0)? == 0)
+    assert(list_rows_test_top(3, 48.7, 0.0)? == 1)
+    assert(list_rows_test_top(2, 48.7, 0.0)? == 0)
+    assert(list_rows_test_top(3, 24.4, 0.0)? == 2)
+    assert(list_rows_test_top(0, 24.4, 0.0)? == 0)
+    // The border takes its width from both edges.
+    assert(list_rows_test_top(3, 50.7, 1.0)? == 1)
+    assert(list_rows_test_top(3, 50.8, 1.0)? == 0)
+}
+
+test "list rows start at the selection when only one row fits" {
+    assert(list_rows_test_top(2, 20.0, 0.0)? == 2)
+    // The label fits here although a full row does not.
+    assert(list_rows_test_top(2, 11.0, 0.0)? == 2)
+    let font = appearance_test_font("Courier", 10.0, 0)
+    let drawn = list_rows_test_draw(["a", "b", "c"], 2, 11.0, 0.0, font)?
+    assert(drawn.contains("0 0 0.5 rg\n0 0 100 11 re\nf\n"))
+    assert(drawn.contains("<63> Tj"))
+    assert(list_rows_test_count(drawn) == "1")
+}
+
+test "list rows keep the band of the last row inside the frame" {
+    let font = appearance_test_font("Courier", 10.0, 0)
+    let drawn = list_rows_test_draw(["a", "b"], 1, 24.4, 0.0, font)?
+    assert(drawn.contains("0 0 0.5 rg\n0 0 100 12.2 re\nf\n"))
+    assert(list_rows_test_count(drawn) == "2")
+}
+
+test "list rows accept a later start that still shows the selection" {
+    // Three rows fit in 40 points. Another widget of the field may need a later start.
+    assert(list_rows_test_from(0, 2, 40.0) == "3")
+    assert(list_rows_test_from(1, 2, 40.0) == "3")
+    assert(list_rows_test_from(2, 2, 40.0) == "2")
+    assert(list_rows_test_from(3, 2, 40.0) == "malformed")
+    assert(list_rows_test_from(0, 3, 40.0) == "malformed")
+    assert(list_rows_test_from(1, 2, 20.0) == "malformed")
+}
+
+test "list rows draw only full rows" {
+    // A row is 12.2 points high at size 10.
+    assert(list_rows_test_outcome(["a", "b", "c"], 24.3, 10.0) == "1")
+    assert(list_rows_test_outcome(["a", "b", "c"], 24.4, 10.0) == "2")
+    assert(list_rows_test_outcome(["a", "b", "c"], 100.0, 10.0) == "3")
+}
+
+test "list rows size themselves by the selected label" {
+    // The automatic size is 12, so a row is 14.64 points high.
+    assert(list_rows_test_outcome(["a", "b", "c"], 40.0, 0.0) == "2")
+    assert(list_rows_test_outcome(["a", "b"], 11.0, 0.0) == "1")
+    assert(list_rows_test_outcome(["a"], 4.0, 0.0) == "limit")
+}
+
+test "list rows require the selected label to fit" {
+    assert(list_rows_test_outcome(["A", "b"], 11.0, 10.0) == "1")
+    assert(list_rows_test_outcome(["Å", "b"], 11.0, 10.0) == "limit")
+    assert(list_rows_test_outcome(["A"], 10.0, 10.0) == "limit")
+    assert(list_rows_test_outcome([choice_repeat("a", 17)], 40.0, 10.0) == "limit")
+}
+
+test "list rows align labels and clip wide ones" {
+    let font = appearance_test_font("Courier", 10.0, 2)
+    let drawn = list_rows_test_draw(["abcd", "ab", choice_repeat("a", 40)], 0, 40.0, 0.0, font)?
+    assert(drawn.contains("\n74 30.3 Td\n"))
+    assert(drawn.contains("\n86 18.1 Td\n"))
+    assert(drawn.contains("\n2 5.9 Td\n"))
+    let centered = list_rows_test_draw(["a", "abcd"], 0, 40.0, 0.0, appearance_test_font("Courier", 10.0, 1))?
+    assert(centered.contains("\n38 18.1 Td\n"))
+}
+
+test "list rows check only the labels they draw" {
+    assert(list_rows_test_outcome(["a", "b", "Ā"], 25.0, 10.0) == "2")
+    assert(list_rows_test_outcome(["a", "b", "Ā"], 37.0, 10.0) == "unsupported")
+    assert(list_rows_test_outcome(["Ā", "b"], 37.0, 10.0) == "unsupported")
+    let font = appearance_test_font("Courier", 10.0, 0)
+    assert(list_rows_test_result(["Ā", "b"], 1, 20.0, font) == "1")
+    assert(list_rows_test_result(["Ā", "b"], 1, 37.0, font) == "unsupported")
+}
+
+test "list rows bound the drawn text" {
+    let long = choice_repeat("a", APPEARANCE_MAX_TEXT)
+    assert(list_rows_test_outcome(["a", long.clone()], 20.0, 10.0) == "1")
+    assert(list_rows_test_outcome(["a", long.clone()], 40.0, 10.0) == "limit")
+}
+
+test "list rows keep the place of empty labels" {
+    let font = appearance_test_font("Courier", 10.0, 0)
+    let drawn = list_rows_test_draw(["a", "", "b"], 0, 40.0, 0.0, font)?
+    assert(drawn.contains("\n2 5.9 Td\n<62> Tj"))
+    assert(!drawn.contains("<> Tj"))
+    let selected = list_rows_test_draw(["", "b"], 0, 40.0, 0.0, font)?
+    assert(selected.contains("0 0 0.5 rg\n0 27.8 100 12.2 re\nf\n"))
+    assert(selected.contains("\n2 18.1 Td\n<62> Tj"))
+}
+
+test "list rows refuse a bad selection, alignment or font" {
+    assert(list_rows_test_result(["a"], 0, 40.0, appearance_test_font("Courier", 10.0, 0)) == "1")
+    assert(list_rows_test_result(["a"], 1, 40.0, appearance_test_font("Courier", 10.0, 0)) == "malformed")
+    assert(list_rows_test_result(["a"], 0, 40.0, appearance_test_font("Courier", 10.0, 3)) == "malformed")
+    assert(list_rows_test_result(["a"], 0, 40.0, appearance_test_font("Symbol", 10.0, 0)) == "unsupported")
+}

@@ -170,8 +170,9 @@ priv fn set_photo_image(mut flags: PhotoFlags, key: str, value: str) -> bool {
         return true
     }
     if key == "--crop" {
-        flags.settings.crop = parse_crop(value)
-        return flags.settings.crop.is_some()
+        let crop = parse_crop(value) ?? return false
+        flags.settings.crop = .Some(crop)
+        return true
     }
 
     let .Some(dpi) = parse_photo_number(value, 0, 9600) else { return false }

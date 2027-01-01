@@ -22,7 +22,7 @@ LICENSE = Path(__file__).resolve().parents[3] / "LICENSE"
 ICON = Path(__file__).resolve().parents[3] / "assets" / "bloodypdf.icns"
 BUNDLE_NAME = "BloodyPDF.app"
 IDENTIFIER = "org.bloodypdf.desktop"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 EXECUTABLE = "Contents/MacOS/BloodyPDF"
 # Not in Contents/MacOS, where the names collide on a case-insensitive volume.
 CLI_EXECUTABLE = "Contents/Helpers/bloodypdf"
@@ -138,7 +138,11 @@ def read_programs(binary, cli, revision):
     """Return desktop and CLI bytes after the checks lean and photo bundles share."""
     if not REVISION.fullmatch(revision):
         raise ValueError("revision must be a full lowercase 40 or 64 digit hex value")
-    return read_executable("binary", binary), read_executable("cli", cli)
+    data = read_executable("binary", binary)
+    cli_data = read_executable("cli", cli)
+    if cli_data == data:
+        raise ValueError(f"cli is the same executable as binary: {cli}")
+    return data, cli_data
 
 
 def build(binary, cli, revision, output):

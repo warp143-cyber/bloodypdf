@@ -1,0 +1,155 @@
+namespace cli
+
+/// Only file names cross the process boundary. The provider receives no destination.
+priv struct SecurityJob {
+    priv destination: str,
+    priv arguments: Vec<str>,
+}
+
+priv fn security_path(value: str) -> bool {
+    !value.is_empty() && !value.starts_with("-")
+}
+
+priv fn security_file_flag(flag: str) -> bool {
+    flag == "--password-file" || flag == "--owner-password-file" || flag == "--p12"
+}
+
+priv fn security_flags_valid(action: str, seen: Set<str>) -> bool {
+    let password = seen.contains("--password-file")
+    let owner = seen.contains("--owner-password-file")
+    let key = seen.contains("--p12")
+    if action == "protect" { return password && owner && !key }
+    if action == "clean" { return !password && !owner && !key }
+    if action == "open" { return password && !owner && !key }
+    action == "sign" && password && key && !owner
+}
+
+priv fn parse_security(args: [str], json: bool) -> Option<SecurityJob> {
+    if args.len() < 3 || !security_path(args[2]) { return .None }
+    let end = args.len()
+    if json {
+        if args[end - 1] != "--json" { return .None }
+        end -= 1
+    }
+    let action = args[1]
+    let destination: str = ""
+    if end >= 5 && args[end - 2] == "--out" {
+        if !security_path(args[end - 1]) { return .None }
+        destination = args[end - 1].clone()
+        end -= 2
+    } else if action != "open" {
+        return .None
+    }
+    let arguments: Vec<str> = [action.clone(), args[2].clone()]
+    let seen: Set<str> = Set.new()
+    let i: u64 = 3
+    while i < end {
+        let flag = args[i]
+        if seen.contains(flag) { return .None }
+        seen.insert(flag.clone())
+        arguments.push(flag.clone())
+        i += 1
+        if security_file_flag(flag) {
+            if i == end || !security_path(args[i]) { return .None }
+            arguments.push(args[i].clone())
+            i += 1
+        } else if action != "protect" || (flag != "--allow-copy" && flag != "--allow-print" && flag != "--clean-metadata") {
+            return .None
+        }
+    }
+    if !security_flags_valid(action, seen) { return .None }
+    if action == "open" && !destination.is_empty() { arguments.push("--export") }
+    .Some(SecurityJob { destination, arguments })
+}
+
+priv fn security_python(flavor: std.path.PathFlavor, path: str) -> bool {
+    if flavor is .Windows { return std.path.is_fully_qualified_win(path) }
+    std.path.is_abs_in(flavor, path)
+}
+
+priv fn security_reason(code: u8) -> str {
+    match code {
+        3 => "invalid_input",
+        10 => "invalid_password",
+        11 => "signature_would_be_invalidated",
+        12 => "owner_password_required",
+        13 => "invalid_certificate",
+        14 => "invalid_arguments",
+        16 => "invalid_form",
+        17 => "invalid_password_file",
+        18 => "duplicate_owner_password",
+        19 => "provider_timeout",
+        20 => "encrypted_input",
+        _ => "provider_unavailable",
+    }
+}
+
+priv fn security_failure(code: u8, json: bool) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if code == 130 {
+        return settings_error(json, error_json("output_error", "cancelled", ""), "Cancelled", 130)
+    }
+    let reason = security_reason(code)
+    let text = match code {
+        11 => "This change would invalidate an existing signature. No copy saved.",
+        12 => "Saving an unencrypted copy requires the owner password.",
+        14 => "Invalid security arguments. See bloodypdf --help for usage.",
+        15 => "Security provider unavailable. Set BLOODYPDF_PYTHON to its absolute Python executable path.",
+        16 => "The PDF form structure is invalid. Repair the form in a PDF editor and try again. No copy saved.",
+        17 => "Cannot use a password file. Use a readable, nonempty UTF-8 file with one line and no byte order mark. PDF passwords are limited to 127 bytes.",
+        18 => "The owner password must differ from the reader password.",
+        19 => "The security provider did not finish within 60 seconds. No copy saved. Try again or use a smaller PDF.",
+        20 => "This PDF is encrypted. Use security open with the owner password and --out to save an unencrypted copy, then try again with that copy. No copy saved.",
+        _ => reason.clone(),
+    }
+    settings_error(json, error_json("invalid_input", reason, ""), text, 3)
+}
+
+priv fn security_opened(bytes: [u8], json: bool) -> u8 needs { std.sys.Stdio, output.Publication } {
+    if bytes.len() > 10 { return security_failure(15, json) }
+    let digits = std.text.from_utf8_slice(bytes) ?? return security_failure(15, json)
+    let count = parse_bounded(digits, 4294967295) ?? return security_failure(15, json)
+    if json { return send_line("{\"outcome\":\"opened\",\"page_count\":$count}", false, 0) }
+    send_line("Opened protected PDF ($count pages)", false, 0)
+}
+
+priv fn security_command(args: [str], json: bool) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, output.Publication, output.CancelGate } {
+    if unsafe_settings_usage(args, true) || unsafe_settings_usage(args, false) { return 4 }
+    let .Some(job) = parse_security(args, json) else { return security_failure(14, json) }
+    let python = std.sys.Env.var_non_empty("BLOODYPDF_PYTHON") ?? return security_failure(15, json)
+    if !security_python(std.path.host_flavor(), python) { return security_failure(15, json) }
+    let cmd = std.sys.command(python)
+    cmd.args = ["-I", "-B", "-m", "bloodypdf_protection"]
+    for i in 0..job.arguments.len() { cmd.args.push(job.arguments[i].clone()) }
+    cmd.timeout_ns = 60000000000
+    if output.CancelGate.cancelled() { return security_failure(130, json) }
+    let result = std.sys.run_bytes(cmd, 268435456) catch {
+        std.sys.IoError { kind, .. } => {
+            if output.CancelGate.cancelled() { return security_failure(130, json) }
+            if kind is .TimedOut { return security_failure(19, json) }
+            return security_failure(15, json)
+        }
+    }
+    if output.CancelGate.cancelled() { return security_failure(130, json) }
+    if result.timed_out { return security_failure(19, json) }
+    if result.truncated { return security_failure(15, json) }
+    let .Code(code) = result.status else { return security_failure(15, json) }
+    if code != 0 { return security_failure(code, json) }
+    let bytes = result.stdout.view_of()
+    if job.destination.is_empty() { return security_opened(bytes, json) }
+    if bytes.len() < 8 || bytes[0..5] != std.bytes.of_str("%PDF-").view_of() { return security_failure(15, json) }
+    save_form(args, bytes, job.destination, json)
+}
+
+priv fn security_help() -> str {
+    let lines: Vec<str> = [
+        "  security protect INPUT --password-file FILE --owner-password-file FILE [--allow-print] [--allow-copy] [--clean-metadata] --out NEW [--json]",
+        "  security open INPUT --password-file FILE [--out NEW] [--json]",
+        "    Authenticates and reports page count. With --out, the owner password saves an unencrypted copy.",
+        "  security clean INPUT --out NEW [--json] removes document Info and catalog XMP only.",
+        "  security sign INPUT --p12 FILE --password-file FILE --out NEW [--json]",
+        "    Use separate UTF-8 password files. PDF permission flags depend on viewer support.",
+        "    Set BLOODYPDF_PYTHON to the absolute Python executable path for the local security provider.",
+    ]
+    std.text.join(lines, "\n")
+}

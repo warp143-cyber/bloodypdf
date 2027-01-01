@@ -243,6 +243,31 @@ class PhotoCase(SubmissionCase):
 
 
 class OptionalPhotoTests(PhotoCase):
+    @unittest.skipUnless(os.name == "posix", "requires a process file size limit")
+    def test_consumer_write_failure_allows_retry(self):
+        # Apply the limit only to the child. Ignore SIGXFSZ to exercise its write error path.
+        limit = (
+            "import os, resource, signal, sys\n"
+            "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))\n"
+            "os.execv(sys.argv[1], sys.argv[1:])"
+        )
+        output = "retry.pdf"
+        source = "photo A.jpg"
+        failed = subprocess.run(
+            [sys.executable, "-IB", "-c", limit, str(self.consumer), output, source],
+            cwd=self.work, capture_output=True, timeout=TIMEOUT_SECONDS,
+        )
+        self.assertEqual(failed.returncode, 4, failed.stderr)
+        self.assertEqual(failed.stdout, b"")
+        self.assertEqual(self.files(), set(self.protected))
+        size = self.run_consumer(output, source)
+        saved = (self.work / output).read_bytes()
+        self.assertEqual(int(size), len(saved))
+        self.assertGreater(len(saved), 64)
+        self.run_consumer(output, source, code=4)
+        self.assertEqual((self.work / output).read_bytes(), saved)
+
     def test_a44_a106_webp_is_identical_across_callers(self):
         self.check_example("photo A.jpg")
 

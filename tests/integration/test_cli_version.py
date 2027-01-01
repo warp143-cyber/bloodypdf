@@ -23,7 +23,7 @@ class VersionTests(unittest.TestCase):
     def test_version_prints_one_line(self):
         result = self.run_cli("--version")
         self.assertEqual((0, ""), (result.returncode, result.stderr))
-        self.assertEqual(result.stdout, "bloodypdf 0.3.1\n")
+        self.assertEqual(result.stdout, "bloodypdf 0.4.0\n")
 
     def test_version_matches_every_package(self):
         shown = self.run_cli("--version").stdout.strip()

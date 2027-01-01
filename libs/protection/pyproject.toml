@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodypdf-protection"
+version = "0.1.0"
+description = "Offline PDF protection and signing provider for the BloodyPDF CLI"
+requires-python = ">=3.11"
+dependencies = ["pikepdf==10.20.1", "pyHanko==0.38.2", "cryptography>=48.0.0"]

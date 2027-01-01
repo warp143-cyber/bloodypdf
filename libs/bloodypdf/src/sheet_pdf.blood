@@ -162,8 +162,10 @@ priv fn write_sheet_objects(
     images: str,
     content: str,
 ) {
-    let page_w = pdf_number(media.width)
-    let page_h = pdf_number(media.height)
+    // MuPDF substitutes a 1 by 1 page if either side is shorter than one
+    // point. Pad the box alone so the photo keeps its size and aspect ratio.
+    let page_w = pdf_number(greater_of(1.0, media.width))
+    let page_h = pdf_number(greater_of(1.0, media.height))
     out.push_str("%PDF-1.4\n%")
     // Four high bytes mark the file as binary for transfer tools.
     out.push_bytes([226, 226, 226, 226])

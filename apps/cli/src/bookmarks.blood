@@ -57,12 +57,15 @@ priv fn save_book(dir: str, ids: [std.sys.FileId], book: bloodypdf.BookParts, js
         return save_failed(json, reason, dir)
     }
     if !json {
-        for i in 0..book.warnings.len() { std.sys.Stdio.eprintln(printable(book.warnings[i])) }
+        for i in 0..book.warnings.len() {
+            let status = send_line(printable(book.warnings[i]), true, 0)
+            if status != 0 { return status }
+        }
     }
     reply(json, book_json(dir, book.ranges, book.warnings), book_text(dir, book.ranges), 0)
 }
 
-priv fn save_failed(json: bool, reason: str, dir: str) -> u8 needs { std.sys.Stdio } {
+priv fn save_failed(json: bool, reason: str, dir: str) -> u8 needs { std.sys.Stdio, output.Publication } {
     let status = save_status(reason)
     let message = if status == 130 { "Cancelled" } else { "$reason $dir" }
     reply(json, error_json("output_error", reason, dir), message, status)

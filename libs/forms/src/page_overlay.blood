@@ -1,0 +1,858 @@
+namespace forms
+
+/// Most content streams accepted on one page.
+priv const PAGE_OVERLAY_STREAMS: u64 = 16384
+
+/// Decoded page content that is read in one document to place its overlays.
+priv const PAGE_OVERLAY_CONTENT: u64 = 1073741824
+
+/// Operators without a partner in the content of one page.
+@derive(Copy)
+priv struct OverlayBalance {
+    /// Count of `q` without a later `Q`.
+    priv open: u64,
+    /// Count of `Q` without an earlier `q`.
+    priv stray: u64,
+    /// Marked content may span streams. An open hidden layer hides the overlay too.
+    priv marked: u64,
+    priv ends: u64,
+    /// Arrays may span streams. These count `[` without `]`, and `]` without `[`.
+    priv arrays: u64,
+    priv closes: u64,
+    /// Whether only strings and numbers precede the first unmatched `]`, or the end without one.
+    priv lead: bool,
+    /// Whether the content ends inside a comment, which could hide the start of the next stream.
+    priv comment: bool,
+}
+
+/// Most unmatched operators of each kind accepted on one page.
+priv const PAGE_OVERLAY_UNMATCHED: u64 = 1048576
+
+/// Each content stream is read once.
+priv struct OverlayBalances {
+    priv known: Map<u32, OverlayBalance>,
+    priv remaining: u64,
+}
+
+priv fn start_overlay_balances() -> OverlayBalances {
+    return OverlayBalances { known: Map.new(), remaining: PAGE_OVERLAY_CONTENT }
+}
+
+/// Paints `overlay` above the existing content of one page.
+/// The original streams stay unchanged and keep their references.
+/// They run between `q` and `Q`, with one more for each unmatched operator, so their
+/// clipping and transforms do not reach the overlay.
+/// `annotations` holds a complete `/Annots` entry, or no bytes to remove the entry.
+/// Without `annotations` the page keeps its own entry.
+/// An overlay without drawing leaves the contents and resources unchanged.
+/// After a failure `edits` may hold unused objects and must be discarded.
+priv fn overlay_page(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.PageInfo,
+    overlay: PageOverlay,
+    annotations: Option<Vec<u8>>,
+    mut balances: OverlayBalances,
+    mut edits: revisions.Edits,
+) fails { pdf.Error } {
+    if page.gen != 0 {
+        fail .Unsupported { what: "pages with a nonzero generation" }
+    }
+    let draws = !overlay.drawing.is_empty()
+    if !draws && annotations.is_none() {
+        return
+    }
+    let dict = pdf.get_obj(data, mut doc, page.obj_num)?
+    tree_check_keys(data, doc, dict)?
+
+    let omitted: Vec<str> = []
+    let extra = std.bytes.Bytes.new()
+    if draws {
+        let contents = page_overlay_contents(data, mut doc, dict, overlay.drawing.view_of(), mut balances, mut edits)?
+        omitted.push("Resources")
+        omitted.push("Contents")
+        extra.push_str("/Resources ")
+        extra.push_bytes(overlay.resources.view_of())
+        extra.push_str(" /Contents [$contents]")
+    }
+    if annotations is .Some(entry) {
+        omitted.push("Annots")
+        extra.push_bytes(entry.view_of())
+    }
+    let body = patched_dict(data, doc, dict, omitted.view_of(), extra.view_of())?
+    revisions.replace_object(mut edits, page.obj_num, move body)?
+}
+
+/// Adds the new streams and returns all references for the content array.
+priv fn page_overlay_contents(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.ObjId,
+    drawing: [u8],
+    mut balances: OverlayBalances,
+    mut edits: revisions.Edits,
+) -> str fails { pdf.Error } {
+    let existing = page_overlay_existing(data, mut doc, page)?
+    if existing.is_empty() {
+        let only = revisions.new_object(mut edits, page_overlay_stream("", drawing))?
+        return "$only 0 R"
+    }
+    let refs = std.text.join(existing, " ")
+    let balance = page_overlay_balance(data, mut doc, page, mut balances)?
+    if balance.marked > 0 {
+        fail .InvalidPageTree { msg: "unfinished marked content in page" }
+    }
+    if balance.open > PAGE_OVERLAY_UNMATCHED || balance.stray > PAGE_OVERLAY_UNMATCHED {
+        fail .LimitExceeded { what: "unmatched graphics state operators" }
+    }
+    let saves = "${"q ".repeat(balance.stray)}q\n"
+    // A saved graphics state excludes the current path. End any unfinished
+    // path before restoring, so a pending W or W* cannot clip the overlay.
+    let restores = "\nn ${"Q ".repeat(balance.open)}Q\n"
+    let before = revisions.new_object(mut edits, page_overlay_stream(saves, []))?
+    // The leading newline ends an operator or comment at the end of the old content.
+    let after = revisions.new_object(mut edits, page_overlay_stream(restores, drawing))?
+    return "$before 0 R $refs $after 0 R"
+}
+
+/// Counts the unmatched operators in the content streams of one page.
+priv fn page_overlay_balance(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.ObjId,
+    mut balances: OverlayBalances,
+) -> OverlayBalance fails { pdf.Error } {
+    let total = OverlayBalance {
+        open: 0, stray: 0, marked: 0, ends: 0, arrays: 0, closes: 0, lead: true, comment: false,
+    }
+    let .Some(raw) = tree_raw(data, doc, page, "Contents") else { return total }
+    let contents = pdf.resolve_obj(data, mut doc, raw)?
+    let items: Vec<pdf.ObjId> = [raw]
+    if pdf.arena_get(doc.arena, contents) is .Array { start, len } {
+        items = []
+        for i in 0..len.to_u64() { items.push(doc.arena.items()[start.to_u64() + i]) }
+    }
+    for i in 0..items.len() {
+        let .Ref { num, .. } = pdf.arena_get(doc.arena, items[i]) else { continue }
+        // A guessed balance can hide the new drawing. Refuse if any stream is unreadable.
+        let next = match (balances.known.lookup(num)) {
+            .Some(cached) => cached,
+            .None => {
+                let id = pdf.resolve_obj(data, mut doc, items[i])?
+                let found = stream_balance(data, doc, id, mut balances.remaining)?
+                balances.known.insert(num, found)
+                found
+            }
+        }
+        // Readers disagree about operators inside an array, so their effect is unknown.
+        if total.arrays > 0 && (total.comment || !next.lead) {
+            fail .InvalidPageTree { msg: "unfinished array across page content streams" }
+        }
+        total = join_balances(total, next)
+    }
+    if total.arrays > 0 {
+        fail .InvalidPageTree { msg: "unfinished array in page content" }
+    }
+    return total
+}
+
+/// Combines the counts of two consecutive pieces of content.
+priv fn join_balances(first: OverlayBalance, second: OverlayBalance) -> OverlayBalance {
+    let paired = std.num.min<u64>(first.open, second.stray)
+    let closed = std.num.min<u64>(first.marked, second.ends)
+    let arrays = std.num.min<u64>(first.arrays, second.closes)
+    return OverlayBalance {
+        arrays: first.arrays - arrays + second.arrays,
+        closes: first.closes + second.closes - arrays,
+        lead: first.lead && (first.closes > 0 || second.lead),
+        comment: second.comment,
+        open: first.open - paired + second.open,
+        stray: first.stray + second.stray - paired,
+        marked: first.marked - closed + second.marked,
+        ends: first.ends + second.ends - closed,
+    }
+}
+
+/// PDF numeric operands allow one leading sign and at most one decimal point.
+priv fn overlay_is_number(word: [u8]) -> bool {
+    let digit = false
+    let point = false
+    for i in 0..word.len() {
+        let byte = word[i]
+        if byte >= '0' && byte <= '9' { digit = true }
+        else if byte == '.' && !point { point = true }
+        else if i != 0 || (byte != '+' && byte != '-') { return false }
+    }
+    return digit
+}
+
+/// Tells whether the blank rest of the content ends inside a comment.
+priv fn overlay_ends_in_comment(content: [u8], from: u64) -> bool {
+    let comment = false
+    for i in from..content.len() {
+        if comment { comment = content[i] != 10 && content[i] != 13 }
+        else { comment = content[i] == '%' }
+    }
+    return comment
+}
+
+/// Returns the position after the end marker of ASCIIHex or ASCII85 image data.
+/// The data must be valid and decode to exactly `expected` bytes. They are only
+/// counted, because runs of `z` can decode to more bytes than the content holds.
+priv fn overlay_ascii_image_end(content: [u8], start: u64, hex: bool, expected: u64) -> Option<u64> {
+    let digits: u64 = 0
+    let value: u64 = 0
+    let bytes: u64 = 0
+    let i = start
+    while i < content.len() {
+        let c = content[i]
+        i += 1
+        if text_marks_is_space(c) { continue }
+        if hex {
+            if c == '>' {
+                // A missing last digit counts as zero.
+                if (digits + 1) / 2 != expected { return .None }
+                return .Some(i)
+            }
+            if text_marks_hex_digit(c).is_none() { return .None }
+            digits += 1
+            continue
+        }
+        if c == '~' {
+            if i >= content.len() || content[i] != '>' || digits == 1 { return .None }
+            if digits > 0 {
+                bytes += digits - 1
+                while digits < 5 {
+                    value = value * 85 + 84
+                    digits += 1
+                }
+            }
+            if value > 4294967295 || bytes != expected { return .None }
+            return .Some(i + 1)
+        }
+        if c == 'z' && digits == 0 {
+            bytes += 4
+            continue
+        }
+        if c < '!' || c > 'u' { return .None }
+        value = value * 85 + (c - '!').to_u64()
+        digits += 1
+        if digits == 5 {
+            if value > 4294967295 { return .None }
+            bytes += 4
+            digits = 0
+            value = 0
+        }
+    }
+    return .None
+}
+
+/// For raw inline images use the row size. Pixel bytes can contain the word EI.
+/// A single ASCIIHex or ASCII85 filter has its own end marker, and the row size checks it.
+/// Refuse layouts whose end cannot be established from the image dictionary.
+priv fn overlay_image_end(content: [u8], start: u64) -> Option<u64> {
+    let width: u64 = 0
+    let height: u64 = 0
+    let bits: u64 = 0
+    let channels: u64 = 0
+    let mask = false
+    let decode_count: u64 = 0
+    let encoded = false
+    let hex = false
+    let i = start
+    while i < content.len() {
+        let .Some(key) = text_marks_token(content, i) else { return .None }
+        let name = content[key.start..key.end]
+        if text_marks_is_word(name, "ID") {
+            if mask { channels = 1; bits = 1 }
+            if width == 0 || height == 0 || channels == 0 || bits == 0 { return .None }
+            if decode_count != 0 && decode_count != channels * 2 { return .None }
+            let row = (width * channels * bits + 7) / 8
+            let at = key.end
+            if at >= content.len() || !text_marks_is_space(content[at]) { return .None }
+            at += 1
+            if content[at - 1] == 13 && at < content.len() && content[at] == 10 { at += 1 }
+            let end: u64 = 0
+            if encoded {
+                if height > PAGE_OVERLAY_CONTENT / row { return .None }
+                let .Some(after) = overlay_ascii_image_end(content, at, hex, row * height) else { return .None }
+                end = after
+                while end < content.len() && text_marks_is_space(content[end]) { end += 1 }
+                // Readers that search for EI could find it in a comment.
+                if end < content.len() && content[end] == '%' { return .None }
+            } else {
+                if height > (content.len() - at) / row { return .None }
+                end = at + row * height
+                if end >= content.len() || !text_marks_is_space(content[end]) { return .None }
+            }
+            let .Some(stop) = text_marks_token(content, end) else { return .None }
+            if !text_marks_is_word(content[stop.start..stop.end], "EI") { return .None }
+            return .Some(stop.end)
+        }
+        if key.kind != '/' { return .None }
+        let .Some(value) = text_marks_token(content, key.end) else { return .None }
+        let raw = content[value.start..value.end]
+        i = value.end
+        if text_marks_is_word(name, "/CS") || text_marks_is_word(name, "/ColorSpace") {
+            if text_marks_is_word(raw, "/G") || text_marks_is_word(raw, "/DeviceGray") { channels = 1 }
+            else if text_marks_is_word(raw, "/RGB") || text_marks_is_word(raw, "/DeviceRGB") { channels = 3 }
+            else if text_marks_is_word(raw, "/CMYK") || text_marks_is_word(raw, "/DeviceCMYK") { channels = 4 }
+            else { return .None }
+        } else if text_marks_is_word(name, "/IM") || text_marks_is_word(name, "/ImageMask") {
+            mask = text_marks_is_word(raw, "true")
+        } else if text_marks_is_word(name, "/D") || text_marks_is_word(name, "/Decode") {
+            if decode_count != 0 || value.kind != '[' { return .None }
+            loop {
+                let .Some(item) = text_marks_token(content, i) else { return .None }
+                i = item.end
+                if item.kind == ']' { break }
+                if decode_count >= 8 || item.kind != TEXT_MARKS_WORD { return .None }
+                if !overlay_is_number(content[item.start..item.end]) { return .None }
+                decode_count += 1
+            }
+            if decode_count == 0 { return .None }
+        } else if text_marks_is_word(name, "/F") || text_marks_is_word(name, "/Filter") {
+            if encoded { return .None }
+            let filter = value
+            if value.kind == '[' {
+                let .Some(only) = text_marks_token(content, value.end) else { return .None }
+                let .Some(close) = text_marks_token(content, only.end) else { return .None }
+                if close.kind != ']' { return .None }
+                filter = only
+                i = close.end
+            }
+            let coding = content[filter.start..filter.end]
+            hex = text_marks_is_word(coding, "/AHx") || text_marks_is_word(coding, "/ASCIIHexDecode")
+            if !hex && !text_marks_is_word(coding, "/A85") && !text_marks_is_word(coding, "/ASCII85Decode") {
+                return .None
+            }
+            encoded = true
+        } else if text_marks_is_word(name, "/I") || text_marks_is_word(name, "/Interpolate") {
+            continue
+        } else {
+            let parsed: Option<u64> = try std.num.parse_u64_bytes(raw)
+            let .Some(n) = parsed else { return .None }
+            if n == 0 || n > PAGE_OVERLAY_CONTENT { return .None }
+            if text_marks_is_word(name, "/W") || text_marks_is_word(name, "/Width") { width = n }
+            else if text_marks_is_word(name, "/H") || text_marks_is_word(name, "/Height") { height = n }
+            else if text_marks_is_word(name, "/BPC") || text_marks_is_word(name, "/BitsPerComponent") {
+                if n != 1 && n != 2 && n != 4 && n != 8 && n != 16 { return .None }
+                bits = n
+            } else { return .None }
+        }
+    }
+    return .None
+}
+
+/// Decodes one content stream and counts its unmatched operators.
+priv fn stream_balance(data: [u8], doc: pdf.Doc, id: pdf.ObjId, mut remaining: u64) -> OverlayBalance fails { pdf.Error } {
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "a page content item is not a stream" }
+    }
+    let stored = data[data_start..data_start + data_len]
+    let content = overlay_decode(data, doc, dict, stored, remaining)?
+    remaining -= std.num.min<u64>(remaining, content.len())
+    return content_balance(content.view_of())?
+}
+
+/// Counts the operators and array delimiters that have no partner.
+/// An array left open may hold only strings and numbers. The caller must find its end.
+priv fn content_balance(content: [u8]) -> OverlayBalance fails { pdf.Error } {
+    let open: u64 = 0
+    let stray: u64 = 0
+    let marked: u64 = 0
+    let ends: u64 = 0
+    let arrays: u64 = 0
+    let dicts: u64 = 0
+    let closes: u64 = 0
+    let lead = true
+    // Whether the open array is not nested and holds only strings and numbers.
+    let plain = false
+    let comment = false
+    let i: u64 = 0
+    while i < content.len() {
+        let .Some(token) = text_marks_token(content, i) else {
+            // An unfinished string can consume the appended drawing.
+            i = text_marks_skip(content, i)
+            if content[i] == '(' || content[i] == '<' {
+                fail .InvalidPageTree { msg: "unfinished string in page content" }
+            }
+            i += 1
+            if closes == 0 { lead = false }
+            plain = false
+            continue
+        }
+        if token.kind == TEXT_MARKS_END { comment = overlay_ends_in_comment(content, i) }
+        i = token.end
+        let operand = token.kind == '(' || token.kind == TEXT_MARKS_END
+            || (token.kind == TEXT_MARKS_WORD && overlay_is_number(content[token.start..token.end]))
+        if token.kind == ']' && arrays == 0 {
+            closes += 1
+        } else if !operand {
+            if closes == 0 { lead = false }
+            plain = token.kind == '[' && arrays == 0
+        }
+        if token.kind == '[' { arrays += 1 }
+        if token.kind == ']' && arrays > 0 { arrays -= 1 }
+        if token.kind == '<' { dicts += 1 }
+        if token.kind == '>' && dicts > 0 { dicts -= 1 }
+        if token.kind != TEXT_MARKS_WORD || token.end - token.start > 3 { continue }
+        let word = content[token.start..token.end]
+        if text_marks_is_word(word, "q") {
+            open += 1
+        } else if text_marks_is_word(word, "Q") {
+            if open > 0 { open -= 1 } else { stray += 1 }
+        } else if text_marks_is_word(word, "BI") {
+            let .Some(end) = overlay_image_end(content, i) else {
+                fail .InvalidPageTree { msg: "unfinished inline image or unsupported image layout" }
+            }
+            i = end
+        } else if text_marks_is_word(word, "BDC") || text_marks_is_word(word, "BMC") {
+            marked += 1
+        } else if text_marks_is_word(word, "EMC") {
+            if marked > 0 { marked -= 1 } else { ends += 1 }
+        }
+    }
+    if (arrays > 0 && !plain) || dicts > 0 {
+        fail .InvalidPageTree { msg: "unfinished array or dictionary in page content" }
+    }
+    return OverlayBalance { open, stray, marked, ends, arrays, closes, lead, comment }
+}
+
+/// Lists the references of the current content streams in painting order.
+priv fn page_overlay_existing(data: [u8], mut doc: pdf.Doc, page: pdf.ObjId) -> Vec<str> fails { pdf.Error } {
+    let refs: Vec<str> = []
+    let initial = pdf.arena_mark(doc.arena)
+    let .Some(raw) = tree_raw(data, doc, page, "Contents") else { return refs }
+    let contents = pdf.resolve_obj(data, mut doc, raw)?
+    match (pdf.arena_get(doc.arena, contents)) {
+        .Null => {}
+        .Stream { .. } => { refs.push(page_overlay_reference(doc, raw)?) }
+        .Array { start, len } => {
+            if len.to_u64() > PAGE_OVERLAY_STREAMS {
+                fail .LimitExceeded { what: "page content streams" }
+            }
+            for i in 0..len.to_u64() {
+                let item = doc.arena.items()[start.to_u64() + i]
+                let reference = page_overlay_reference(doc, item)?
+                let stream = pdf.resolve_obj(data, mut doc, item)?
+                check_form_arena(doc, initial)?
+                if !page_overlay_is_stream(doc, stream) {
+                    fail .InvalidPageTree { msg: "a page content item is not a stream" }
+                }
+                refs.push(move reference)
+            }
+        }
+        _ => { fail .InvalidPageTree { msg: "invalid page contents" } }
+    }
+    return refs
+}
+
+/// Original streams are not replaced, so any generation is kept as written.
+priv fn page_overlay_reference(doc: pdf.Doc, id: pdf.ObjId) -> str fails { pdf.Error } {
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "a page content item is not a reference" }
+    }
+    return "$num $gen R"
+}
+
+priv fn page_overlay_is_stream(doc: pdf.Doc, id: pdf.ObjId) -> bool {
+    return match (pdf.arena_get(doc.arena, id)) {
+        .Stream { .. } => true,
+        _ => false,
+    }
+}
+
+/// Builds an uncompressed stream. The line break before `endstream` is not counted.
+priv fn page_overlay_stream(prefix: str, content: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let length = prefix.len() + content.len()
+    out.push_str("<< /Length $length >>\nstream\n")
+    out.push_str(prefix)
+    out.push_bytes(content)
+    out.push_str("\nendstream")
+    return out.into_vec()
+}
+
+/// Builds a one page PDF. Object 3 is the page, objects 4 and 5 are streams,
+/// object 6 is an array of both and object 7 is a dictionary.
+priv fn page_overlay_sample(entries: str) -> Vec<u8> {
+    return page_overlay_sample_of(
+        entries,
+        "<< /Length 15 >>\nstream\n2 0 0 2 0 0 cm\n\nendstream",
+        "<< /Length 10 >>\nstream\n0 0 5 5 re\nendstream",
+    )
+}
+
+priv fn page_overlay_sample_of(entries: str, first: str, second: str) -> Vec<u8> {
+    let bodies: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 90 /Resources << >> $entries >>",
+        first.clone(),
+        second.clone(),
+        "[4 0 R 5 0 R]",
+        "<< /Subtype /Link /Rect [0 0 1 1] >>",
+    ]
+    let out = std.bytes.Bytes.new()
+    let records = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..bodies.len() {
+        records.push_str(revisions.revision_record(out.len()))
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_str(bodies[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 8\n0000000000 65535 f \n")
+    out.push_bytes(records.view_of())
+    out.push_str("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    return out.into_vec()
+}
+
+priv fn page_overlay_test_value(drawing: str) -> PageOverlay {
+    return PageOverlay {
+        resources: std.bytes.of_str("<< /XObject << /BPForm1 5 0 R >> >>"),
+        drawing: std.bytes.of_str(drawing),
+    }
+}
+
+/// Overlays the only page of a sample and returns the pending changes.
+priv fn page_overlay_edits(entries: str, drawing: str, annotations: Option<Vec<u8>>) -> revisions.Edits fails { pdf.Error } {
+    let data = page_overlay_sample(entries)
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let edits = revisions.start_edits(data.view_of(), doc)?
+    let balances = start_overlay_balances()
+    overlay_page(data.view_of(), mut doc, pages[0], page_overlay_test_value(drawing), annotations, mut balances, mut edits)?
+    return edits
+}
+
+/// Compares the newest change, which is the page, with the entries after `/Rotate`.
+priv fn page_overlay_page_is(edits: revisions.Edits, entries: str) -> bool {
+    let last = revisions.pending(edits).len() - 1
+    let expected = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 90 $entries >>"
+    return revisions.pending(edits)[last].number == 3 && revisions.pending(edits)[last].body == std.bytes.of_str(expected)
+}
+
+priv fn page_overlay_outcome(entries: str) -> str {
+    return match (try page_overlay_edits(entries, "/BPForm1 Do\n", .None)) {
+        .Ok(_) => "ok",
+        .Err(error) => match (error) {
+            .InvalidPageTree { .. } => "malformed",
+            _ => "other",
+        },
+    }
+}
+
+priv fn content_balance_is(content: str, open: u64, stray: u64) -> bool {
+    let .Ok(balance) = try content_balance(std.bytes.of_str(content).view_of()) else { return false }
+    return balance.open == open && balance.stray == stray
+}
+
+test "page content balance counts only unmatched operators" {
+    assert(content_balance_is("", 0, 0))
+    assert(content_balance_is("q 1 0 0 1 0 0 cm q Q Q", 0, 0))
+    assert(content_balance_is("2 0 0 2 0 0 cm q q", 2, 0))
+    assert(content_balance_is("Q Q q Q Q q", 1, 3))
+    assert(content_balance_is("(q Q \\) q) Tj /q gs % Q\n[(Q)] TJ <</q 1>> BDC", 0, 0))
+    assert(content_balance_is("BI /W 5 /H 1 /CS /G /BPC 8 ID q Q Q EI Q", 0, 1))
+    assert(content_balance_is("q (q) Tj  % Q  ", 1, 0))
+    assert(content_balance_is("BI /W 8 /H 1 /BPC 8 /CS /G ID a EI (xx EI/Span BMC EMC q", 1, 0))
+    assert(content_balance_is("> ) q", 1, 0))
+    assert(content_balance_is("q ( q q ) Tj Q   ", 0, 0))
+}
+
+test "page content balance skips self-delimiting inline images" {
+    let gray = "BI /W 3 /H 1 /BPC 8 /CS /G"
+    assert(content_balance_is("$gray /F /AHx ID 71 20\n51> EI q", 1, 0))
+    assert(content_balance_is("$gray /Filter [/ASCIIHexDecode] ID 71205>EI Q", 0, 1))
+    assert(content_balance_is("$gray /F /A85 ID E?J*~> EI q", 1, 0))
+    assert(content_balance_is("$gray /F [/A85] ID E?J*~>EI Q", 0, 1))
+    // The first EI is image data.
+    assert(content_balance_is("$gray /F /A85 ID  EI !!~> EI q", 1, 0))
+    assert(content_balance_is("BI /W 4 /H 2 /BPC 8 /CS /G /Filter /ASCII85Decode ID z!!!!!~>\nEI q", 1, 0))
+    assert(content_balance_is("BI /W 9 /H 1 /IM true /F /AHx ID FF80> EI q", 1, 0))
+}
+
+test "page content balance refuses uncertain encoded inline images" {
+    let cases: Vec<str> = [
+        "/F /AHx ID 7120> EI",
+        "/F /AHx ID 71205100> EI",
+        "/F /AHx ID 712051 EI",
+        "/F /AHx ID 71205x> EI",
+        "/F /AHx ID 712051> q EI",
+        "/F /AHx ID 712051> % EI\nEI",
+        "/F /AHx ID 712051>",
+        "/F /A85 ID E?J~> EI",
+        "/F /A85 ID E?J*!~> EI",
+        "/F /A85 ID E?J* EI",
+        "/F /A85 ID E?J*~ > EI",
+        "/F /A85 ID <~E?J*~> EI",
+        "/F /A85 ID uuuu~> EI",
+        "/F /A85 ID !z~> EI",
+        "/F /A85 ID E?J*~> EIq",
+        "/F [/A85 /Fl] ID E?J*~> EI",
+        "/F [] ID qqq EI",
+        "/F /Fl ID qqq EI",
+        "/F /AHx /F /A85 ID E?J*~> EI",
+        "/F /A85 /DP << >> ID E?J*~> EI",
+        "/H 1073741824 /W 1073741824 /F /AHx ID 712051> EI",
+    ]
+    for i in 0..cases.len() {
+        let content = "BI /W 3 /H 1 /BPC 8 /CS /G ${cases[i]}"
+        let result = try content_balance(std.bytes.of_str(content).view_of())
+        assert(result is .Err(.InvalidPageTree { .. }))
+    }
+}
+
+test "page overlay accepts only certain arrays across streams" {
+    let cases: Vec<(str, str, bool)> = [
+        ("BT [(a) -20", "<62> 1.5 (c)] TJ ET", true),
+        ("BT [", "] TJ ET", true),
+        ("BT [(a) % note\n", "(b)] TJ ET", true),
+        ("[3 2", "] 0 d [(a)] TJ q", true),
+        ("[(a)", "(b)", false),
+        ("[(a)", "", false),
+        ("[(a)", "] TJ [(b)", false),
+        ("[(a)", "q ] TJ", false),
+        ("[(a) q", "] TJ", false),
+        ("[(a)", "/X ] TJ", false),
+        ("[(a)", ") ] TJ", false),
+        ("[[(a)", "]] TJ", false),
+        ("[(a)", "[(b)]] TJ", false),
+        ("[(a) % note", "(b)] TJ", false),
+        ("[(a", ")] TJ", false),
+        ("/Span << /X [1", "] >> BDC EMC", false),
+    ]
+    for i in 0..cases.len() {
+        let (first, second, accepted) = cases[i]
+        let data = page_overlay_sample_of(
+            "/Contents [4 0 R 5 0 R]",
+            "<< /Length ${first.len()} >>\nstream\n$first\nendstream",
+            "<< /Length ${second.len()} >>\nstream\n$second\nendstream",
+        )
+        let doc = pdf.parse_doc(data.view_of())?
+        let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+        let page = pdf.get_obj(data.view_of(), mut doc, pages[0].obj_num)?
+        let balances = start_overlay_balances()
+        let saved = match (try page_overlay_balance(data.view_of(), mut doc, page, mut balances)) {
+            .Ok(_) => true,
+            .Err(error) => {
+                assert(error is .InvalidPageTree { .. })
+                false
+            }
+        }
+        assert(saved == accepted)
+    }
+}
+
+test "page content balance joins consecutive streams" {
+    let samples: Vec<str> = ["q Q", "q q", "Q", "Q Q Q q"]
+    for a in samples {
+        for b in samples {
+            let whole = content_balance(std.bytes.of_str("$a $b").view_of())?
+            let first = content_balance(std.bytes.of_str(a).view_of())?
+            let joined = join_balances(first, content_balance(std.bytes.of_str(b).view_of())?)
+            assert(whole.open == joined.open && whole.stray == joined.stray)
+        }
+    }
+}
+
+test "page overlay refuses unreadable content without changing the page" {
+    let cases: Vec<(str, str, str)> = [
+        ("", "[3 2", "malformed"),
+        ("", "/Span << /X 1", "malformed"),
+        ("", "/OC /Layer BDC /Span BMC EMC", "malformed"),
+        ("", "q (unclosed", "malformed"),
+        ("", "q <4142", "malformed"),
+        ("", "BI /W 1", "malformed"),
+        ("", "BI /W 1 ID q q", "malformed"),
+        ("/Filter /X", "q q q q q q q q", "unsupported"),
+        ("/Filter /FlateDecode", "not compressed", "damaged"),
+    ]
+    for i in 0..cases.len() {
+        let (filter, content, expected) = cases[i]
+        let plain = "<< /Length 3 >>\nstream\nq Q\nendstream"
+        let stream = "<< $filter /Length ${content.len()} >>\nstream\n$content\nendstream"
+        let data = page_overlay_sample_of("/Contents [4 0 R 5 0 R]", plain, stream)
+        let doc = pdf.parse_doc(data.view_of())?
+        let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+        let edits = revisions.start_edits(data.view_of(), doc)?
+        let balances = start_overlay_balances()
+        let overlay = page_overlay_test_value("0 g\n")
+        let result = match (try overlay_page(data.view_of(), mut doc, pages[0], overlay, .None, mut balances, mut edits)) {
+            .Ok(_) => "saved",
+            .Err(error) => match (error) {
+                .InvalidPageTree { .. } => "malformed",
+                .Unsupported { .. } => "unsupported",
+                .BadDecompress { .. } => "damaged",
+                _ => "other",
+            },
+        }
+        assert(result == expected)
+        assert(revisions.pending(edits).is_empty())
+    }
+}
+
+test "page overlay refuses too many unmatched operators" {
+    // One short stream that the page lists again and again.
+    let cases: Vec<(u64, bool)> = [(1024, true), (1025, false)]
+    for i in 0..cases.len() {
+        let (pieces, accepted) = cases[i]
+        let content = "Q ".repeat(1024)
+        let stream = "<< /Length ${content.len()} >>\nstream\n${content}\nendstream"
+        let entries = "/Contents [${"4 0 R ".repeat(pieces)}]"
+        let data = page_overlay_sample_of(entries, stream, stream)
+        let doc = pdf.parse_doc(data.view_of())?
+        let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+        let page = pdf.get_obj(data.view_of(), mut doc, pages[0].obj_num)?
+        let edits = revisions.start_edits(data.view_of(), doc)?
+        let balances = start_overlay_balances()
+        let drawing = std.bytes.of_str("0 g")
+        let saved = match (try page_overlay_contents(data.view_of(), mut doc, page, drawing.view_of(), mut balances, mut edits)) {
+            .Ok(_) => true,
+            .Err(error) => {
+                assert(error is .LimitExceeded { .. })
+                false
+            }
+        }
+        assert(saved == accepted)
+    }
+}
+
+test "page overlay refuses exhausted budgets and only counts each stream once" {
+    let data = page_overlay_sample("/Contents [4 0 R 4 0 R 5 0 R]")
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let page = pdf.get_obj(data.view_of(), mut doc, pages[0].obj_num)?
+    for limit in [24u64, 25u64] {
+        let balances = start_overlay_balances()
+        balances.remaining = limit
+        let accepted = match (try page_overlay_balance(data.view_of(), mut doc, page, mut balances)) {
+            .Ok(_) => true,
+            .Err(error) => {
+                assert(error is .LimitExceeded { .. })
+                false
+            }
+        }
+        assert(accepted == (limit == 25))
+    }
+}
+
+test "page overlay adds one partner for each unmatched operator" {
+    let data = page_overlay_sample("/Contents 4 0 R")
+    for content in ["1 g q q 0 g   q", "Q 0 0 5 5 re W ", "Q Q q q q  0 g "] {
+        let changed = std.bytes.of_str(std.text.replace(std.bytes.to_str(data.view_of())?, "2 0 0 2 0 0 cm\n", content))
+        let doc = pdf.parse_doc(changed.view_of())?
+        let pages = pdf.collect_pages_strict(changed.view_of(), mut doc)?
+        let edits = revisions.start_edits(changed.view_of(), doc)?
+        let balances = start_overlay_balances()
+        overlay_page(changed.view_of(), mut doc, pages[0], page_overlay_test_value("0 g\n"), .None, mut balances, mut edits)?
+        let whole = std.bytes.Bytes.new()
+        whole.push_bytes(revisions.pending(edits)[0].body.view_of())
+        whole.push_str(" $content ")
+        whole.push_bytes(revisions.pending(edits)[1].body.view_of())
+        let balance = content_balance(whole.view_of())?
+        assert(balance.open == 0 && balance.stray == 0)
+    }
+}
+
+test "page overlay isolates a single content stream" {
+    let edits = page_overlay_edits("/Contents 4 0 R", "/BPForm1 Do\n", .None)?
+    assert(revisions.pending(edits).len() == 3)
+    assert(revisions.pending(edits)[0].number == 8)
+    assert(revisions.pending(edits)[0].body == std.bytes.of_str("<< /Length 2 >>\nstream\nq\n\nendstream"))
+    assert(revisions.pending(edits)[1].number == 9)
+    let after = "<< /Length 17 >>\nstream\n\nn Q\n/BPForm1 Do\n\nendstream"
+    assert(revisions.pending(edits)[1].body == std.bytes.of_str(after))
+    let page = "/Resources << /XObject << /BPForm1 5 0 R >> >> /Contents [8 0 R 4 0 R 9 0 R]"
+    assert(page_overlay_page_is(edits, page))
+}
+
+test "page overlay keeps the order of content arrays" {
+    let page = "/Resources << /XObject << /BPForm1 5 0 R >> >> /Contents [8 0 R 4 0 R 5 0 R 9 0 R]"
+    let direct = page_overlay_edits("/Contents [4 0 R 5 0 R]", "/BPForm1 Do\n", .None)?
+    assert(page_overlay_page_is(direct, page))
+    let indirect = page_overlay_edits("/Contents 6 0 R", "/BPForm1 Do\n", .None)?
+    assert(page_overlay_page_is(indirect, page))
+}
+
+test "page overlay needs no isolation without old content" {
+    let page = "/Resources << /XObject << /BPForm1 5 0 R >> >> /Contents [8 0 R]"
+    let samples: Vec<str> = ["", "/Contents null", "/Contents []"]
+    for i in 0..samples.len() {
+        let edits = page_overlay_edits(samples[i], "/BPForm1 Do\n", .None)?
+        assert(revisions.pending(edits).len() == 2)
+        let only = "<< /Length 12 >>\nstream\n/BPForm1 Do\n\nendstream"
+        assert(revisions.pending(edits)[0].body == std.bytes.of_str(only))
+        assert(page_overlay_page_is(edits, page))
+    }
+}
+
+test "page overlay keeps, replaces or removes annotations" {
+    let entries = "/Annots [7 0 R 7 0 R]"
+    let added = "/Resources << /XObject << /BPForm1 5 0 R >> >> /Contents [8 0 R]"
+    let kept = page_overlay_edits(entries, "/BPForm1 Do\n", .None)?
+    assert(page_overlay_page_is(kept, "/Annots [7 0 R 7 0 R] $added"))
+    let replacement = std.bytes.of_str(" /Annots [7 0 R]")
+    let replaced = page_overlay_edits(entries, "/BPForm1 Do\n", .Some(replacement))?
+    assert(page_overlay_page_is(replaced, "$added /Annots [7 0 R]"))
+    let nothing: Vec<u8> = []
+    let removed = page_overlay_edits(entries, "/BPForm1 Do\n", .Some(nothing))?
+    assert(page_overlay_page_is(removed, added))
+}
+
+test "page overlay without drawing changes only annotations" {
+    let nothing: Vec<u8> = []
+    let edits = page_overlay_edits("/Contents 4 0 R /Annots [7 0 R]", "", .Some(nothing))?
+    assert(revisions.pending(edits).len() == 1)
+    assert(page_overlay_page_is(edits, "/Resources << >> /Contents 4 0 R"))
+    let unchanged = page_overlay_edits("/Contents 4 0 R", "", .None)?
+    assert(revisions.pending(unchanged).is_empty())
+}
+
+test "page overlay stays readable after the update" {
+    let data = page_overlay_sample("/Contents 6 0 R")
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let edits = revisions.start_edits(data.view_of(), doc)?
+    let balances = start_overlay_balances()
+    let overlay = page_overlay_test_value("/BPForm1 Do\n")
+    overlay_page(data.view_of(), mut doc, pages[0], overlay, .None, mut balances, mut edits)?
+    let updated = revisions.finish_edits(data.view_of(), mut doc, edits)?
+
+    assert(updated.view_of()[0..data.len()] == data.view_of())
+    let reopened = pdf.parse_doc(updated.view_of())?
+    let current = pdf.collect_pages_strict(updated.view_of(), mut reopened)?
+    assert(current.len() == 1)
+    let page = pdf.get_obj(updated.view_of(), mut reopened, 3)?
+    let refs = page_overlay_existing(updated.view_of(), mut reopened, page)?
+    assert(std.text.join(refs, " ") == "8 0 R 4 0 R 5 0 R 9 0 R")
+}
+
+test "page overlay refuses malformed contents" {
+    assert(page_overlay_outcome("/Contents 7 0 R") == "malformed")
+    assert(page_overlay_outcome("/Contents 1") == "malformed")
+    assert(page_overlay_outcome("/Contents [4 0 R 7 0 R]") == "malformed")
+    assert(page_overlay_outcome("/Contents [6 0 R]") == "malformed")
+    assert(page_overlay_outcome("/Contents [null]") == "malformed")
+    assert(page_overlay_outcome("/Contents 4 0 R /Contents 5 0 R") == "malformed")
+}
+
+test "page overlay refuses a nonzero page generation" {
+    let data = page_overlay_sample("/Contents 4 0 R")
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages_strict(data.view_of(), mut doc)?
+    let page = pages.pop()?
+    page.gen = 1
+    let edits = revisions.start_edits(data.view_of(), doc)?
+    let balances = start_overlay_balances()
+    let overlay = page_overlay_test_value("/BPForm1 Do\n")
+    let refused = match (try overlay_page(data.view_of(), mut doc, page, overlay, .None, mut balances, mut edits)) {
+        .Ok(_) => false,
+        .Err(error) => error is .Unsupported,
+    }
+    assert(refused)
+    assert(revisions.pending(edits).is_empty())
+}

@@ -2,7 +2,7 @@
 
 These workloads measure development and future builds. The [first results](#development-results) come from a private build and have not been rerun independently. Run the [correctness checks](60-testing.md) before comparing timings.
 
-For v0.3.0, [repeat the five-page CLI comparison](71-mixed-submission.md) with fictional inputs. It measures output bytes and checks page contents. The participant exercise below measures how people use a tool.
+For v0.4.0, [repeat the Document Tools measurements](72-document-tools.md) with generated inputs. For v0.3.0, [repeat the five-page CLI comparison](71-mixed-submission.md) with fictional inputs. It measures output bytes and checks page contents. The participant exercise below measures how people use a tool.
 
 ## First end-to-end comparison
 
@@ -41,7 +41,7 @@ Submit the workload ID, date, revision, host, settings, fixture checksum, succes
 
 ## Development results
 
-30 December 2026. Private development builds in release mode, with local files. Each command line case had one warmup and ten measured runs unless stated. No run failed, the inputs stayed unchanged and every system wrote the same bytes. No released version has been measured and nobody outside the project has rerun these results.
+30 December 2026. Private development builds in release mode, with local files. Each command line case had one warmup and ten measured runs unless stated. No run failed, the inputs stayed unchanged and every system wrote the same bytes. Nobody outside the project has rerun these results.
 
 | System | Hardware | Load during the runs |
 |---|---|---|

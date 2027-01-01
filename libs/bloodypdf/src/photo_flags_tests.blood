@@ -225,3 +225,15 @@ test "a refused placement flag leaves the settings unchanged" {
     }
     assert(layout.paper is .A3 && layout.fit is .Fit)
 }
+
+test "invalid crop keeps the caller's previous rectangle" {
+    let flags = PhotoFlags {}
+    flags.settings.crop = parse_crop("1,2,3,4")
+    assert(!set_photo_flag(mut flags, "--crop", "0,0,1,0"))
+    let .Some(crop) = flags.settings.crop else {
+        assert(false)
+        return
+    }
+    assert(crop.x == 1 && crop.y == 2 && crop.width == 3 && crop.height == 4)
+    assert(set_photo_flag(mut flags, "--crop", "0,0,1,1"))
+}

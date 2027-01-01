@@ -19,6 +19,22 @@ NAMES = ("windows_page_edits", "windows_photo_labels", "windows_shortcut")
 LIBRARIES = ("user32", "gdi32", "ole32", "comdlg32", "shell32", "windowscodecs", "uuid", "kernel32")
 
 
+def success_pattern(name):
+    suffix = r", [0-9]+ layouts skipped" if name == "windows_page_edits" else ""
+    return rf"(?m)^{name}: [1-9][0-9]* checks passed{suffix}\n?\Z"
+
+
+class FixtureReportTest(unittest.TestCase):
+    def test_zero_checks_are_rejected(self):
+        for name in NAMES:
+            with self.subTest(name=name):
+                suffix = ", 0 layouts skipped" if name == "windows_page_edits" else ""
+                pattern = success_pattern(name)
+                self.assertRegex(f"{name}: 5 checks passed{suffix}\n", pattern)
+                self.assertNotRegex(f"{name}: 0 checks passed{suffix}\n", pattern)
+                self.assertNotRegex(f"{name}: 5 checks passed{suffix} but failed\n", pattern)
+
+
 def compiler():
     chosen = os.environ.get("BLOODYPDF_WINDOWS_CC")
     if chosen:
@@ -74,7 +90,7 @@ class WindowsPageEditsTest(unittest.TestCase):
                     [str(program)], capture_output=True, text=True, timeout=120, check=False
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertRegex(result.stdout, rf"{name}: \d+ checks passed")
+                self.assertRegex(result.stdout, success_pattern(name))
 
 
 if __name__ == "__main__":

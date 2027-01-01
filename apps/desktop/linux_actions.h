@@ -16,7 +16,7 @@ enum { CAN_UNDO = 1, CAN_REDO = 2, CAN_SAVE = 4 };
 typedef enum {
     CMD_ADD, CMD_SAVE, CMD_UNDO, CMD_REDO, CMD_DUPLICATE, CMD_DELETE, CMD_LEFT, CMD_RIGHT,
     CMD_TURN_LEFT, CMD_TURN_RIGHT, CMD_CROP, CMD_EXPORT, CMD_APPLY, CMD_PHOTO,
-    CMD_ZOOM_OUT, CMD_ZOOM_IN, CMD_FIT,
+    CMD_ZOOM_OUT, CMD_ZOOM_IN, CMD_FIT, CMD_TOOLS,
     CMD_BUTTONS, /* Every earlier command has a button. */
     CMD_PNG = CMD_BUTTONS, CMD_JPEG, CMD_QUIT
 } Command;
@@ -37,6 +37,7 @@ typedef struct {
     Event *current;
     uint64_t flags;
     gboolean quit, painting;
+    gboolean tools_open;
     gboolean saving, cancelled; /* An output event is with the caller, and Escape was pressed since. */
     gboolean refreshing;        /* Focus changes now come from refresh_controls, not the user. */
     GtkWidget *restore;         /* Control that lost focus only because the running save or import disabled it. */
@@ -79,6 +80,8 @@ static const struct { const char *label, *tip; guint key; GdkModifierType mods; 
     [CMD_ZOOM_OUT] = {"\u2212", "Zoom out (Ctrl+Minus)", GDK_KEY_minus, GDK_CONTROL_MASK},
     [CMD_ZOOM_IN] = {"+", "Zoom in (Ctrl+Plus)", GDK_KEY_plus, GDK_CONTROL_MASK},
     [CMD_FIT] = {"Fit", "Fit page (Ctrl+0)", GDK_KEY_0, GDK_CONTROL_MASK},
+    [CMD_TOOLS] = {"Document Tools…", "Fill, label, protect or sign a PDF from disk (Ctrl+Shift+T)",
+                   GDK_KEY_t, GDK_CONTROL_MASK | GDK_SHIFT_MASK},
     [CMD_PNG] = {"PNG image…", NULL, 0, 0},
     [CMD_JPEG] = {"JPEG image…", NULL, 0, 0},
     [CMD_QUIT] = {NULL, NULL, GDK_KEY_q, GDK_CONTROL_MASK},
@@ -290,7 +293,7 @@ static void untrack_keys(void) {
 /* These run once per key press. Undo, redo, duplicate, moves and turns may repeat while held. */
 static gboolean runs_once(Command command) {
     return command == CMD_ADD || command == CMD_SAVE || command == CMD_EXPORT || command == CMD_PHOTO ||
-           command == CMD_DELETE || command == CMD_CROP;
+           command == CMD_DELETE || command == CMD_CROP || command == CMD_TOOLS;
 }
 
 /* Enter held to accept a dialog must not press the focused button that opened it. */
@@ -389,6 +392,8 @@ static void open_dialog(int kind) {
     guard_dialog();
 }
 
+#include "linux_tools.h"
+
 static void run_command(Command command) {
     static const int edits[CMD_BUTTONS] = {
         [CMD_UNDO] = EV_UNDO, [CMD_REDO] = EV_REDO, [CMD_DUPLICATE] = EV_DUPLICATE,
@@ -412,6 +417,7 @@ static void run_command(Command command) {
     case CMD_ZOOM_OUT: bpz_command(-1); break;
     case CMD_ZOOM_IN: bpz_command(1); break;
     case CMD_FIT: bpz_command(0); break;
+    case CMD_TOOLS: open_document_tools(); break;
     case CMD_QUIT: ui.quit = TRUE; break;
     default: enqueue(edits[command], page, target, NULL);
     }

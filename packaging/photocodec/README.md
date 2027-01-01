@@ -1,6 +1,6 @@
 # Optional HEIC and WebP build
 
-Use Blood 0.0.28 for this local build.
+Use Blood 0.0.30 for this local build.
 
 | Build | Built from | Photo formats | Native codecs |
 |---|---|---|---|
@@ -13,7 +13,7 @@ Use Blood 0.0.28 for this local build.
 
 The examples use these local tools and libraries.
 
-- Blood 0.0.28, Python 3.10 or later, a C compiler and `pkg-config`
+- Blood 0.0.30, Python 3.10 or later, a C compiler and `pkg-config`
 - the libraries normally needed to build the desktop app
 - libheif 1.19 or later with an HEVC decoder plugin, and libwebp, including development headers
 - PyMuPDF and Pillow with WebP support, for the tests

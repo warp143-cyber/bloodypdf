@@ -1,15 +1,15 @@
 # BloodyPDF roadmap
 
-[BloodyPDF v0.3.1](CHANGELOG.md#v031) fixes form handling and text reading order within the existing stages. [Build from source](docs/10-getting-started.md#build-from-source) to use the CLI, Blood library, desktop app or separate PDF reader.
+[BloodyPDF v0.4.0](CHANGELOG.md#v040) adds [stage 4 document tools](docs/12-document-tools.md) and includes the [v0.3.1 fixes](CHANGELOG.md#v031). [Build from source](docs/10-getting-started.md#build-from-source) to use the CLI, Blood library, desktop app or separate PDF reader.
 
 ## Release plan
 
-BloodyPDF v0.3.0 covers stages 0 through 3. Later versions are targets and may change. **In verification** means we are testing a candidate before public release.
+BloodyPDF v0.3.0 covers stages 0 through 3 and v0.4.0 adds stage 4. Later versions are targets and may change. **In verification** means we are testing a candidate before public release.
 
 | Stage | Version | Milestone | Status |
 |---|---|---|---|
 | 0–3 | v0.3.0 | [Prepare an upload](docs/11-five-page-upload.md), arrange pages, search and extract text offline | Released |
-| 4 | v0.4 | Fill and flatten forms, number pages, protect documents and sign copies | In verification |
+| 4 | v0.4.0 | [Fill and flatten forms](docs/12-document-tools.md), number pages, protect documents and sign copies | Released |
 | 5 | v0.5 | Print HTML and CSS as PDF and attach invoice data | In verification |
 | 6 | v0.6 | Use BloodyPDF from other languages and install [prebuilt tools](#planned-downloads) | Planned |
 | 7 | v0.7 | Fit tighter file limits and check whether small print stays readable | Research |

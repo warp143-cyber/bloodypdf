@@ -1,6 +1,9 @@
 /* Checks that AcroForm widget appearances reach bitmaps and exported images. */
 
+#define COBJMACROS
 #include "../../apps/desktop/windows_render.h"
+#include <objbase.h>
+#include <wincodec.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -139,6 +142,58 @@ static uint8_t *export_image(const Pdf *pdf, uint64_t format, size_t *size)
     return image;
 }
 
+/* Read the exported pixels independently of the preview bitmap. The export is
+ * two pixels per point with a top-left origin. */
+static int export_pixel(IWICFormatConverter *rgb, int x, int y, int dark)
+{
+    WICRect point = {x, y, 1, 1};
+    BYTE bgr[3];
+    if (FAILED(IWICFormatConverter_CopyPixels(rgb, &point, 3, 3, bgr))) return 0;
+    for (int i = 0; i < 3; i++) {
+        if (dark ? bgr[i] >= 32 : bgr[i] <= 223) return 0;
+    }
+    return 1;
+}
+
+static int matches_widget(uint8_t *bytes, size_t len, int filled)
+{
+    IWICImagingFactory *factory = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *rgb = NULL;
+    UINT width = 0, height = 0;
+    if (len > UINT32_MAX) return 0;
+    int ok = SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                         &IID_IWICImagingFactory, (void **)&factory)) &&
+             SUCCEEDED(IWICImagingFactory_CreateStream(factory, &stream)) &&
+             SUCCEEDED(IWICStream_InitializeFromMemory(stream, bytes, (DWORD)len)) &&
+             SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(
+                 factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnLoad, &decoder)) &&
+             SUCCEEDED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)) &&
+             SUCCEEDED(IWICBitmapFrameDecode_GetSize(frame, &width, &height)) &&
+             width == 2 * PAGE_SIZE && height == 2 * PAGE_SIZE &&
+             SUCCEEDED(IWICImagingFactory_CreateFormatConverter(factory, &rgb)) &&
+             SUCCEEDED(IWICFormatConverter_Initialize(
+                 rgb, (IWICBitmapSource *)frame, &GUID_WICPixelFormat24bppBGR,
+                 WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom)) &&
+             export_pixel(rgb, 10, 189, 1) && export_pixel(rgb, 189, 10, 0) &&
+             export_pixel(rgb, 100, 100, filled);
+    if (rgb) IWICFormatConverter_Release(rgb);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (stream) IWICStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    return ok;
+}
+
+/* Swapping the same exports is a negative control: different bytes alone cannot
+ * distinguish a missing widget from the correct dark and light appearances. */
+static int pair_matches(uint8_t *filled, size_t filled_size, uint8_t *blank, size_t blank_size)
+{
+    return matches_widget(filled, filled_size, 1) && matches_widget(blank, blank_size, 0);
+}
+
 static int check_export(const Pdf *filled, const Pdf *blank, uint64_t format)
 {
     const char *name = format == BP_IMAGE_JPEG ? "JPEG" : "PNG";
@@ -149,9 +204,10 @@ static int check_export(const Pdf *filled, const Pdf *blank, uint64_t format)
     int ok = 0;
     if (first == NULL || second == NULL) {
         fprintf(stderr, "%s export failed\n", name);
-    } else if (filled_size == blank_size &&
-               memcmp(first, second, filled_size) == 0) {
+    } else if (!pair_matches(first, filled_size, second, blank_size)) {
         fprintf(stderr, "%s export does not show the widget\n", name);
+    } else if (pair_matches(second, blank_size, first, filled_size)) {
+        fprintf(stderr, "%s widget check accepted swapped images\n", name);
     } else {
         ok = 1;
     }
@@ -167,6 +223,7 @@ int main(void)
     if (!build_pdf(&filled, 1) || !build_pdf(&blank, 0)) {
         return EXIT_FAILURE;
     }
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return EXIT_FAILURE;
     int ok = 1;
     /* The second pass proves that rendering works again after cleanup. */
     for (int pass = 1; pass <= 2 && ok; pass++) {
@@ -179,6 +236,7 @@ int main(void)
             fprintf(stderr, "form rendering failed on pass %d\n", pass);
         }
     }
+    CoUninitialize();
     if (ok) {
         puts("form rendering passed");
     }

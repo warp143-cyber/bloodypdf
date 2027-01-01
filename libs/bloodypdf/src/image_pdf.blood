@@ -37,59 +37,18 @@ pub fn rgba_page(pixels: [u8], w: u32, h: u32) -> Vec<u8> {
     out.into_vec()
 }
 
-/// One pixel maps to one point. Pages above the 14400-point limit scale down.
-priv fn page_edge(edge: u32, other: u32) -> u64 {
-    let own = edge.to_u64()
-    let longest = if edge > other { own } else { other.to_u64() }
-    if longest <= 14400 {
-        return own
-    }
-    let scaled = own * 14400 / longest
-    if scaled == 0 { 1 } else { scaled }
-}
-
-/// Maps the PDF unit image square to an upright page for each EXIF orientation.
-/// `w` and `h` are the unrotated drawing dimensions in points.
-priv fn image_matrix(orientation: u32, w: u64, h: u64) -> str {
-    match orientation {
-        2 => "-$w 0 0 $h $w 0"
-        3 => "-$w 0 0 -$h $w $h"
-        4 => "$w 0 0 -$h 0 $h"
-        5 => "0 -$w -$h 0 $h $w"
-        6 => "0 -$w $h 0 0 $w"
-        7 => "0 $w $h 0 0 0"
-        8 => "0 $w -$h 0 $h 0"
-        _ => "$w 0 0 $h 0 0"
-    }
-}
-
-/// Writes the header and objects 1 to 4. The image must follow as object 5.
+/// A native image uses one point per pixel until the longer side reaches
+/// the sheet limit. Keep fractional points in both the box and the matrix.
 priv fn write_page_objects(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, w: u32, h: u32, orientation: u32) {
-    let draw_w = page_edge(w, h)
-    let draw_h = page_edge(h, w)
     let turned = orientation >= 5 && orientation <= 8
-    let page_w = if turned { draw_h } else { draw_w }
-    let page_h = if turned { draw_w } else { draw_h }
-    let matrix = image_matrix(orientation, draw_w, draw_h)
+    let media = native_sheet(LayoutSize {
+        width: if turned { h.to_f64() } else { w.to_f64() },
+        height: if turned { w.to_f64() } else { h.to_f64() },
+    })
+    let rect = LayoutRect { x: 0.0, y: 0.0, width: media.width, height: media.height }
+    let matrix = placed_matrix(rect, media.height, orientation)
     let content = "q\n$matrix cm\n/Im0 Do\nQ\n"
-
-    out.push_str("%PDF-1.4\n%")
-    // Four high bytes mark the file as binary for transfer tools.
-    for _ in 0..4 {
-        out.push_byte(226)
-    }
-    out.push_str("\n")
-    begin_object(mut out, mut offsets)
-    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-    begin_object(mut out, mut offsets)
-    out.push_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
-    begin_object(mut out, mut offsets)
-    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $page_w $page_h]")
-    out.push_str(" /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n")
-    begin_object(mut out, mut offsets)
-    out.push_str("<< /Length ${content.len()} >>\nstream\n")
-    out.push_str(content)
-    out.push_str("endstream\nendobj\n")
+    write_sheet_objects(mut out, mut offsets, media, "/Im0 5 0 R", content)
 }
 
 /// Records the offset and writes the next consecutive object number.
@@ -156,14 +115,15 @@ priv fn has_bytes(haystack: [u8], needle: [u8]) -> bool {
 }
 
 test "all EXIF orientations map to an upright page" {
-    assert(image_matrix(1, 40, 30) == "40 0 0 30 0 0")
-    assert(image_matrix(2, 40, 30) == "-40 0 0 30 40 0")
-    assert(image_matrix(3, 40, 30) == "-40 0 0 -30 40 30")
-    assert(image_matrix(4, 40, 30) == "40 0 0 -30 0 30")
-    assert(image_matrix(5, 40, 30) == "0 -40 -30 0 30 40")
-    assert(image_matrix(6, 40, 30) == "0 -40 30 0 0 40")
-    assert(image_matrix(7, 40, 30) == "0 40 30 0 0 0")
-    assert(image_matrix(8, 40, 30) == "0 40 -30 0 30 0")
+    let matrices: Vec<str> = [
+        "40 0 0 30 0 0", "-40 0 0 30 40 0", "-40 0 0 -30 40 30", "40 0 0 -30 0 30",
+        "0 -40 -30 0 30 40", "0 -40 30 0 0 40", "0 40 30 0 0 0", "0 40 -30 0 30 0",
+    ]
+    for i in 0..matrices.len() {
+        let page = jpeg_page([], 40, 30, (i + 1).to_u32(), false)
+        let expected = "q\n${matrices[i]} cm\n/Im0 Do"
+        assert(has_bytes(page, std.bytes.of_str(expected)))
+    }
 }
 
 test "JPEG bytes stay unchanged on a turned page" {
@@ -179,10 +139,13 @@ test "JPEG bytes stay unchanged on a turned page" {
 }
 
 test "page edges and xref offsets respect PDF limits" {
-    assert(page_edge(4000, 3000) == 4000)
-    assert(page_edge(28800, 14400) == 14400)
-    assert(page_edge(14400, 28800) == 7200)
-    assert(page_edge(1, 60000) == 1)
+    let normal = jpeg_page([], 4000, 3000, 1, false)
+    assert(has_bytes(normal, std.bytes.of_str("/MediaBox [0 0 4000 3000]")))
+    let scaled = jpeg_page([], 28800, 14400, 1, false)
+    assert(has_bytes(scaled, std.bytes.of_str("/MediaBox [0 0 14400 7200]")))
+    let thin = jpeg_page([], 1, 60000, 1, false)
+    assert(has_bytes(thin, std.bytes.of_str("/MediaBox [0 0 1 14400]")))
+    assert(has_bytes(thin, std.bytes.of_str("0.24 0 0 14400 0 0 cm")))
     assert(xref_offset(15) == "0000000015")
     assert(xref_offset(1234567890) == "1234567890")
 }

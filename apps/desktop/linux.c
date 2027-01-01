@@ -59,6 +59,7 @@ static void refresh_controls(void) {
         [CMD_LEFT] = view.selected > 0, [CMD_RIGHT] = view.selected + 1 < view.pages,
         [CMD_TURN_LEFT] = any, [CMD_TURN_RIGHT] = any, [CMD_CROP] = any,
         [CMD_ZOOM_OUT] = bpz_next(-1) != 0, [CMD_ZOOM_IN] = bpz_next(1) != 0, [CMD_FIT] = bpz_percent() > 0,
+        [CMD_TOOLS] = !ui.tools_open,
     };
     char *text = any ? g_strdup_printf("Page %d of %d", view.selected + 1, view.pages) : g_strdup("No pages");
     for (int i = 0; i < CMD_BUTTONS; i++) gtk_widget_set_sensitive(ui.buttons[i], enabled[i] && !ui.saving);
@@ -193,6 +194,7 @@ static GtkWidget *zoom_row(GtkWidget *scrollbar) {
     gtk_box_pack_start(GTK_BOX(row), zoom.text, FALSE, FALSE, 0);
     add_button(row, CMD_ZOOM_IN);
     add_button(row, CMD_FIT);
+    add_button(row, CMD_TOOLS);
     for (int i = CMD_ZOOM_OUT; i <= CMD_FIT; i++)
         atk_object_set_name(gtk_widget_get_accessible(ui.buttons[i]), names[i - CMD_ZOOM_OUT]);
     return row;

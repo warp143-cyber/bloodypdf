@@ -1,0 +1,42 @@
+namespace cli
+
+test "security open requests an export only with a destination" {
+    let args: Vec<str> = ["security", "open", "in.pdf", "--password-file", "pass", "--out", "saved.pdf", "--json"]
+    let .Some(read) = parse_security(args.view_of()[0..5], false) else { assert(false); return }
+    assert read.destination.is_empty()
+    assert read.arguments.len() == 4
+    let .Some(export) = parse_security(args.view_of(), true) else { assert(false); return }
+    assert export.destination == "saved.pdf"
+    assert export.arguments.len() == 5 && export.arguments[4] == "--export"
+}
+
+test "security protect requires separate password operands" {
+    let args: Vec<str> = ["security", "protect", "in.pdf", "--owner-password-file", "own", "--allow-print",
+        "--clean-metadata", "--allow-copy", "--password-file", "user", "--out", "saved.pdf"]
+    assert parse_security(args.view_of(), false) is .Some(_)
+    assert parse_security(["security", "protect", "in.pdf", "--password-file", "pass", "--out", "out.pdf"], false) is .None
+    assert parse_security(["security", "protect", "in.pdf", "--password-file", "pass", "--owner-password-file", "own",
+        "--allow-print", "--allow-print", "--out", "out.pdf"], false) is .None
+}
+
+test "security rejects unknown options, indirect exports and malformed operands" {
+    assert parse_security(["security", "clean", "in.pdf", "--out", "out.pdf"], false) is .Some(_)
+    assert parse_security(["security", "clean", "in.pdf", "--allow-copy", "--out", "out.pdf"], false) is .None
+    assert parse_security(["security", "sign", "in.pdf", "--p12", "key", "--password-file", "pass", "--out", "out"], false) is .Some(_)
+    assert parse_security(["security", "sign", "in.pdf", "--p12", "key", "--out", "out"], false) is .None
+    assert parse_security(["security", "open", "in.pdf", "--password-file", "file", "--export"], false) is .None
+    assert parse_security(["security", "open", "in.pdf", "--password-file", "-h"], false) is .None
+    assert parse_security(["security", "open", "--help", "--password-file", "x"], false) is .None
+    assert parse_security(["security", "clean", "in.pdf", "--json", "--out", "x"], true) is .None
+    assert parse_security(["security", "unknown", "in.pdf", "--out", "out"], false) is .None
+}
+
+test "security only launches an explicitly configured interpreter" {
+    assert !security_python(.Posix, "python3")
+    assert security_python(.Posix, "/opt/example/python3")
+    assert !security_python(.Windows, "C:relative.exe")
+    assert !security_python(.Windows, "\\python.exe")
+    assert security_python(.Windows, "C:\\Program Files\\Python\\python.exe")
+    assert security_reason(11) == "signature_would_be_invalidated"
+    assert security_reason(1) == "provider_unavailable"
+}

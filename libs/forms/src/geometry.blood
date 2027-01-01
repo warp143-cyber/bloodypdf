@@ -1,0 +1,395 @@
+namespace forms
+
+/// Smallest side of a field rectangle or a transformed appearance box.
+priv const GEOMETRY_MIN_SIDE: f64 = 0.001
+
+/// Largest size error in points that rounding the written scale may cause.
+priv const GEOMETRY_MAX_DRIFT: f64 = 0.25
+
+/// Largest size error as a share of the field rectangle.
+priv const GEOMETRY_MAX_DRIFT_SHARE: f64 = 0.01
+
+/// Matrices with a smaller determinant, relative to their entries, are singular.
+priv const GEOMETRY_MIN_DETERMINANT: f64 = 0.000000001
+
+/// Longest real number in bytes that is read from the document.
+priv const GEOMETRY_NUMBER_BYTES: u64 = 64
+
+/// A rectangle with ordered sides.
+@derive(Copy)
+priv struct GeometryBox {
+    priv left: f64,
+    priv bottom: f64,
+    priv right: f64,
+    priv top: f64,
+}
+
+/// The written scale and offset along one axis.
+priv struct GeometryAxis {
+    priv scale: str,
+    priv offset: str,
+}
+
+/// Returns the "a b c d e f" operands that place an appearance in its field.
+/// `stream` is the resolved appearance and `bounds` is the raw field rectangle.
+/// The renderer applies the Matrix of the appearance itself when it draws the
+/// form, so the result only maps the transformed BBox to `bounds`.
+/// Malformed entries fail as an invalid page tree. Singular, tiny and out of
+/// range geometry is unsupported.
+priv fn appearance_matrix(
+    data: [u8],
+    mut doc: pdf.Doc,
+    stream: pdf.ObjId,
+    bounds: [f64],
+) -> str fails { pdf.Error } {
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, stream) else {
+        fail .InvalidPageTree { msg: "a form appearance is not a stream" }
+    }
+    let target = geometry_box(bounds)?
+    let .Some(box_id) = inherited_lookup(data, mut doc, dict, "BBox")? else {
+        fail .InvalidPageTree { msg: "a form appearance has no BBox" }
+    }
+    let corners = geometry_numbers(data, mut doc, box_id, 4)?
+    let source = geometry_box(corners.view_of())?
+    let intrinsic = inherited_lookup(data, mut doc, dict, "Matrix")?
+    if intrinsic is .Some(matrix_id) {
+        let matrix = geometry_numbers(data, mut doc, matrix_id, 6)?
+        source = geometry_transform(source, matrix.view_of())?
+    }
+    let across = geometry_axis(source.left, source.right, target.left, target.right)?
+    let up = geometry_axis(source.bottom, source.top, target.bottom, target.top)?
+    return "${across.scale} 0 0 ${up.scale} ${across.offset} ${up.offset}"
+}
+
+/// Orders two opposite corners given as x, y, x, y.
+priv fn geometry_box(corners: [f64]) -> GeometryBox fails { pdf.Error } {
+    if corners.len() != 4 {
+        fail .InvalidPageTree { msg: "a form rectangle does not have four numbers" }
+    }
+    for i in 0..corners.len() {
+        geometry_check_range(corners[i])?
+    }
+    return GeometryBox {
+        left: geometry_min(corners[0], corners[2]),
+        bottom: geometry_min(corners[1], corners[3]),
+        right: geometry_max(corners[0], corners[2]),
+        top: geometry_max(corners[1], corners[3]),
+    }
+}
+
+/// Returns the axis-aligned box around the four transformed corners.
+/// `matrix` holds six numbers that are already in range.
+priv fn geometry_transform(source: GeometryBox, matrix: [f64]) -> GeometryBox fails { pdf.Error } {
+    let determinant = geometry_abs(matrix[0] * matrix[3] - matrix[1] * matrix[2])
+    let first = geometry_abs(matrix[0]) + geometry_abs(matrix[1])
+    let second = geometry_abs(matrix[2]) + geometry_abs(matrix[3])
+    if determinant <= first * second * GEOMETRY_MIN_DETERMINANT {
+        fail .Unsupported { what: "singular form appearance matrix" }
+    }
+    let xs: Vec<f64> = [source.left, source.right, source.left, source.right]
+    let ys: Vec<f64> = [source.bottom, source.bottom, source.top, source.top]
+    let left: f64 = 0.0
+    let bottom: f64 = 0.0
+    let right: f64 = 0.0
+    let top: f64 = 0.0
+    for i in 0..xs.len() {
+        let x = matrix[0] * xs[i] + matrix[2] * ys[i] + matrix[4]
+        let y = matrix[1] * xs[i] + matrix[3] * ys[i] + matrix[5]
+        geometry_check_range(x)?
+        geometry_check_range(y)?
+        left = if i == 0 { x } else { geometry_min(left, x) }
+        bottom = if i == 0 { y } else { geometry_min(bottom, y) }
+        right = if i == 0 { x } else { geometry_max(right, x) }
+        top = if i == 0 { y } else { geometry_max(top, y) }
+    }
+    return GeometryBox { left: left, bottom: bottom, right: right, top: top }
+}
+
+/// Maps one ordered source range to one ordered target range.
+priv fn geometry_axis(
+    source_low: f64,
+    source_high: f64,
+    target_low: f64,
+    target_high: f64,
+) -> GeometryAxis fails { pdf.Error } {
+    let source = source_high - source_low
+    let target = target_high - target_low
+    if source < GEOMETRY_MIN_SIDE || target < GEOMETRY_MIN_SIDE {
+        fail .Unsupported { what: "empty or tiny form appearance" }
+    }
+    // Four decimals visibly shift content when the scale is a fraction such as 2/3.
+    let scale = form_number_places(target / source, FORM_NUMBER_FINE_PLACES)?
+    // The offset uses the rounded scale, so a distant BBox does not amplify its error.
+    let written = geometry_decimal(scale)?
+    let drift = geometry_abs(written * source - target)
+    if drift > GEOMETRY_MAX_DRIFT || drift > target * GEOMETRY_MAX_DRIFT_SHARE {
+        fail .Unsupported { what: "form appearance scale is too small to write" }
+    }
+    let offset = form_number_places(target_low - written * source_low, FORM_NUMBER_FINE_PLACES)?
+    return GeometryAxis { scale: move scale, offset: move offset }
+}
+
+/// Reads an array of exactly `count` numbers, which may be references.
+priv fn geometry_numbers(
+    data: [u8],
+    mut doc: pdf.Doc,
+    id: pdf.ObjId,
+    count: u64,
+) -> Vec<f64> fails { pdf.Error } {
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "form appearance geometry is not an array" }
+    }
+    if len.to_u64() != count {
+        fail .InvalidPageTree { msg: "form appearance geometry has a wrong length" }
+    }
+    let numbers: Vec<f64> = []
+    for i in 0..count {
+        let item = doc.arena.items()[start.to_u64() + i]
+        let resolved = pdf.resolve_obj(data, mut doc, item)?
+        let number = geometry_number(data, doc, resolved)?
+        geometry_check_range(number)?
+        numbers.push(number)
+    }
+    return numbers
+}
+
+priv fn geometry_number(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> f64 fails { pdf.Error } {
+    match (pdf.arena_get(doc.arena, id)) {
+        .Int(value) => { return value.to_f64() }
+        .Real(span) => {
+            if span.len > GEOMETRY_NUMBER_BYTES {
+                fail .LimitExceeded { what: "form appearance number" }
+            }
+            let text = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+            return geometry_decimal(text)?
+        }
+        _ => { fail .InvalidPageTree { msg: "form appearance geometry is not numeric" } }
+    }
+}
+
+/// Parses a PDF decimal, which may lack digits on one side of its point.
+/// Callers bound the length of `text`, so the digits cannot overflow.
+priv fn geometry_decimal(text: str) -> f64 fails { pdf.Error } {
+    let value: f64 = 0.0
+    let divisor: f64 = 1.0
+    let digits: u64 = 0
+    let negative = false
+    let fraction = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if i == 0 && (byte == 0x2B || byte == 0x2D) {
+            negative = byte == 0x2D
+            continue
+        }
+        if byte == 0x2E && !fraction {
+            fraction = true
+            continue
+        }
+        if byte < 0x30 || byte > 0x39 {
+            fail .InvalidPageTree { msg: "malformed form appearance number" }
+        }
+        value = value * 10.0 + (byte.to_u64() - 0x30).to_f64()
+        if fraction {
+            divisor = divisor * 10.0
+        }
+        digits += 1
+    }
+    if digits == 0 {
+        fail .InvalidPageTree { msg: "malformed form appearance number" }
+    }
+    let size = value / divisor
+    return if negative { 0.0 - size } else { size }
+}
+
+/// Refuses NaN, infinities and values that `form_number` cannot write.
+priv fn geometry_check_range(value: f64) fails { pdf.Error } {
+    // The positive form of this check also refuses NaN.
+    let supported = value >= 0.0 - FORM_NUMBER_MAX && value <= FORM_NUMBER_MAX
+    if !supported {
+        fail .Unsupported { what: "form geometry out of range" }
+    }
+}
+
+priv fn geometry_min(a: f64, b: f64) -> f64 {
+    return if a < b { a } else { b }
+}
+
+priv fn geometry_max(a: f64, b: f64) -> f64 {
+    return if a > b { a } else { b }
+}
+
+priv fn geometry_abs(value: f64) -> f64 {
+    return if value < 0.0 { 0.0 - value } else { value }
+}
+
+/// Maps object 4 of the sample built from `extras`.
+priv fn geometry_map(extras: Vec<str>, bounds: [f64]) -> str fails { pdf.Error } {
+    let bytes = inherited_sample_pdf(extras)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let stream = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    return appearance_matrix(bytes.view_of(), mut doc, stream, bounds)?
+}
+
+/// Returns the matrix, or the class of the failure.
+priv fn geometry_outcome(extras: Vec<str>, bounds: [f64]) -> str {
+    return match (try geometry_map(extras, bounds)) {
+        .Ok(matrix) => matrix,
+        .Err(error) => geometry_error(error),
+    }
+}
+
+priv fn geometry_error(error: pdf.Error) -> str {
+    return match (error) {
+        .InvalidPageTree { .. } => "malformed",
+        .Unsupported { .. } => "unsupported",
+        .LimitExceeded { .. } => "limit",
+        _ => "other",
+    }
+}
+
+/// Maps an empty appearance with the given dictionary entries.
+priv fn geometry_entries(entries: str, bounds: [f64]) -> str {
+    return geometry_outcome(["<< /Length 0 $entries >>\nstream\n\nendstream"], bounds)
+}
+
+/// Maps an appearance to a field of 100 by 20 points at 10, 20.
+priv fn geometry_wide(entries: str) -> str {
+    return geometry_entries(entries, [10.0, 20.0, 110.0, 40.0])
+}
+
+/// Maps an appearance to a field of 20 by 100 points at 10, 20.
+priv fn geometry_tall(entries: str) -> str {
+    return geometry_entries(entries, [10.0, 20.0, 30.0, 120.0])
+}
+
+priv fn geometry_decimal_outcome(text: str) -> str {
+    return match (try geometry_decimal(text)) {
+        .Ok(value) => form_number_outcome(value),
+        .Err(error) => geometry_error(error),
+    }
+}
+
+test "geometry scales and moves the BBox to the field" {
+    assert(geometry_wide("/BBox [0 0 100 20]") == "1 0 0 1 10 20")
+    assert(geometry_wide("/BBox [0 0 50 10]") == "2 0 0 2 10 20")
+    assert(geometry_wide("/BBox [0 0 200 10]") == "0.5 0 0 2 10 20")
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix null") == "1 0 0 1 10 20")
+}
+
+test "geometry accepts corners in any order" {
+    assert(geometry_wide("/BBox [50 10 0 0]") == "2 0 0 2 10 20")
+    assert(geometry_entries("/BBox [0 0 50 10]", [110.0, 40.0, 10.0, 20.0]) == "2 0 0 2 10 20")
+}
+
+test "geometry handles a translated BBox without negative zero" {
+    assert(geometry_wide("/BBox [5 -5 105 15]") == "1 0 0 1 5 25")
+    assert(geometry_wide("/BBox [10 20 110 40]") == "1 0 0 1 0 0")
+}
+
+test "geometry handles rotated appearances" {
+    assert(geometry_tall("/BBox [0 0 100 20] /Matrix [0 1 -1 0 0 0]") == "1 0 0 1 30 20")
+    assert(geometry_tall("/BBox [0 0 100 20] /Matrix [0 1 -1 0 20 0]") == "1 0 0 1 10 20")
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix [-1 0 0 -1 0 0]") == "1 0 0 1 110 40")
+    assert(geometry_tall("/BBox [0 0 100 20] /Matrix [0 -1 1 0 0 0]") == "1 0 0 1 10 120")
+}
+
+test "geometry uses all four corners of a diagonal appearance" {
+    let mapped = geometry_entries("/BBox [0 0 10 10] /Matrix [1 1 -1 1 0 0]", [0.0, 0.0, 20.0, 20.0])
+    assert(mapped == "1 0 0 1 10 0")
+}
+
+test "geometry handles reflected appearances" {
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix [-1 0 0 1 0 0]") == "1 0 0 1 110 20")
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix [1 0 0 -1 0 0]") == "1 0 0 1 10 40")
+}
+
+test "geometry derives the offset from the rounded scale" {
+    let mapped = geometry_entries("/BBox [300 0 600 30]", [0.0, 0.0, 100.0, 10.0])
+    // An offset from the exact scale would be -100 and would not match the written scale.
+    assert(mapped == "0.33333333 0 0 0.33333333 -99.999999 0")
+}
+
+test "geometry keeps eight decimals for fractional scales" {
+    // Scales of 1.3333 and 0.6667 rendered visibly differently from the original widget.
+    assert(geometry_wide("/BBox [0 0 75 30]") == "1.33333333 0 0 0.66666667 10 20")
+    assert(geometry_wide("/BBox [30 30 105 60]") == "1.33333333 0 0 0.66666667 -29.9999999 -0.0000001")
+    let rotated = geometry_wide("/BBox [0 0 30 75] /Matrix [0 1 -1 0 0 0]")
+    assert(rotated == "1.33333333 0 0 0.66666667 109.99999975 20")
+}
+
+test "geometry reads back the decimals it writes" {
+    let written: Vec<str> = ["1.33333333", "0.66666667", "-99.999999", "109.99999975", "0.00000001"]
+    for i in 0..written.len() {
+        let value = geometry_decimal(written[i])?
+        assert(form_number_places(value, FORM_NUMBER_FINE_PLACES)? == written[i])
+    }
+}
+
+test "geometry resolves indirect arrays and numbers" {
+    let extras: Vec<str> = [
+        "<< /Length 0 /BBox 5 0 R /Matrix [1. 0 0 1 .5 -.5] >>\nstream\n\nendstream",
+        "[0 0 6 0 R 20]",
+        "100",
+    ]
+    assert(geometry_outcome(extras, [10.0, 20.0, 110.0, 40.0]) == "1 0 0 1 9.5 20.5")
+}
+
+test "geometry rejects malformed appearances" {
+    assert(geometry_wide("") == "malformed")
+    assert(geometry_wide("/BBox 7") == "malformed")
+    assert(geometry_wide("/BBox [0 0 100]") == "malformed")
+    assert(geometry_wide("/BBox [0 0 /A 20]") == "malformed")
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix [1 0 0 1]") == "malformed")
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix (a)") == "malformed")
+    assert(geometry_outcome(["<< /BBox [0 0 100 20] >>"], [10.0, 20.0, 110.0, 40.0]) == "malformed")
+}
+
+test "geometry rejects singular matrices" {
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix [0 0 0 0 0 0]") == "unsupported")
+    // This matrix flattens the box to a diagonal line with a nonempty outline.
+    assert(geometry_wide("/BBox [0 0 100 20] /Matrix [1 1 1 1 0 0]") == "unsupported")
+}
+
+test "geometry rejects empty, tiny and extreme appearances" {
+    assert(geometry_wide("/BBox [0 0 0 20]") == "unsupported")
+    assert(geometry_wide("/BBox [0 0 100 0.0001]") == "unsupported")
+    assert(geometry_wide("/BBox [0 0 2000000000 20]") == "unsupported")
+    assert(geometry_wide("/BBox [0 0 100000 20] /Matrix [100000 0 0 1 0 0]") == "unsupported")
+}
+
+test "geometry accepts small scales only while they stay accurate" {
+    // Four decimals would write this scale as zero, but eight decimals hold it exactly.
+    assert(geometry_wide("/BBox [0 0 10000000 20]") == "0.00001 0 0 1 10 20")
+    // This scale of 10^-9 would still be written as zero.
+    assert(geometry_entries("/BBox [0 0 1000000000 20]", [0.0, 0.0, 1.0, 20.0]) == "unsupported")
+    // Rounding this scale to 0.00000003 would shrink the field by a tenth.
+    assert(geometry_entries("/BBox [0 0 30000000 20]", [0.0, 0.0, 1.0, 20.0]) == "unsupported")
+}
+
+test "geometry rejects unusable field bounds" {
+    let entries = "/BBox [0 0 100 20]"
+    assert(geometry_entries(entries, [10.0, 20.0, 110.0]) == "malformed")
+    assert(geometry_entries(entries, [10.0, 20.0, 10.0, 40.0]) == "unsupported")
+    let infinite = FORM_NUMBER_MAX
+    for _ in 0..40 {
+        infinite = infinite * FORM_NUMBER_MAX
+    }
+    assert(geometry_entries(entries, [0.0, 0.0, infinite, 20.0]) == "unsupported")
+    assert(geometry_entries(entries, [0.0, 0.0, infinite - infinite, 20.0]) == "unsupported")
+}
+
+test "geometry parses PDF decimals" {
+    assert(geometry_decimal_outcome("12.25") == "12.25")
+    assert(geometry_decimal_outcome("+4.") == "4")
+    assert(geometry_decimal_outcome("-.5") == "-0.5")
+    assert(geometry_decimal_outcome("-0.0") == "0")
+    assert(geometry_decimal_outcome("") == "malformed")
+    assert(geometry_decimal_outcome("-.") == "malformed")
+    assert(geometry_decimal_outcome("1.2.3") == "malformed")
+    assert(geometry_decimal_outcome("1e5") == "malformed")
+}
+
+test "geometry bounds the length of real numbers" {
+    let digits = inherited_repeat(GEOMETRY_NUMBER_BYTES).replace("a", "0")
+    assert(geometry_wide("/BBox [0 0 100.$digits 20]") == "limit")
+}

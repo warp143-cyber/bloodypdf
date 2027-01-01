@@ -33,7 +33,7 @@ pub fn photo_pdf(data: [u8], quality: Option<u32>, max_edge: Option<u32>) -> Opt
     let width = fitted_edge(src.w, long, max_edge)
     let height = fitted_edge(src.h, long, max_edge)
     if width == src.w && height == src.h {
-        if png { return .Some(rgba_page(src.pixels, src.w, src.h)) }
+        if png { return png_page(data, mut src) }
         if quality is .None && has_embeddable_channels(data) {
             return embed_jpeg(data, src.w, src.h, jpeg_orientation(data))
         }
@@ -41,8 +41,14 @@ pub fn photo_pdf(data: [u8], quality: Option<u32>, max_edge: Option<u32>) -> Opt
     }
 
     let small = image.resize(src, width, height) ?? return .None
-    if png { return .Some(rgba_page(small.pixels, small.w, small.h)) }
+    if png { return png_page(data, mut small) }
     return encode_jpeg(small, quality, jpeg_orientation(data))
+}
+
+/// The simple PDF path stores only pixels, so bake PNG orientation into them.
+priv fn png_page(data: [u8], mut photo: image.Image) -> Option<Vec<u8>> {
+    let shown = upright_photo(mut photo, photo_orientation(data), 0, .None) ?? return .None
+    return .Some(rgba_page(shown.pixels, shown.w, shown.h))
 }
 
 /// Encoding drops the metadata, so the source orientation goes to the page.

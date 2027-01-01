@@ -8,7 +8,7 @@ The task combines two JPEGs, a transparent PNG and two pages of a five-page stat
 
 ## Repeat the run
 
-[Build the CLI](10-getting-started.md#command-line-tool) with Blood 0.0.28. Run these commands from the repository root in a Python environment with Pillow and PyMuPDF. Choose a new output directory on local storage and allow at least 250 MB.
+[Build the CLI](10-getting-started.md#command-line-tool). The published measurements used v0.3.0 built with Blood 0.0.28. Run these commands from the repository root in a Python environment with Pillow and PyMuPDF. Choose a new output directory on local storage and allow at least 250 MB.
 
 ```sh
 python3 -m pip install Pillow==13.0.0 PyMuPDF==2.1

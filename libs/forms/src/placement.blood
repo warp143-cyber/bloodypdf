@@ -1,0 +1,1310 @@
+namespace forms
+
+/// Most decoded bytes searched in the appearance of one filled field.
+priv const PLACEMENT_CONTENT_BYTES: u64 = 4194304
+
+/// Annotation flags that hide a widget, at least in some situations.
+/// These are Invisible, Hidden, NoView and ToggleNoView.
+priv const PLACEMENT_HIDING_FLAGS: [u64; 4] = [1, 2, 32, 256]
+
+/// Annotation flags that page content cannot imitate, which are NoZoom and NoRotate.
+priv const PLACEMENT_VIEW_FLAGS: [u64; 2] = [8, 16]
+
+/// Largest combination of the annotation flags that PDF defines.
+priv const PLACEMENT_MAX_FLAGS: u64 = 1023
+
+/// Flag of text fields that show a placeholder for each character.
+priv const PLACEMENT_PASSWORD: u64 = 8192
+
+/// Most entries read from the encoding differences of one font.
+priv const PLACEMENT_MAX_DIFFERENCES: u64 = 1024
+
+/// Decodes each shared appearance once across the whole document.
+/// Charge decoded bytes once per distinct filled appearance.
+/// Every widget still compares its own value with the decoded text.
+priv struct AppearanceChecks {
+    priv checked: Map<u32, u64>,
+    priv remaining: u64,
+    priv texts: Vec<PlacementText>,
+    priv buttons: Map<u32, u64>,
+    priv marks: Vec<ButtonInk>,
+}
+
+/// Required widget size is checked per use, since widgets may share a stream.
+@derive(Copy)
+priv struct PlacementFit {
+    priv width: f64,
+    priv height: f64,
+    priv hidden: bool,
+}
+
+/// What one appearance stream shows.
+priv struct PlacementText {
+    /// Whether it draws any text or nested object.
+    priv drawn: bool,
+    /// Whether the text could be decoded, which tells blank text from unknown text.
+    priv readable: bool,
+    priv fit: Option<PlacementFit>,
+    /// Shown Latin text, or empty when it is blank or cannot be compared.
+    priv codes: Vec<u8>,
+}
+
+priv fn start_appearance_checks() -> AppearanceChecks {
+    return AppearanceChecks { checked: Map.new(), remaining: 67108864, texts: [], buttons: Map.new(), marks: [] }
+}
+
+/// The appearance to paint for one widget.
+/// `matrix` holds six numbers that map the transformed form box to the widget rectangle.
+priv struct Placement {
+    priv number: u32,
+    priv generation: u16,
+    priv matrix: str,
+}
+
+/// A referenced form XObject. `id` is the resolved stream and `dict` its dictionary.
+@derive(Copy)
+priv struct PlacementStream {
+    priv number: u32,
+    priv generation: u16,
+    priv id: pdf.ObjId,
+    priv dict: pdf.ObjId,
+}
+
+/// Selects the normal appearance that shows the current state of `widget`.
+/// Returns `None` when nothing is visible, which is an unselected button without
+/// an `Off` stream or an unfilled text or combo field without an appearance.
+/// Refuses hidden widgets, inconsistent button states and filled fields whose
+/// appearance is missing or lacks a text or nested object drawing operation.
+/// Text and combo fields are also refused when comparable text differs from the value.
+/// A combo whose value has several labels must show the label that its index selects.
+/// The caller has already checked the form tree and `NeedAppearances`.
+priv fn placement(data: [u8], mut doc: pdf.Doc, widget: Widget, mut checks: AppearanceChecks) -> Option<Placement> fails { pdf.Error } {
+    let initial = pdf.arena_mark(doc.arena)
+    placement_check_visible(data, mut doc, widget.dict)?
+    let selected = if validate_is_toggle(widget) {
+        placement_button(data, mut doc, widget, mut checks)?
+    } else {
+        placement_field(data, mut doc, widget, mut checks)?
+    }
+    check_form_arena(doc, initial)?
+    let .Some(stream) = selected else { return .None }
+    let matrix = appearance_matrix(data, mut doc, stream.id, widget.field.bounds.view_of())?
+    return .Some(Placement {
+        number: stream.number,
+        generation: stream.generation,
+        matrix: move matrix,
+    })
+}
+
+/// Refuses widgets whose visibility would change once they are page content.
+/// A widget without the Print flag is accepted because it is visible on screen.
+priv fn placement_check_visible(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) fails { pdf.Error } {
+    if inherited_lookup(data, mut doc, dict, "OC")?.is_some() {
+        fail .Unsupported { what: "flattening form widgets with optional content" }
+    }
+    let entry = inherited_lookup(data, mut doc, dict, "F")?
+    let .Some(id) = entry else { return }
+    let flags = inherited_unsigned(doc, id, "widget annotation flags")?
+    for i in 0..PLACEMENT_HIDING_FLAGS.len() {
+        if inherited_has_flag(flags, PLACEMENT_HIDING_FLAGS[i]) {
+            fail .Unsupported { what: "flattening hidden form widgets" }
+        }
+    }
+    for i in 0..PLACEMENT_VIEW_FLAGS.len() {
+        if inherited_has_flag(flags, PLACEMENT_VIEW_FLAGS[i]) {
+            fail .Unsupported { what: "flattening form widgets that ignore zoom or rotation" }
+        }
+    }
+    if flags > PLACEMENT_MAX_FLAGS {
+        fail .Unsupported { what: "flattening form widgets with unknown annotation flags" }
+    }
+}
+
+/// Selects the appearance of a text, choice or push button widget.
+priv fn placement_field(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: Widget,
+    mut checks: AppearanceChecks,
+) -> Option<PlacementStream> fails { pdf.Error } {
+    let filled = placement_is_filled(widget)
+    let found: Option<PlacementStream> = .None
+    let appearance = placement_appearance(data, mut doc, widget.dict)?
+    if appearance is .Some(streams) {
+        found = placement_stream(data, mut doc, streams, "N")?
+    }
+    let .Some(stream) = found else {
+        // An unselected list still shows its options, so only these kinds are blank.
+        let may_be_blank = widget.field.kind == "text" || widget.field.kind == "combo"
+        if filled || !may_be_blank || placement_is_ambiguous(widget) {
+            fail .Unsupported { what: "flattening form widgets without an appearance" }
+        }
+        if placement_has_unshown_choice(data, mut doc, widget)? {
+            fail .Unsupported { what: "flattening form widgets without an appearance" }
+        }
+        return .None
+    }
+    if placement_is_ambiguous(widget) {
+        let expected = placement_selected_text(data, mut doc, widget)?
+        let slot = placement_load_text(data, mut doc, stream, mut checks)?
+        placement_check_selected(widget, checks.texts[slot], expected.view_of())?
+    } else if filled || widget.field.kind == "text" || widget.field.kind == "combo" {
+        let slot = placement_load_text(data, mut doc, stream, mut checks)?
+        if filled && !checks.texts[slot].drawn {
+            fail .Unsupported { what: "flattening filled form fields with a blank appearance" }
+        }
+        if placement_expected_text(data, mut doc, widget)? is .Some(expected) {
+            placement_check_text(checks.texts[slot].codes.view_of(), expected.view_of())?
+            if !expected.is_empty() && placement_hidden(widget, checks.texts[slot]) {
+                fail .Unsupported { what: "form text may be hidden or clipped" }
+            }
+        }
+    }
+    return .Some(move stream)
+}
+
+/// Tells whether a combo without a value declares a default or a selected index.
+/// A reader may show either one, so the combo is not known to be blank.
+priv fn placement_has_unshown_choice(data: [u8], mut doc: pdf.Doc, widget: Widget) -> bool fails { pdf.Error } {
+    if widget.field.kind != "combo" || widget.field.value.is_some() {
+        return false
+    }
+    // Indexes are not inherited from groups, so only the widget and its field count.
+    let dicts: Vec<pdf.ObjId> = [widget.dict, widget.owner]
+    for i in 0..dicts.len() {
+        if choice_lookup(data, mut doc, dicts[i], "I")? is .Some(list) {
+            let .Array { len, .. } = pdf.arena_get(doc.arena, list) else { return true }
+            if len != 0 {
+                return true
+            }
+        }
+    }
+    let node = widget.dict
+    for _ in 0..INHERITED_DEPTH {
+        if inherited_lookup(data, mut doc, node, "DV")? is .Some(id) {
+            if inherited_text(data, doc, id, "dropdown default")? is .Some(value) {
+                if value.is_empty() {
+                    // An empty export can still name a visible option.
+                    for i in 0..widget.field.choices.len() {
+                        if widget.field.choices[i].value.is_empty() && !widget.field.choices[i].label.is_empty() {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+            return true
+        }
+        let parent = inherited_parent(data, mut doc, node)?
+        let .Some(next) = parent else { return false }
+        node = next.id
+    }
+    fail .DepthLimitExceeded
+}
+
+/// Refuses a text or combo widget that keeps an appearance which shows another value.
+/// A missing or unsupported appearance cannot be compared and is accepted, except
+/// for a combo whose value has several labels.
+priv fn placement_check_untouched(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: Widget,
+    mut checks: AppearanceChecks,
+) fails { pdf.Error } {
+    if placement_is_ambiguous(widget) {
+        let selected = placement_selected_text(data, mut doc, widget)?
+        let .Some(slot) = placement_untouched_slot(data, mut doc, widget, mut checks)? else {
+            fail .Unsupported { what: "ambiguous dropdown selection" }
+        }
+        placement_check_selected(widget, checks.texts[slot], selected.view_of())?
+        return
+    }
+    let .Some(expected) = placement_expected_text(data, mut doc, widget)? else {
+        return
+    }
+    let found = placement_untouched_slot(data, mut doc, widget, mut checks)?
+    if found is .Some(slot) {
+        placement_check_text(checks.texts[slot].codes.view_of(), expected.view_of())?
+        if !expected.is_empty() && placement_hidden(widget, checks.texts[slot]) {
+            fail .Unsupported { what: "form text may be hidden or clipped" }
+        }
+    }
+}
+
+/// Loads the text of an untouched widget. Returns None for an unsupported appearance.
+priv fn placement_untouched_slot(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: Widget,
+    mut checks: AppearanceChecks,
+) -> Option<u64> fails { pdf.Error } {
+    let found: Option<u64> = match (try placement_existing_text(data, mut doc, widget, mut checks)) {
+        .Ok(slot) => slot,
+        .Err(error) => match (error) {
+            .Unsupported { .. } => .None,
+            .LimitExceeded { .. } => fail .LimitExceeded { what: "decoded form appearances" },
+            _ => fail .InvalidPageTree { msg: "malformed form text appearance" },
+        },
+    }
+    return found
+}
+
+/// Loads the text of the current normal appearance, if there is one.
+/// Hidden widgets are skipped unless their value has several labels.
+priv fn placement_existing_text(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: Widget,
+    mut checks: AppearanceChecks,
+) -> Option<u64> fails { pdf.Error } {
+    if inherited_lookup(data, mut doc, widget.dict, "F")? is .Some(id) {
+        let flags = inherited_unsigned(doc, id, "widget annotation flags")?
+        if inherited_has_flag(flags, 2) && !placement_is_ambiguous(widget) { return .None }
+    }
+    let appearance = placement_appearance(data, mut doc, widget.dict)?
+    let .Some(streams) = appearance else { return .None }
+    let found = placement_stream(data, mut doc, streams, "N")?
+    let .Some(stream) = found else { return .None }
+    let slot = placement_load_text(data, mut doc, stream, mut checks)?
+    return .Some(slot)
+}
+
+/// Returns the index in `checks.texts` for a stream, which is decoded at most once.
+priv fn placement_load_text(
+    data: [u8],
+    mut doc: pdf.Doc,
+    stream: PlacementStream,
+    mut checks: AppearanceChecks,
+) -> u64 fails { pdf.Error } {
+    if checks.checked.lookup(stream.number) is .Some(index) {
+        if index == 0 {
+            fail .Unsupported { what: "form appearance encoding" }
+        }
+        return index - 1
+    }
+    // Zero remembers a failed decode. Successful slots are one-based.
+    checks.checked.insert(stream.number, 0)
+    let content = placement_content(data, doc, stream)?
+    if content.len() > checks.remaining {
+        fail .LimitExceeded { what: "decoded form appearances" }
+    }
+    checks.remaining -= content.len()
+    let shown = match (try placement_read_text(data, mut doc, stream, content.view_of())) {
+        .Ok(text) => text,
+        .Err(_) => PlacementText {
+            drawn: appearance_shows_text(content.view_of()),
+            readable: false,
+            fit: .None,
+            codes: [],
+        },
+    }
+    checks.texts.push(move shown)
+    checks.checked.insert(stream.number, checks.texts.len())
+    return checks.texts.len() - 1
+}
+
+/// Compares only when both sides have comparable text.
+priv fn placement_check_text(shown: [u8], expected: [u8]) fails { pdf.Error } {
+    if shown.len() != 0 && !text_marks_match(shown, expected) {
+        fail .Unsupported { what: "form text appearance does not match its value" }
+    }
+}
+
+/// An unsupported drawing is distinct from a known hidden or clipped label.
+priv fn placement_hidden(widget: Widget, shown: PlacementText) -> bool {
+    let .Some(fit) = shown.fit else { return false }
+    let bounds = widget.field.bounds.view_of()
+    return fit.hidden || bounds[2] - bounds[0] + APPEARANCE_SLACK < fit.width
+        || bounds[3] - bounds[1] + APPEARANCE_SLACK < fit.height
+}
+
+/// Requires known text that equals the selected label. Unknown text is refused too.
+priv fn placement_check_selected(widget: Widget, shown: PlacementText, expected: [u8]) fails { pdf.Error } {
+    let blank = shown.codes.is_empty()
+    // Something drawn without known text may be a nested object.
+    if !shown.readable || placement_hidden(widget, shown) || (blank && shown.drawn) {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    // A positioning adjustment could stand for a space in a different option.
+    for i in 0..shown.codes.len() {
+        if shown.codes[i] == 0 {
+            fail .Unsupported { what: "ambiguous dropdown selection" }
+        }
+    }
+    let matches = if blank { expected.len() == 0 } else { text_marks_match(shown.codes.view_of(), expected) }
+    if !matches {
+        fail .Unsupported { what: "form text appearance does not match its value" }
+    }
+}
+
+/// Tells whether the options give the value of a combo field different labels.
+priv fn placement_is_ambiguous(widget: Widget) -> bool {
+    return widget.field.kind == "combo" && placement_display_value(widget).is_none()
+}
+
+/// Returns the comparable label that the selected index gives an ambiguous combo.
+priv fn placement_selected_text(data: [u8], mut doc: pdf.Doc, widget: Widget) -> Vec<u8> fails { pdf.Error } {
+    let index: u64 = match (try placement_selected_index(data, mut doc, widget)) {
+        .Ok(found) => found,
+        .Err(_) => fail .Unsupported { what: "ambiguous dropdown selection" },
+    }
+    let .Some(value) = widget.field.value else {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    if index >= widget.field.choices.len() || widget.field.choices[index].value != value {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    // A format action may rightly change the look, so no drawing can be verified.
+    if placement_has_format(data, mut doc, widget)? {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    // A shared code must match the selected label without normalising its gaps.
+    let codes: Vec<u8> = []
+    for c in widget.field.choices[index].label.chars() {
+        if !validate_is_printable(c) {
+            fail .Unsupported { what: "ambiguous dropdown selection" }
+        }
+        if c == 32 && (codes.is_empty() || codes[codes.len() - 1] == 32) {
+            fail .Unsupported { what: "ambiguous dropdown selection" }
+        }
+        codes.push(c.to_u8())
+    }
+    if !codes.is_empty() && codes[codes.len() - 1] == 32 {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    return codes
+}
+
+/// Reads the index from the field. A widget may repeat it but not change it.
+priv fn placement_selected_index(data: [u8], mut doc: pdf.Doc, widget: Widget) -> u64 fails { pdf.Error } {
+    let .Some(index) = placement_index_entry(data, mut doc, widget.owner)? else {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    if placement_index_entry(data, mut doc, widget.dict)? is .Some(repeated) {
+        if repeated != index {
+            fail .Unsupported { what: "ambiguous dropdown selection" }
+        }
+    }
+    return index
+}
+
+/// Reads an `I` entry, which must hold exactly one index when it is present.
+priv fn placement_index_entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> Option<u64> fails { pdf.Error } {
+    let .Some(list) = choice_lookup(data, mut doc, dict, "I")? else { return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    if len != 1 {
+        fail .Unsupported { what: "ambiguous dropdown selection" }
+    }
+    let id = choice_element(data, mut doc, start.to_u64())?
+    let index = inherited_unsigned(doc, id, "selected option index")?
+    return .Some(index)
+}
+
+/// Returns the Latin text that a text or combo widget should show, with white space merged.
+/// Returns None when the appearance may rightly differ. Lists show several rows at once.
+priv fn placement_expected_text(data: [u8], mut doc: pdf.Doc, widget: Widget) -> Option<Vec<u8>> fails { pdf.Error } {
+    let is_text = widget.field.kind == "text"
+    if !is_text && widget.field.kind != "combo" {
+        return .None
+    }
+    // The password flag has no meaning for choice fields.
+    if is_text && (widget.flags & PLACEMENT_PASSWORD) != 0 {
+        return .None
+    }
+    let .Some(shown) = placement_display_value(widget) else { return .None }
+    let .Some(codes) = placement_comparable_text(shown) else { return .None }
+    if placement_has_format(data, mut doc, widget)? {
+        return .None
+    }
+    return .Some(move codes)
+}
+
+/// Merges white space in printable Latin text. Returns None for other characters.
+priv fn placement_comparable_text(shown: str) -> Option<Vec<u8>> {
+    let codes: Vec<u8> = []
+    for c in shown.chars() {
+        let code = c.to_u64()
+        if code == 9 || code == 10 || code == 13 || code == 32 {
+            text_marks_add_gap(true, mut codes)
+        } else if validate_is_printable(c) {
+            codes.push(c.to_u8())
+        } else {
+            return .None
+        }
+    }
+    text_marks_trim(mut codes)
+    return .Some(move codes)
+}
+
+/// Returns the label of the selected option, or the value itself when no option has it.
+/// An absent value is blank. Returns None when options give the value different labels.
+priv fn placement_display_value(widget: Widget) -> Option<str> {
+    let .Some(value) = widget.field.value else { return .Some("") }
+    let count = widget.field.choices.len()
+    for i in 0..count {
+        if widget.field.choices[i].value == value {
+            for j in i + 1..count {
+                if widget.field.choices[j].value == value
+                    && widget.field.choices[j].label != widget.field.choices[i].label {
+                    return .None
+                }
+            }
+            return .Some(widget.field.choices[i].label.clone())
+        }
+    }
+    return .Some(value.clone())
+}
+
+/// Tells whether a format action changes how the value looks, as for dates and amounts.
+priv fn placement_has_format(data: [u8], mut doc: pdf.Doc, widget: Widget) -> bool fails { pdf.Error } {
+    let dicts: Vec<pdf.ObjId> = [widget.dict, widget.owner]
+    for i in 0..dicts.len() {
+        if choice_lookup(data, mut doc, dicts[i], "AA")? is .Some(actions) {
+            if choice_is_dict(doc, actions) && choice_lookup(data, mut doc, actions, "F")?.is_some() {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Reads the shown text. Fails when a font could give a code another meaning.
+priv fn placement_read_text(
+    data: [u8],
+    mut doc: pdf.Doc,
+    stream: PlacementStream,
+    content: [u8],
+) -> PlacementText fails { pdf.Error } {
+    let .Some(shown) = appearance_read_text(content) else {
+        fail .Unsupported { what: "form appearance text" }
+    }
+    let fit: Option<PlacementFit> = .None
+    let measurable = shown.fonts.len() == 1 && !shown.codes.is_empty()
+    for i in 0..shown.fonts.len() {
+        let font = placement_font(data, mut doc, stream.dict, shown.fonts[i])?
+        let known = placement_known_codes(data, mut doc, font)?
+        for j in 0..shown.codes.len() {
+            let code = shown.codes[j].to_u64()
+            // Zero stands for a move, not for a character.
+            if code != 0 && !known[code] {
+                fail .Unsupported { what: "form appearance character" }
+            }
+            if code < 32 || (code >= 127 && code < 160) {
+                measurable = false
+            }
+        }
+        if measurable {
+            // Geometry that cannot be checked must not disable ordinary text comparison.
+            fit = match (try placement_visible_label(data, mut doc, stream.dict, font, content, shown.codes.view_of())) {
+                .Ok(visible) => visible,
+                .Err(_) => .None,
+            }
+        }
+    }
+    return PlacementText {
+        drawn: appearance_shows_text(content),
+        readable: shown.simple && (shown.codes.is_empty() || fit.is_some()),
+        fit: fit,
+        codes: shown.codes.clone(),
+    }
+}
+
+/// Measure using the same standard font metrics used when filling a form.
+priv fn placement_visible_label(
+    data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, font: pdf.ObjId, content: [u8], codes: [u8],
+) -> Option<PlacementFit> fails { pdf.Error } {
+    let .Some(id) = inherited_lookup(data, mut doc, dict, "BBox")? else { return .None }
+    let corners = geometry_numbers(data, mut doc, id, 4)?
+    let box = geometry_box(corners.view_of())?
+    // Leave degenerate boxes to the placement matrix for its precise error.
+    if box.right == box.left || box.top == box.bottom { return .None }
+    if choice_lookup(data, mut doc, font, "Widths")?.is_some()
+        || choice_lookup(data, mut doc, font, "FontDescriptor")?.is_some() {
+        return .None
+    }
+    if choice_lookup(data, mut doc, dict, "Matrix")? is .Some(matrix) {
+        let m = geometry_numbers(data, mut doc, matrix, 6)?
+        if m[0] != 1.0 || m[1] != 0.0 || m[2] != 0.0 || m[3] != 1.0 { return .None }
+    }
+    let widths = appearance_widths(placement_font_entry(data, mut doc, font, "BaseFont")?)?
+    let units = appearance_units(widths.view_of(), codes)
+    return placement_visible_line(content, box, units.to_f64(), appearance_ascent(codes))
+}
+
+/// Shared codes require a single, measurable line inside the appearance box.
+/// A later paint operation can cover an otherwise correct label. Accept only
+/// closing operators after the text. Do not guess at transformed positions.
+priv fn placement_visible_line(content: [u8], box: GeometryBox, units: f64, ascent: f64) -> Option<PlacementFit> {
+    let start: u64 = 0
+    let numbers: Vec<f64> = []
+    let size: f64 = 0.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let positioned = false
+    let started = false
+    let background = false
+    let painted = false
+    let light = false
+    let saved: Vec<bool> = []
+    let white_text = false
+    let invisible = false
+    let contrast = true
+    let foreground = false
+    let shown = false
+    while (start < content.len()) {
+        let .Some(token) = text_marks_token(content, start) else { return .None }
+        start = token.end
+        if token.kind == TEXT_MARKS_END { break }
+        if token.kind != TEXT_MARKS_WORD {
+            if shown || (token.kind != '/' && token.kind != '(') { return .None }
+            continue
+        }
+        let word = content[token.start..token.end]
+        if text_marks_is_number(word) {
+            if word.len() > 32 || numbers.len() >= 6 { return .None }
+            let raw = std.text.from_utf8_slice(word) ?? ""
+            let .Some(text) = choice_decimal_text(raw) else { return .None }
+            let .Ok(number) = try std.num.parse_f64(text) else { return .None }
+            numbers.push(number)
+            continue
+        }
+        if shown {
+            // A later color or text-mode reset does not repaint the string.
+            let single = text_marks_is_word(word, "g") || text_marks_is_word(word, "Tr")
+            if (single && numbers.len() == 1) || (text_marks_is_word(word, "rg") && numbers.len() == 3) {
+                numbers.clear()
+                continue
+            }
+            if !numbers.is_empty() || !(text_marks_is_word(word, "ET") || text_marks_is_word(word, "Q")
+                || text_marks_is_word(word, "EMC")) { return .None }
+            continue
+        }
+        if text_marks_is_word(word, "BT") {
+            if started { return .None }
+            started = true
+        } else if text_marks_is_word(word, "Tf") {
+            if !started || size != 0.0 || numbers.len() != 1 || numbers[0] <= 0.0 { return .None }
+            size = numbers[0]
+        } else if text_marks_is_word(word, "Tm") {
+            if !started || numbers.len() != 6 || numbers[0] != 1.0 || numbers[1] != 0.0
+                || numbers[2] != 0.0 || numbers[3] != 1.0 { return .None }
+            x = numbers[4]
+            y = numbers[5]
+            positioned = true
+        } else if text_marks_is_word(word, "Td") {
+            if !started || numbers.len() != 2 { return .None }
+            x += numbers[0]
+            y += numbers[1]
+            positioned = true
+        } else if text_marks_is_word(word, "Tr") {
+            if numbers.len() != 1 { return .None }
+            invisible = numbers[0] == 3.0 || numbers[0] == 7.0
+        } else if text_marks_is_word(word, "Tj") {
+            if !positioned || size <= 0.0 || (background && !foreground) { return .None }
+            shown = true
+        } else if text_marks_is_word(word, "rg") || text_marks_is_word(word, "g") {
+            // Restrict shared labels to dark text on a light background.
+            let count: u64 = if text_marks_is_word(word, "rg") { 3 } else { 1 }
+            if numbers.len() != count { return .None }
+            let white = true
+            contrast = true
+            for i in 0..count {
+                if numbers[i] < 0.999 { white = false }
+                if started && numbers[i] > 0.45 { contrast = false }
+                if !started && numbers[i] < 0.75 { return .None }
+            }
+            if started {
+                foreground = true
+                white_text = white
+            } else {
+                background = true
+                light = true
+            }
+        } else if !started && text_marks_is_word(word, "q") {
+            if saved.len() >= TEXT_MARKS_MAX_DEPTH { return .None }
+            saved.push(light)
+        } else if !started && text_marks_is_word(word, "Q") {
+            let .Ok(restored) = try saved.pop() else { return .None }
+            light = restored
+        } else if text_marks_is_word(word, "f") || text_marks_is_word(word, "F") {
+            if started || !light || painted { return .None }
+            painted = true
+        } else if started || !(text_marks_is_word(word, "re") || text_marks_is_word(word, "BMC")
+            || text_marks_is_word(word, "EMC") || text_marks_is_word(word, "n")) {
+            return .None
+        }
+        numbers.clear()
+    }
+    invisible = invisible || white_text
+    if !shown || (!contrast && !invisible) { return .None }
+    let ratio = APPEARANCE_MIN_SIZE / size
+    let clipped = x < box.left - APPEARANCE_SLACK || x + size * units / 1000.0 > box.right + APPEARANCE_SLACK
+        || y - size * APPEARANCE_DESCENT < box.bottom - APPEARANCE_SLACK || y + size * ascent > box.top + APPEARANCE_SLACK
+    return .Some(PlacementFit {
+        width: (box.right - box.left) * ratio,
+        height: (box.top - box.bottom) * ratio,
+        hidden: invisible || clipped,
+    })
+}
+
+/// Finds a font in the resources of the appearance itself.
+priv fn placement_font(data: [u8], mut doc: pdf.Doc, form: pdf.ObjId, name: str) -> pdf.ObjId fails { pdf.Error } {
+    let keys: Vec<str> = ["Resources", "Font", name.clone()]
+    let dict = form
+    for i in 0..keys.len() {
+        let entry = choice_lookup(data, mut doc, dict, keys[i])?
+        let .Some(next) = entry else { fail .Unsupported { what: "form appearance font" } }
+        if !choice_is_dict(doc, next) {
+            fail .Unsupported { what: "form appearance font" }
+        }
+        dict = next
+    }
+    return dict
+}
+
+/// Tells for each code whether a standard Latin font shows the same character as Unicode.
+/// Codes 127 to 159 of WinAnsi count as known because no comparable value contains them.
+priv fn placement_known_codes(data: [u8], mut doc: pdf.Doc, font: pdf.ObjId) -> Vec<bool> fails { pdf.Error } {
+    let subtype = placement_font_entry(data, mut doc, font, "Subtype")?
+    if subtype != "Type1" {
+        fail .Unsupported { what: "form appearance font" }
+    }
+    // Only the standard Latin fonts have a width table.
+    let _ = appearance_widths(placement_font_entry(data, mut doc, font, "BaseFont")?)?
+
+    let base = choice_lookup(data, mut doc, font, "Encoding")?
+    let original = choice_lookup(data, mut doc, font, "Encoding")?
+    if original is .Some(encoding) {
+        if choice_is_dict(doc, encoding) {
+            base = choice_lookup(data, mut doc, encoding, "BaseEncoding")?
+        }
+    }
+    let is_win_ansi = false
+    if base is .Some(id) {
+        is_win_ansi = inherited_is_name(data, doc, id, "WinAnsiEncoding")
+        if !is_win_ansi && !inherited_is_name(data, doc, id, "StandardEncoding")
+            && !inherited_is_name(data, doc, id, "MacRomanEncoding") {
+            fail .Unsupported { what: "form appearance font encoding" }
+        }
+    } else if choice_lookup(data, mut doc, font, "FontDescriptor")?.is_some() {
+        // An embedded font may have an encoding of its own.
+        fail .Unsupported { what: "form appearance font encoding" }
+    }
+    let known: Vec<bool> = []
+    let count: u64 = 256
+    for code in 0..count {
+        known.push(code >= 32 && (code < 127 || is_win_ansi))
+    }
+    if original is .Some(encoding) {
+        if choice_is_dict(doc, encoding) {
+            placement_apply_differences(data, mut doc, encoding, mut known)?
+        }
+    }
+    return known
+}
+
+priv fn placement_font_entry(data: [u8], mut doc: pdf.Doc, font: pdf.ObjId, key: str) -> str fails { pdf.Error } {
+    let entry = choice_lookup(data, mut doc, font, key)?
+    let .Some(id) = entry else { fail .Unsupported { what: "form appearance font" } }
+    let .Some(text) = inherited_text(data, doc, id, "form font entry")? else {
+        fail .Unsupported { what: "form appearance font" }
+    }
+    return text.clone()
+}
+
+/// Explicit glyph names override the base encoding in both directions.
+priv fn placement_apply_differences(
+    data: [u8], mut doc: pdf.Doc, encoding: pdf.ObjId, mut known: Vec<bool>,
+) fails { pdf.Error } {
+    let entry = choice_lookup(data, mut doc, encoding, "Differences")?
+    let .Some(list) = entry else { return }
+    let .Array { start, len } = pdf.arena_get(doc.arena, list) else {
+        fail .Unsupported { what: "form appearance font encoding" }
+    }
+    if len.to_u64() > PLACEMENT_MAX_DIFFERENCES {
+        fail .LimitExceeded { what: "form font encoding" }
+    }
+    let glyphs = form_font_glyphs()
+    let code: u64 = 0
+    for i in 0..len.to_u64() {
+        let id = choice_element(data, mut doc, start.to_u64() + i)?
+        if pdf.arena_get(doc.arena, id) is .Int(_) {
+            code = inherited_unsigned(doc, id, "form font code")?
+            continue
+        }
+        let .Some(glyph) = inherited_text(data, doc, id, "form font glyph")? else {
+            fail .Unsupported { what: "form appearance font encoding" }
+        }
+        if code > 255 { fail .Unsupported { what: "form appearance font code" } }
+        known[code] = validate_is_printable(code.to_u32()) && glyphs[code - 32] == glyph
+        code += 1
+    }
+}
+
+
+/// Selects the appearance of a checkbox or radio button from its state.
+priv fn placement_button(
+    data: [u8],
+    mut doc: pdf.Doc,
+    widget: Widget,
+    mut checks: AppearanceChecks,
+) -> Option<PlacementStream> fails { pdf.Error } {
+    let state = placement_state(data, mut doc, widget)?
+    placement_check_state(widget, state)?
+    let found: Option<PlacementStream> = .None
+    let appearance = placement_appearance(data, mut doc, widget.dict)?
+    if appearance is .Some(streams) {
+        let normal = choice_lookup(data, mut doc, streams, "N")?
+        if normal is .Some(states) {
+            // A single stream looks the same in every state.
+            if choice_is_stream(doc, states) {
+                fail .Unsupported { what: "a button with one appearance for all states" }
+            }
+            tree_check_keys(data, doc, states)?
+            found = placement_stream(data, mut doc, states, state)?
+            if state != "Off" {
+                if found is .Some(selected) {
+                    button_check_mark(data, mut doc, states, selected, mut checks)?
+                }
+            }
+        }
+    }
+    if found.is_none() && state != "Off" {
+        fail .Unsupported { what: "a button state without an appearance stream" }
+    }
+    return found
+}
+
+/// Reads the appearance state. It may only be absent when the field is not selected.
+priv fn placement_state(data: [u8], mut doc: pdf.Doc, widget: Widget) -> str fails { pdf.Error } {
+    let entry = choice_lookup(data, mut doc, widget.dict, "AS")?
+    let .Some(id) = entry else {
+        if placement_button_value(widget) != "Off" {
+            fail .Unsupported { what: "a selected button without an appearance state" }
+        }
+        return "Off"
+    }
+    if !(pdf.arena_get(doc.arena, id) is .Name(_)) {
+        fail .InvalidPageTree { msg: "a button appearance state is not a name" }
+    }
+    let .Some(state) = inherited_text(data, doc, id, "button appearance state")? else {
+        fail .InvalidPageTree { msg: "a button appearance state is not text" }
+    }
+    return state.clone()
+}
+
+/// Checks that the appearance state agrees with the field value.
+/// A widget may be off while the value selects one of its siblings. The siblings
+/// are not known here, so a value that no widget of the field offers can pass.
+priv fn placement_check_state(widget: Widget, state: str) fails { pdf.Error } {
+    let value = placement_button_value(widget)
+    if state == value {
+        return
+    }
+    let may_select_sibling = state == "Off"
+        && widget.widget_num != widget.owner_num
+        && !widget.field.choices.is_empty()
+    // Two radio widgets can offer the same value yet select only one member.
+    // check_toggle_groups verifies that the field does have a selected widget.
+    let exclusive = widget.field.kind == "radio" && (widget.flags & RADIO_IN_UNISON) == 0
+    if !may_select_sibling || (!exclusive && placement_offers(widget, value)) {
+        fail .Unsupported { what: "a button whose appearance state conflicts with its value" }
+    }
+}
+
+/// Returns the selected state of the field, where an absent value means `Off`.
+priv fn placement_button_value(widget: Widget) -> str {
+    if widget.field.value is .Some(value) {
+        if !value.is_empty() {
+            return value.clone()
+        }
+    }
+    return "Off"
+}
+
+priv fn placement_offers(widget: Widget, value: str) -> bool {
+    for i in 0..widget.field.choices.len() {
+        if widget.field.choices[i].value == value {
+            return true
+        }
+    }
+    return false
+}
+
+/// Tells whether the field has a value that a reader expects to see.
+priv fn placement_is_filled(widget: Widget) -> bool {
+    // This kind also covers values that are not text, such as multiple selections.
+    if widget.field.kind == "unknown" {
+        return true
+    }
+    let .Some(value) = widget.field.value else { return false }
+    // Choice fields show the label, which may be blank for a real export value.
+    // Options may share an export value, so one visible label is enough.
+    let matched = false
+    for i in 0..widget.field.choices.len() {
+        if widget.field.choices[i].value == value {
+            if !widget.field.choices[i].label.trim().is_empty() {
+                return true
+            }
+            matched = true
+        }
+    }
+    return !matched && !value.trim().is_empty()
+}
+
+/// Loads the appearance dictionary of a widget.
+priv fn placement_appearance(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict: pdf.ObjId,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let appearance = choice_lookup(data, mut doc, dict, "AP")?
+    if appearance is .Some(id) {
+        tree_check_keys(data, doc, id)?
+    }
+    return appearance
+}
+
+/// Loads the form XObject that `key` refers to. A missing object counts as absent.
+priv fn placement_stream(
+    data: [u8],
+    mut doc: pdf.Doc,
+    parent: pdf.ObjId,
+    key: str,
+) -> Option<PlacementStream> fails { pdf.Error } {
+    // Resolving the reference also has to reject a wrong generation.
+    let resolved = choice_lookup(data, mut doc, parent, key)?
+    let .Some(id) = resolved else { return .None }
+    let .Stream { dict: entries, .. } = pdf.arena_get(doc.arena, id) else {
+        fail .Unsupported { what: "a widget appearance that is not a stream" }
+    }
+    let .Some(raw) = tree_raw(data, doc, parent, key) else { return .None }
+    let .Ref { num, gen } = pdf.arena_get(doc.arena, raw) else {
+        fail .InvalidPageTree { msg: "a widget appearance is not an indirect object" }
+    }
+    tree_check_keys(data, doc, entries)?
+    let subtype = inherited_lookup(data, mut doc, entries, "Subtype")?
+    let is_form = false
+    if subtype is .Some(name) {
+        is_form = inherited_is_name(data, doc, name, "Form")
+    }
+    if !is_form {
+        fail .Unsupported { what: "a widget appearance that is not a form XObject" }
+    }
+    return .Some(PlacementStream { number: num, generation: gen, id: id, dict: entries })
+}
+
+/// Decodes the painting instructions of an appearance.
+priv fn placement_content(data: [u8], doc: pdf.Doc, stream: PlacementStream) -> Vec<u8> fails { pdf.Error } {
+    let .Stream { data_src, data_start, data_len, .. } = pdf.arena_get(doc.arena, stream.id) else {
+        fail .InvalidStream { obj_num: stream.number.to_u64() }
+    }
+    let in_file = data_src is .Main
+    if !in_file || data_start > data.len() || data_len > data.len() - data_start {
+        fail .InvalidStream { obj_num: stream.number.to_u64() }
+    }
+    return pdf.decode_stream_with_dict(
+        data,
+        doc.arena,
+        doc.objstm_pool.view_of(),
+        stream.dict,
+        data[data_start..data_start + data_len],
+        PLACEMENT_CONTENT_BYTES,
+    )?
+}
+
+priv fn placement_sample_form(content: str) -> str {
+    return "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length ${content.len()} >>\nstream\n${content}\nendstream"
+}
+
+/// Selects the appearance of object 4, a widget with the given entries.
+/// Object 5 is `parent`. Object 6 shows text, object 7 draws only a box and
+/// object 8 is a stream but not a form XObject.
+priv fn placement_sample(entries: str, parent: str) -> Option<Placement> fails { pdf.Error } {
+    let bytes = inherited_sample_pdf([
+        "<< /Subtype /Widget /Rect [0 0 10 10] $entries >>",
+        parent.clone(),
+        placement_sample_form("/Tx BMC BT /Helv 9 Tf (x) Tj ET EMC"),
+        placement_sample_form("/Tx BMC 0 0 9 9 re S BT () Tj ET EMC"),
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ])
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let widget = describe_widget(bytes.view_of(), mut doc, 1, 4, dict)?
+    let checks = start_appearance_checks()
+    return placement(bytes.view_of(), mut doc, widget, mut checks)?
+}
+
+/// Returns the number of the selected object, "none" or the class of the failure.
+priv fn placement_outcome(entries: str, parent: str) -> str {
+    return match (try placement_sample(entries, parent)) {
+        .Ok(found) => placement_label(found),
+        .Err(error) => match (error) {
+            .Unsupported { .. } => "unsupported",
+            .InvalidPageTree { .. } => "malformed",
+            _ => "other",
+        },
+    }
+}
+
+priv fn placement_label(found: Option<Placement>) -> str {
+    let .Some(selected) = found else { return "none" }
+    return "${selected.number}"
+}
+
+/// Selects the appearance of a merged field.
+priv fn placement_merged(entries: str) -> str {
+    return placement_outcome("/T (a) $entries", "null")
+}
+
+/// Selects the appearance of a radio widget that offers `x`, in a group with this value.
+priv fn placement_radio(entries: str, value: str) -> str {
+    return placement_outcome(
+        "/Parent 5 0 R /AP << /N << /x 6 0 R /Off 7 0 R >> >> $entries",
+        "<< /T (a) /FT /Btn /Ff 32768 $value /Kids [4 0 R] >>",
+    )
+}
+
+/// Checks objects 4 and 5, two widgets with the given entries, with the same checks.
+/// Object 6 is an appearance that runs `show` and object 7 is its Helvetica font.
+priv fn placement_check_pair(first: str, second: str, flat: bool, show: str, font: str) fails { pdf.Error } {
+    let content = "/Tx BMC BT /F0 9 Tf 2 5 Td ${show} ET EMC"
+    let bytes = inherited_sample_pdf([
+        "<< /Subtype /Widget /Rect [0 0 180 20] /T (a) $first >>",
+        "<< /Subtype /Widget /Rect [0 0 180 20] /T (b) $second >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 180 20] /Resources << /Font << /F0 7 0 R >> >> /Length ${content.len()} >>\nstream\n${content}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica $font >>",
+    ])
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let first_dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let first_widget = describe_widget(bytes.view_of(), mut doc, 1, 4, first_dict)?
+    let second_dict = pdf.get_obj(bytes.view_of(), mut doc, 5)?
+    let second_widget = describe_widget(bytes.view_of(), mut doc, 1, 5, second_dict)?
+    let checks = start_appearance_checks()
+    if flat {
+        let _ = placement(bytes.view_of(), mut doc, first_widget, mut checks)?
+        let _ = placement(bytes.view_of(), mut doc, second_widget, mut checks)?
+    } else {
+        placement_check_untouched(bytes.view_of(), mut doc, first_widget, mut checks)?
+        placement_check_untouched(bytes.view_of(), mut doc, second_widget, mut checks)?
+    }
+}
+
+priv fn placement_pair_outcome(first: str, second: str, flat: bool, show: str, font: str) -> str {
+    return match (try placement_check_pair(first, second, flat, show, font)) {
+        .Ok(_) => "accepted",
+        .Err(error) => match (error) {
+            .Unsupported { what } => if what == "form text appearance does not match its value" { "stale" } else { "unsupported" },
+            _ => "other",
+        },
+    }
+}
+
+/// Entries of a text widget that uses the shared appearance.
+priv fn placement_text_entries(value: str) -> str {
+    return "/FT /Tx /V $value /AP << /N 6 0 R >>"
+}
+
+/// Checks one value both for flattening and for an untouched field. Both must agree.
+priv fn placement_text_outcome(value: str, show: str, font: str) -> str {
+    return placement_both_outcome(placement_text_entries(value), show, font)
+}
+
+/// Checks a combo widget with these flags and entries that uses the shared appearance.
+priv fn placement_combo_outcome(flags: u64, entries: str, show: str) -> str {
+    return placement_both_outcome("/FT /Ch /Ff ${flags} $entries /AP << /N 6 0 R >>", show, "")
+}
+
+priv fn placement_both_outcome(entries: str, show: str, font: str) -> str {
+    let flat = placement_pair_outcome(entries, "/FT /Tx", true, show, font)
+    let untouched = placement_pair_outcome(entries, "/FT /Tx", false, show, font)
+    if flat != untouched {
+        return "different"
+    }
+    return flat
+}
+
+test "placement refuses text that differs from the value" {
+    let accent = "/Encoding << /Differences [233 /eacute] >>"
+    assert(placement_text_outcome("(Bob)", "<4A6F73E9> Tj", accent) == "stale")
+    assert(placement_text_outcome("(Jos\\351)", "<4A6F73E9> Tj", accent) == "accepted")
+    let repeated = "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [45 /hyphen] >>"
+    assert(placement_text_outcome("(Bob-Tan)", "(Alice-Young) Tj", repeated) == "stale")
+    assert(placement_text_outcome("(Bob-Tan)", "(Bob-Tan) Tj", repeated) == "accepted")
+    let font = "/Encoding /WinAnsiEncoding"
+    assert(placement_text_outcome("(Bob Tan)", "<426F622054616E> Tj", font) == "accepted")
+    assert(placement_text_outcome("(Bob Tan)", "[(Bob) -250 (Tan)] TJ", font) == "accepted")
+    assert(placement_text_outcome("(Jos\\351)", "<4A6F73E9> Tj", font) == "accepted")
+    assert(placement_text_outcome("(Bob Tan)", "<416C69636520596F756E67> Tj", font) == "stale")
+    assert(placement_text_outcome("(Bob Tan)", "(Alice Young) Tj", font) == "stale")
+    assert(placement_text_outcome("(Bob Tan)", "[(Alice) -250 (Young)] TJ", font) == "stale")
+    assert(placement_text_outcome("(Bob Tan)", "(Alice Young) Tj", "") == "stale")
+    assert(placement_text_outcome("()", "(Alice Young) Tj", "") == "stale")
+}
+
+test "placement compares a shared appearance with every value" {
+    let bob = placement_text_entries("(Bob Tan)")
+    let alice = placement_text_entries("(Alice Young)")
+    let choice = "/FT /Ch /Ff 131072 /Opt [[(x) (Bob Tan)]] /V (x) /AP << /N 6 0 R >>"
+    let modes: Vec<bool> = [true, false]
+    for i in 0..modes.len() {
+        assert(placement_pair_outcome(bob, bob, modes[i], "(Bob Tan) Tj", "") == "accepted")
+        assert(placement_pair_outcome(bob, alice, modes[i], "(Bob Tan) Tj", "") == "stale")
+        assert(placement_pair_outcome(choice, alice, modes[i], "(Bob Tan) Tj", "") == "stale")
+        assert(placement_pair_outcome(choice, bob, modes[i], "(Bob Tan) Tj", "") == "accepted")
+        assert(placement_pair_outcome(bob, choice, modes[i], "(Bob Tan) Tj", "") == "accepted")
+        assert(placement_pair_outcome(alice, choice, modes[i], "(Alice Young) Tj", "") == "stale")
+        assert(placement_pair_outcome(choice, choice, modes[i], "(Other) Tj", "") == "stale")
+    }
+}
+
+test "placement refuses a combo that shows another option" {
+    let plain = "/Opt [(Harbour walk) (Studio tour)]"
+    assert(placement_combo_outcome(131072, "$plain /V (Harbour walk)", "(Harbour walk) Tj") == "accepted")
+    assert(placement_combo_outcome(131072, "$plain /V (Harbour walk)", "(Studio tour) Tj") == "stale")
+    assert(placement_combo_outcome(131072, "$plain /V (Harbour walk)", "(harbour walk) Tj") == "stale")
+    // An absent value is blank.
+    assert(placement_combo_outcome(131072, plain, "() Tj") == "accepted")
+    assert(placement_combo_outcome(131072, plain, "(Studio tour) Tj") == "stale")
+    // The label is shown, not the export value.
+    let pairs = "/Opt [[(h) (Harbour walk)] [(s) (Studio tour)] [() (Choose one)] [(b) ( )]]"
+    assert(placement_combo_outcome(131072, "$pairs /V (h)", "(Harbour walk) Tj") == "accepted")
+    assert(placement_combo_outcome(131072, "$pairs /V (h)", "(Studio tour) Tj") == "stale")
+    assert(placement_combo_outcome(131072, "$pairs /V (h)", "(h) Tj") == "stale")
+    // No selection and an explicitly selected empty export are distinct.
+    assert(placement_combo_outcome(131072, pairs, "(Choose one) Tj") == "stale")
+    assert(placement_combo_outcome(131072, "$pairs /V ()", "(Choose one) Tj") == "accepted")
+    assert(placement_combo_outcome(131072, "$pairs /V ()", "(Studio tour) Tj") == "stale")
+    assert(placement_combo_outcome(131072, "$pairs /V (b)", "() Tj") == "accepted")
+    assert(placement_combo_outcome(131072, "$pairs /V (b)", "(Studio tour) Tj") == "stale")
+}
+
+test "placement compares combos with other flags" {
+    // An editable combo may hold a value that is not an option.
+    let custom = "/Opt [(Harbour walk)] /V (Own idea)"
+    assert(placement_combo_outcome(393216, custom, "(Own idea) Tj") == "accepted")
+    assert(placement_combo_outcome(393216, custom, "(Harbour walk) Tj") == "stale")
+    // Bit 8192 marks a password only in text fields.
+    assert(placement_combo_outcome(139264, custom, "(Harbour walk) Tj") == "stale")
+}
+
+test "placement leaves choices that it cannot compare" {
+    let options = "/Opt [(Harbour walk) (Studio tour)] /V (Harbour walk)"
+    let list = "/FT /Ch $options /AP << /N 6 0 R >>"
+    assert(placement_both_outcome(list, "(Harbour walk) Tj 0 -9 Td (Studio tour) Tj", "") == "accepted")
+    let combo = "/FT /Ch /Ff 131072 $options /AP << /N 6 0 R >>"
+    assert(placement_both_outcome(combo, "(Xyz) Tj", "/FontDescriptor << >>") == "accepted")
+    assert(placement_combo_outcome(131072, "$options /AA << /F << /S /JavaScript >> >>", "(Walk) Tj") == "accepted")
+}
+
+test "placement requires a matching index for different labels with one export" {
+    let repeated = "/Opt [[(x) (Harbour walk)] [(x) (Studio tour)]] /V (x)"
+    let drawing = "(Studio tour) Tj"
+    assert(placement_combo_outcome(131072, "$repeated /I [1]", drawing) == "accepted")
+    assert(placement_combo_outcome(131072, "$repeated /I [0]", drawing) == "stale")
+    assert(placement_combo_outcome(131072, "$repeated /I [1]", "(Other) Tj") == "stale")
+    let selected = "$repeated /I [1]"
+    assert(placement_combo_outcome(131072, selected, "(Studio tour) Tj /Fm Do") == "unsupported")
+    assert(placement_combo_outcome(131072, "$selected /AA << /F << /S /JavaScript >> >>", drawing) == "unsupported")
+    let combo = "/FT /Ch /Ff 131072 $selected /AP << /N 6 0 R >>"
+    assert(placement_both_outcome(combo, drawing, "/FontDescriptor << >>") == "unsupported")
+    let blank = "/Opt [[(x) ()] [(x) (Studio tour)]] /V (x)"
+    assert(placement_combo_outcome(131072, "$blank /I [0]", "() Tj") == "accepted")
+    assert(placement_combo_outcome(131072, "$blank /I [1]", "() Tj") == "stale")
+    let spacing = "/Opt [[(x) (Room 12)] [(x) (Room 1 2)]] /V (x) /I [1]"
+    assert(placement_combo_outcome(131072, spacing, "[(Room 1) -250 (2)] TJ") == "unsupported")
+    assert(placement_combo_outcome(131072, spacing, "(Room 1 2) Tj") == "accepted")
+    assert(placement_combo_outcome(131072, selected, "3 Tr (Studio tour) Tj") == "unsupported")
+    assert(placement_combo_outcome(131072, selected, "(Studio tour) Tj BI /W 1 /H 1 ID X EI") == "unsupported")
+    assert(placement_combo_outcome(131072, spacing, "[(Room 1 ) 278 (2)] TJ") == "unsupported")
+    assert(placement_combo_outcome(131072, spacing, "(Room 1 ) Tj -3.336 0 Td (2) Tj") == "unsupported")
+    assert(placement_combo_outcome(131072, spacing, "-3.336 Tw (Room 1 2) Tj") == "unsupported")
+    assert(placement_combo_outcome(131072, spacing, "(Room 1    2) Tj") == "unsupported")
+    let wide = "/Opt [[(x) (Room 1 2)] [(x) (Room 1    2)]] /V (x) /I [1]"
+    assert(placement_combo_outcome(131072, wide, "(Room 1 2) Tj") == "unsupported")
+    let bad = ["", "/I []", "/I [0 1]", "/I [-1]", "/I [2]", "/I [1.5]", "/I 1", "/I [(1)]"]
+    for i in 0..bad.len() {
+        assert(placement_combo_outcome(131072, "$repeated ${bad[i]}", drawing) == "unsupported")
+    }
+    let same = "/Opt [[(x) (Studio tour)] [(x) (Studio tour)]] /V (x)"
+    assert(placement_combo_outcome(131072, same, drawing) == "accepted")
+}
+
+test "placement lets a submitted value replace a stale combo" {
+    let content = "/Tx BMC BT /F0 9 Tf (Studio tour) Tj ET EMC"
+    let bytes = inherited_sample_pdf([
+        "<< /Subtype /Widget /Rect [0 0 10 10] /T (a) /FT /Ch /Ff 131072 /Opt [(Harbour walk) (Studio tour)] /V (Harbour walk) /AP << /N 5 0 R >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /Font << /F0 6 0 R >> >> /Length ${content.len()} >>\nstream\n${content}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ])
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let dict = pdf.get_obj(bytes.view_of(), mut doc, 4)?
+    let widgets: Vec<Widget> = []
+    widgets.push(describe_widget(bytes.view_of(), mut doc, 1, 4, dict)?)
+    let values: Map<str, str> = Map.new()
+    values.insert("buddy", "Sam")
+    let refused = match (try check_untouched_text(bytes.view_of(), mut doc, widgets.view_of(), values)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert(refused)
+    values.insert("a", "Studio tour")
+    check_untouched_text(bytes.view_of(), mut doc, widgets.view_of(), values)?
+}
+
+test "placement leaves text that it cannot compare" {
+    // The value is not Latin text.
+    assert(placement_text_outcome("<FEFF01410075006B00610073007A>", "(Alice) Tj", "") == "accepted")
+    // These codes need not mean the same characters as in Unicode.
+    assert(placement_text_outcome("(Bob)", "(Xyz) Tj", "/FontDescriptor << >>") == "accepted")
+    assert(placement_text_outcome("(Bob)", "(Xyz) Tj", "/Encoding /Identity-H") == "accepted")
+    assert(placement_text_outcome("(Bob)", "(X) Tj", "/Encoding << /Differences [88 /B] >>") == "accepted")
+    assert(placement_text_outcome("(Bob)", "(Xyz) Tj", "/Encoding << /Differences [39 /quotesingle 128 /bullet] >>") == "stale")
+    // A format action may change the look of the value.
+    assert(placement_text_outcome("(1000) /AA << /F << /S /JavaScript >> >>", "(1,000.00) Tj", "") == "accepted")
+    assert(placement_text_outcome("(1000)", "(1,000.00) Tj", "") == "stale")
+}
+
+test "placement leaves untouched text without visible text" {
+    let hidden = placement_text_entries("(Bob Tan) /F 2")
+    assert(placement_pair_outcome(hidden, hidden, false, "(Alice) Tj", "") == "accepted")
+    let absent = "/FT /Tx /V (Bob Tan)"
+    assert(placement_pair_outcome(absent, absent, false, "(Alice) Tj", "") == "accepted")
+    assert(placement_pair_outcome(absent, absent, true, "(Alice) Tj", "") == "unsupported")
+    let filled = placement_text_entries("(Bob Tan)")
+    assert(placement_pair_outcome(filled, filled, false, "() Tj", "") == "accepted")
+}
+
+test "placement selects the stream of filled fields" {
+    let found = placement_sample("/T (a) /FT /Tx /V (x) /F 4 /AP << /N 6 0 R >>", "null")?
+    let .Some(selected) = found else {
+        assert(false)
+        return
+    }
+    assert(selected.number == 6)
+    assert(selected.generation == 0)
+    assert(!selected.matrix.is_empty())
+    assert(placement_merged("/FT /Ch /Ff 131072 /Opt [(x)] /V (x) /AP << /N 6 0 R >>") == "6")
+    assert(placement_merged("/FT /Ch /Ff 2097152 /Opt [(x) (y)] /V [(x) (y)] /AP << /N 6 0 R >>") == "6")
+}
+
+test "placement keeps the stream of unfilled fields" {
+    assert(placement_merged("/FT /Tx /AP << /N 7 0 R >>") == "7")
+    assert(placement_merged("/FT /Btn /Ff 65536 /AP << /N 7 0 R >>") == "7")
+}
+
+test "placement allows only blank fields without a stream" {
+    let shared = "/FT /Ch /Ff 131072 /V (x)"
+    assert(placement_merged("$shared /Opt [[(x) ( )] [(x) (Tour)]] /AP << /N 7 0 R >>") == "unsupported")
+    assert(placement_merged("$shared /Opt [[(x) ( )] [(x) (Studio tour)]] /I [1]") == "unsupported")
+    assert(placement_merged("$shared /Opt [[(x) (Studio tour)] [(x) ( )]] /I [0]") == "unsupported")
+    assert(placement_merged("$shared /Opt [[(x) ( )] [(x) ()]]") == "unsupported")
+    assert(placement_merged("$shared /Opt [[(x) ()] [(x) ()]]") == "none")
+    assert(placement_merged("/FT /Tx") == "none")
+    assert(placement_merged("/FT /Tx /V () /AP << >>") == "none")
+    assert(placement_merged("/FT /Ch /Ff 131072 /Opt [(x)]") == "none")
+    assert(placement_merged("/FT /Tx /V (x)") == "unsupported")
+    assert(placement_merged("/FT /Tx /V (x) /AP << /N 99 0 R >>") == "unsupported")
+    assert(placement_merged("/FT /Ch /Opt [(x)]") == "unsupported")
+    assert(placement_merged("/FT /Ch /Ff 2097152 /Opt [(x) (y)] /V [(x) (y)]") == "unsupported")
+    assert(placement_merged("/FT /Btn /Ff 65536") == "unsupported")
+}
+
+test "placement refuses a combo with an unshown default or index" {
+    let combo = "/FT /Ch /Ff 131072 /Opt [(x) (y)]"
+    let message = match (try placement_sample("/T (a) $combo /DV (x)", "null")) {
+        .Ok(_) => "accepted",
+        .Err(error) => match (error) {
+            .Unsupported { what } => what.clone(),
+            _ => "other",
+        },
+    }
+    assert(message == "flattening form widgets without an appearance")
+    assert(placement_merged("$combo /DV (x) /AP << /N 99 0 R >>") == "unsupported")
+    assert(placement_merged("$combo /I [1]") == "unsupported")
+    // The default comes from the field, through an unnamed parent or from a group.
+    assert(placement_outcome("/Parent 5 0 R", "<< /T (a) $combo /DV (x) >>") == "unsupported")
+    assert(placement_outcome("/Parent 5 0 R", "<< /Parent << /T (a) $combo /DV (x) >> >>") == "unsupported")
+    assert(placement_outcome("/T (a) /Parent 5 0 R", "<< /T (g) $combo /DV (x) >>") == "unsupported")
+    assert(placement_outcome("/Parent 5 0 R", "<< /T (a) $combo /I [0] >>") == "unsupported")
+    // Nothing is declared here, or the current value is explicitly blank.
+    assert(placement_outcome("/Parent 5 0 R", "<< /T (a) $combo >>") == "none")
+    assert(placement_merged("$combo /DV null /I []") == "none")
+    assert(placement_merged("$combo /V () /DV (x)") == "none")
+    // A normal appearance is still used.
+    assert(placement_merged("$combo /DV (x) /AP << /N 7 0 R >>") == "7")
+}
+
+test "placement refuses filled fields with a blank stream" {
+    assert(placement_merged("/FT /Tx /V (x) /AP << /N 7 0 R >>") == "unsupported")
+    // The selected option has a blank label, so a blank stream is right.
+    assert(placement_merged("/FT /Ch /Ff 131072 /Opt [[(x) ( )]] /V (x) /AP << /N 7 0 R >>") == "7")
+}
+
+test "placement refuses unusable streams" {
+    assert(placement_merged("/FT /Tx /AP << /N 8 0 R >>") == "unsupported")
+    assert(placement_merged("/FT /Tx /AP << /N << /x 6 0 R >> >>") == "unsupported")
+    assert(placement_merged("/FT /Tx /AP 7") == "malformed")
+    assert(placement_merged("/FT /Tx /AP << /N 6 0 R /N 7 0 R >>") != "6")
+    // Object 6 has generation zero.
+    assert(placement_merged("/FT /Tx /V (x) /AP << /N 6 1 R >>") != "6")
+}
+
+test "placement refuses widgets that are not plainly visible" {
+    let refused: Vec<u64> = [1, 2, 6, 8, 16, 32, 36, 256, 1024]
+    for i in 0..refused.len() {
+        assert(placement_merged("/FT /Tx /V (x) /AP << /N 6 0 R >> /F ${refused[i]}") == "unsupported")
+    }
+    assert(placement_merged("/FT /Tx /F 2") == "unsupported")
+    assert(placement_merged("/FT /Tx /AP << /N 6 0 R >> /OC << /Type /OCG >>") == "unsupported")
+    assert(placement_merged("/FT /Tx /AP << /N 6 0 R >> /F (x)") == "malformed")
+    let accepted: Vec<u64> = [0, 4, 68, 132, 516]
+    for i in 0..accepted.len() {
+        assert(placement_merged("/FT /Tx /V (x) /AP << /N 6 0 R >> /F ${accepted[i]}") == "6")
+    }
+}
+
+test "placement follows the state of a checkbox" {
+    let states = "/FT /Btn /AP << /N << /Yes 6 0 R /Off 7 0 R >> >>"
+    assert(placement_merged("$states /V /Yes /AS /Yes") == "6")
+    assert(placement_merged("$states /V /Off /AS /Off") == "7")
+    assert(placement_merged("$states /AS /Off") == "7")
+    assert(placement_merged("$states") == "7")
+    assert(placement_merged("/FT /Btn /AS /Off /AP << /N << /Yes 6 0 R >> >>") == "none")
+    assert(placement_merged("/FT /Btn") == "none")
+}
+
+test "placement refuses conflicting and unknown button states" {
+    let states = "/FT /Btn /AP << /N << /Yes 6 0 R /Off 7 0 R >> >>"
+    assert(placement_merged("$states /V /Yes /AS /Off") == "unsupported")
+    assert(placement_merged("$states /V /Off /AS /Yes") == "unsupported")
+    assert(placement_merged("$states /AS /Yes") == "unsupported")
+    assert(placement_merged("$states /V /Yes") == "unsupported")
+    assert(placement_merged("$states /V /No /AS /No") == "unsupported")
+    assert(placement_merged("$states /V /No /AS /Off") == "unsupported")
+    assert(placement_merged("$states /AS (Off)") == "malformed")
+    assert(placement_merged("/FT /Btn /AS /Off /AP << /N 6 0 R >>") == "unsupported")
+}
+
+test "placement lets a radio value select a sibling" {
+    assert(placement_radio("/AS /x", "/V /x") == "6")
+    assert(placement_radio("/AS /Off", "/V /y") == "7")
+    assert(placement_radio("/AS /Off", "") == "7")
+    assert(placement_radio("/AS /Off", "/V /x") == "7")
+    assert(placement_radio("/AS /x", "/V /y") == "unsupported")
+    assert(placement_radio("", "/V /y") == "unsupported")
+    // Without any selected state the widget may be the one that the value means.
+    let owner = "<< /T (a) /FT /Btn /Ff 32768 /V /x /Kids [4 0 R] >>"
+    assert(placement_outcome("/Parent 5 0 R /AS /Off", owner) == "unsupported")
+}
+
+test "placement finds text and nested forms in content" {
+    assert(appearance_shows_text(std.bytes.of_str("BT (a) Tj ET").view_of()))
+    assert(appearance_shows_text(std.bytes.of_str("BT [<41>] TJ ET").view_of()))
+    assert(appearance_shows_text(std.bytes.of_str("q /Fm0 Do").view_of()))
+    assert(!appearance_shows_text(std.bytes.of_str("").view_of()))
+    assert(!appearance_shows_text(std.bytes.of_str("/Tx << /MCID 0 >> BDC BT () Tj <> Tj ET EMC").view_of()))
+    assert(!appearance_shows_text(std.bytes.of_str("/Done gs /Do gs").view_of()))
+}

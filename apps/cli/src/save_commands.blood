@@ -1,14 +1,45 @@
 namespace cli
 
 priv fn is_save_command(name: str) -> bool {
-    name == "settings"
+    name == "settings" || name == "forms" || name == "security"
 }
 
 priv fn run_save_command(args: [str], json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, output.Publication, output.CancelGate } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, output.Publication, output.CancelGate } {
+    if args[0] == "forms" { return forms_command(args, json) }
+    if args[0] == "security" {
+        return security_command(args, json)
+    }
     save_settings(args, json)
 }
 
-priv fn save_help() needs { std.sys.Stdio } {
-    line("  settings save FILE OPTIONS... [--json] saves reusable target, compression and photo options.")
+priv fn save_help() -> str {
+    let lines: Vec<str> = [
+        "  settings save FILE OPTIONS... [--json] saves reusable target, compression and photo options.",
+        "  forms inspect INPUT [--check-fill] [--json] lists widgets and optionally checks for fill restrictions.",
+        "  forms validate INPUT --values FILE [--json] checks answers and builds a copy in memory.",
+        "  forms fill INPUT --values FILE --out NEW.pdf [--json] saves an editable copy with its history.",
+        "  forms flatten INPUT --out NEW.pdf [--json] makes the current answers static and keeps prior revisions.",
+        "  forms label INPUT [--header TEXT] [--footer TEXT] [--numbers] [--start N] --out NEW.pdf [--json]",
+        "    Adds printable ASCII text or page numbers to every page. With --numbers, N defaults to 1 (1 to 999999).",
+        security_help(),
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let (args, json) = command_arguments()
+    if !args.is_empty() && is_save_command(args[0]) {
+        provide { output.Publication } {
+            if output.Publication.watch() != 0 {
+                return reply(json, error_json("output_error", "write_failed", ""), "Could not monitor cancellation", 4)
+            }
+            provide { output.SignalGate } {
+                return run_save_command(args.view_of(), json)
+            }
+        }
+    }
+    provide { output.Publication, photocodec.PhotoDecoder, std.tasks.PoolTasks } {
+        provide { output.SignalGate } { run_common(move args, json) }
+    }
 }

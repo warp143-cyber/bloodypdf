@@ -1,0 +1,314 @@
+namespace forms
+
+/// What one page needs to paint its widget appearances as page content.
+priv struct PageOverlay {
+    /// Complete resource dictionary or an indirect reference to one.
+    priv resources: Vec<u8>,
+    /// Painting commands for an uncompressed content stream.
+    priv drawing: Vec<u8>,
+}
+
+priv struct OverlayPlan {
+    priv resources: Vec<u8>,
+    priv commands: Vec<str>,
+}
+
+priv fn overlay_commands(commands: [str]) -> Vec<u8> {
+    let drawing = std.bytes.Bytes.new()
+    for i in 0..commands.len() {
+        drawing.push_str(commands[i])
+    }
+    return drawing.into_vec()
+}
+
+/// One painting instruction per appearance, in the same order as the input.
+/// Commands on different pages share a namespace if the source resources match.
+priv fn group_overlay(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.PageInfo,
+    objects: [Placement],
+) -> OverlayPlan fails { pdf.Error } {
+    if objects.len() > TREE_NODES {
+        fail .LimitExceeded { what: "flattened form widgets" }
+    }
+    let initial = pdf.arena_mark(doc.arena)
+    let resources = overlay_source(data, mut doc, page.inh_resources)?
+    check_form_arena(doc, initial)?
+    if objects.is_empty() {
+        return OverlayPlan {
+            resources: overlay_dict(data, doc, resources, [], [])?,
+            commands: [],
+        }
+    }
+    let xobjects: Option<pdf.ObjId> = .None
+    if resources is .Some(id) {
+        // A repeated XObject key would lose entries when it is replaced below.
+        tree_check_keys(data, doc, id)?
+        let raw = tree_raw(data, doc, id, "XObject")
+        xobjects = overlay_source(data, mut doc, raw)?
+        check_form_arena(doc, initial)?
+    }
+
+    let taken = overlay_names(data, doc, xobjects)
+    let entries = std.bytes.Bytes.new()
+    let commands: Vec<str> = []
+    let next: u64 = 1
+    for i in 0..objects.len() {
+        let number = objects[i].number
+        let generation = objects[i].generation
+        if number == 0 {
+            fail .InvalidPageTree { msg: "a form appearance has object number zero" }
+        }
+        let name = "BPForm$next"
+        while taken.contains(name) {
+            next += 1
+            name = "BPForm$next"
+        }
+        next += 1
+        if i > 0 {
+            entries.push_str(" ")
+        }
+        entries.push_str("/$name $number $generation R")
+        commands.push("q ${objects[i].matrix} cm /$name Do Q\n")
+    }
+
+    let merged = overlay_dict(data, doc, xobjects, [], entries.view_of())?
+    let extra = std.bytes.Bytes.new()
+    extra.push_str("/XObject ")
+    extra.push_bytes(merged.view_of())
+    return OverlayPlan {
+        resources: overlay_dict(data, doc, resources, ["XObject"], extra.view_of())?,
+        commands: move commands,
+    }
+}
+
+/// Resolves an optional dictionary. A null value counts as absent.
+priv fn overlay_source(
+    data: [u8],
+    mut doc: pdf.Doc,
+    value: Option<pdf.ObjId>,
+) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(raw) = value else { return .None }
+    let id = pdf.resolve_obj(data, mut doc, raw)?
+    if pdf.arena_get(doc.arena, id) is .Null {
+        return .None
+    }
+    let .Dict { len, .. } = pdf.arena_get(doc.arena, id) else {
+        fail .InvalidPageTree { msg: "page resources are not a dictionary" }
+    }
+    if len.to_u64() > FORM_DICT_MAX_ENTRIES {
+        fail .LimitExceeded { what: "page resource entries" }
+    }
+    return .Some(id)
+}
+
+/// Patches the source dictionary, or starts a new one when there is none.
+priv fn overlay_dict(
+    data: [u8],
+    doc: pdf.Doc,
+    source: Option<pdf.ObjId>,
+    omitted: [str],
+    extra: [u8],
+) -> Vec<u8> fails { pdf.Error } {
+    if source is .Some(id) {
+        return patched_dict(data, doc, id, omitted, extra)?
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<<")
+    if extra.len() > 0 {
+        out.push_str(" ")
+        out.push_bytes(extra)
+    }
+    out.push_str(" >>")
+    return out.into_vec()
+}
+
+/// Collects the decoded keys of an optional dictionary.
+/// Lossy conversion is safe here because the generated names are plain ASCII.
+priv fn overlay_names(data: [u8], doc: pdf.Doc, source: Option<pdf.ObjId>) -> Map<str, bool> {
+    let names: Map<str, bool> = Map.new()
+    let .Some(id) = source else { return names }
+    let .Dict { start, len } = pdf.arena_get(doc.arena, id) else { return names }
+    for i in 0..len.to_u64() {
+        let name = pdf.span_to_str_lossy(
+            data,
+            doc.arena.pool(),
+            doc.objstm_pool.view_of(),
+            doc.arena.entries()[start.to_u64() + i].key,
+        )
+        names.insert(move name, true)
+    }
+    return names
+}
+
+/// Single-page fixture for checking the shared resource and command plan.
+priv fn flattened_overlay(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page: pdf.PageInfo,
+    objects: [Placement],
+) -> PageOverlay fails { pdf.Error } {
+    let plan = group_overlay(data, mut doc, page, objects)?
+    let drawing = overlay_commands(plan.commands.view_of())
+    return PageOverlay { resources: plan.resources, drawing: move drawing }
+}
+
+/// Builds a one page PDF. Object 4 is an appearance and object 5 holds `extra`.
+priv fn overlay_sample_pdf(tree_entries: str, page_entries: str, extra: str) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] $tree_entries >>",
+        "<< /Type /Page /Parent 2 0 R $page_entries >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 0 >>\nstream\n\nendstream",
+        extra.clone(),
+    ]
+    let out = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    for i in 0..objects.len() {
+        let offset = "${out.len()}"
+        for _ in offset.len()..10 {
+            entries.push_str("0")
+        }
+        entries.push_str("${offset} 00000 n \n")
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    out.push_str("xref\n0 6\n0000000000 65535 f \n")
+    out.push_bytes(entries.view_of())
+    out.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    return out.into_vec()
+}
+
+/// Places object `number` `count` times, moved right by its position in the list.
+priv fn overlay_sample_placements(count: u64, number: u32) -> Vec<Placement> {
+    let placements: Vec<Placement> = []
+    for i in 0..count {
+        placements.push(Placement { number: number, generation: 0, matrix: "1 0 0 1 $i 0" })
+    }
+    return placements
+}
+
+priv fn overlay_sample(
+    tree_entries: str,
+    page_entries: str,
+    extra: str,
+    placements: [Placement],
+) -> PageOverlay fails { pdf.Error } {
+    let bytes = overlay_sample_pdf(tree_entries, page_entries, extra)
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let pages = pdf.collect_pages_strict(bytes.view_of(), mut doc)?
+    assert(pages.len() == 1)
+    return flattened_overlay(bytes.view_of(), mut doc, pages[0], placements)?
+}
+
+/// Builds an overlay for a page that has no resources at all.
+priv fn overlay_bare_sample(placements: [Placement]) -> PageOverlay fails { pdf.Error } {
+    let bytes = overlay_sample_pdf("", "", "null")
+    let doc = pdf.parse_doc(bytes.view_of())?
+    let page = pdf.PageInfo {
+        obj_num: 3,
+        gen: 0,
+        has_mediabox: false,
+        has_cropbox: false,
+        has_resources: false,
+        has_rotate: false,
+        inh_mediabox: .None,
+        inh_cropbox: .None,
+        inh_resources: .None,
+        inh_rotate: .None,
+    }
+    return flattened_overlay(bytes.view_of(), mut doc, page, placements)?
+}
+
+/// Returns "ok" or the class of the failure for a page with these resources.
+priv fn overlay_outcome(resources: str, placements: [Placement]) -> str {
+    return match (try overlay_sample("", "/Resources $resources", "null", placements)) {
+        .Ok(_) => "ok",
+        .Err(error) => match (error) {
+            .InvalidPageTree { .. } => "malformed",
+            .LimitExceeded { .. } => "limit",
+            _ => "other",
+        },
+    }
+}
+
+test "overlay keeps page resources and paints one appearance" {
+    let page = "/Resources << /Font << /F1 5 0 R >> /XObject << /Im0 4 0 R >> /ProcSet [/PDF] >>"
+    let overlay = overlay_sample("", page, "<< >>", overlay_sample_placements(1, 4))?
+    let expected = "<< /Font << /F1 5 0 R >> /ProcSet [/PDF] /XObject << /Im0 4 0 R /BPForm1 4 0 R >> >>"
+    assert(overlay.resources == std.bytes.of_str(expected))
+    assert(overlay.drawing == std.bytes.of_str("q 1 0 0 1 0 0 cm /BPForm1 Do Q\n"))
+}
+
+test "overlay paints several appearances in order" {
+    let overlay = overlay_sample("", "/Resources << >>", "null", overlay_sample_placements(2, 4))?
+    let resources = "<< /XObject << /BPForm1 4 0 R /BPForm2 4 0 R >> >>"
+    let drawing = "q 1 0 0 1 0 0 cm /BPForm1 Do Q\nq 1 0 0 1 1 0 cm /BPForm2 Do Q\n"
+    assert(overlay.resources == std.bytes.of_str(resources))
+    assert(overlay.drawing == std.bytes.of_str(drawing))
+}
+
+test "overlay copies inherited and indirect resources" {
+    let expected = "<< /Font << >> /XObject << /BPForm1 4 0 R >> >>"
+    let direct = overlay_sample("/Resources << /Font << >> >>", "", "null", overlay_sample_placements(1, 4))?
+    assert(direct.resources == std.bytes.of_str(expected))
+    let indirect = overlay_sample("/Resources 5 0 R", "", "<< /Font << >> >>", overlay_sample_placements(1, 4))?
+    assert(indirect.resources == std.bytes.of_str(expected))
+}
+
+test "overlay merges an indirect XObject dictionary" {
+    let page = "/Resources << /XObject 5 0 R >>"
+    let overlay = overlay_sample("", page, "<< /BPForm1 4 0 R >>", overlay_sample_placements(1, 4))?
+    let expected = "<< /XObject << /BPForm1 4 0 R /BPForm2 4 0 R >> >>"
+    assert(overlay.resources == std.bytes.of_str(expected))
+}
+
+test "overlay skips names that are taken after decoding" {
+    let page = "/Resources << /XObject << /#42PForm#31 4 0 R /BPForm3 4 0 R /BPForm02 4 0 R >> >>"
+    let overlay = overlay_sample("", page, "null", overlay_sample_placements(2, 4))?
+    let resources = "<< /XObject << /BPForm1 4 0 R /BPForm3 4 0 R /BPForm02 4 0 R /BPForm2 4 0 R /BPForm4 4 0 R >> >>"
+    let drawing = "q 1 0 0 1 0 0 cm /BPForm2 Do Q\nq 1 0 0 1 1 0 cm /BPForm4 Do Q\n"
+    assert(overlay.resources == std.bytes.of_str(resources))
+    assert(overlay.drawing == std.bytes.of_str(drawing))
+}
+
+test "overlay replaces an escaped XObject key" {
+    let page = "/Resources << /XObjec#74 << /Im0 4 0 R >> >>"
+    let overlay = overlay_sample("", page, "null", overlay_sample_placements(1, 4))?
+    let expected = "<< /XObject << /Im0 4 0 R /BPForm1 4 0 R >> >>"
+    assert(overlay.resources == std.bytes.of_str(expected))
+}
+
+test "overlay accepts missing resources and null XObjects" {
+    let expected = std.bytes.of_str("<< /XObject << /BPForm1 4 0 R >> >>")
+    let bare = overlay_bare_sample(overlay_sample_placements(1, 4))?
+    assert(bare.resources == expected)
+    let page = "/Resources << /XObject null >>"
+    let empty = overlay_sample("", page, "null", overlay_sample_placements(1, 4))?
+    assert(empty.resources == expected)
+}
+
+test "overlay without placements paints nothing" {
+    let page = "/Resources << /XObject << /Im0 4 0 R >> >>"
+    let kept = overlay_sample("", page, "null", [])?
+    assert(kept.resources == std.bytes.of_str("<< /XObject << /Im0 4 0 R >> >>"))
+    assert(kept.drawing.is_empty())
+    let bare = overlay_bare_sample([])?
+    assert(bare.resources == std.bytes.of_str("<< >>"))
+    assert(bare.drawing.is_empty())
+}
+
+test "overlay refuses malformed input" {
+    let one = overlay_sample_placements(1, 4)
+    assert(overlay_outcome("<< >>", one) == "ok")
+    assert(overlay_outcome("<< /XObject [4 0 R] >>", one) == "malformed")
+    assert(overlay_outcome("<< /XObject << >> /XObject << /Im0 4 0 R >> >>", one) == "malformed")
+    assert(overlay_outcome("<< >>", overlay_sample_placements(1, 0)) == "malformed")
+}
+
+test "overlay bounds the number of placements" {
+    assert(overlay_outcome("<< >>", overlay_sample_placements(TREE_NODES, 4)) == "ok")
+    assert(overlay_outcome("<< >>", overlay_sample_placements(TREE_NODES + 1, 4)) == "limit")
+}

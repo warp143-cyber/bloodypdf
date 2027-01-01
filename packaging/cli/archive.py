@@ -61,7 +61,10 @@ def reader(target):
 
 def check_lean(data, target, label):
     """Raise ValueError if the executable links a photo codec or decoder library."""
-    reader(target).check_lean(data, label)
+    if target == "macos-arm64":
+        reader(target).check_lean(data, label, executable=True)
+    else:
+        reader(target).check_lean(data, label)
 
 
 def package_files(data, revision, target):

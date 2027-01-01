@@ -117,7 +117,7 @@ typedef struct {
 
 static const WCHAR *const side_names[SIDES] = {L"Left", L"Top", L"Right", L"Bottom"};
 static const DialogCase *driven;
-static int opened, ticks;
+static int opened, ticks, elapsed;
 
 static BOOL CALLBACK match_dialog(HWND w, LPARAM out) {
     WCHAR title[64] = L"";
@@ -257,6 +257,10 @@ static void CALLBACK drive_dialog(HWND w, UINT m, UINT_PTR timer, DWORD now) {
     HWND dialog = find_dialog();
     int i;
     (void)w; (void)m; (void)timer; (void)now;
+    if (++elapsed >= WATCHDOG_TICKS) {
+        check(0, driven->name, "timed out waiting for the visible Crop page dialog to close");
+        exit(EXIT_FAILURE); /* A missing or renamed dialog cannot be closed by title. */
+    }
     if (!dialog || !IsWindowVisible(dialog)) return;
     ticks++;
     if (ticks == 1) {
@@ -265,17 +269,15 @@ static void CALLBACK drive_dialog(HWND w, UINT m, UINT_PTR timer, DWORD now) {
         for (i = 0; driven->held && i < 3; i++) post_key(GetFocus(), driven->held, KF_REPEAT);
     } else if (ticks == 2) {
         finish_dialog(dialog);
-    } else if (ticks == WATCHDOG_TICKS) {
-        check(0, driven->name, "the dialog did not close");
-        EndDialog(dialog, 0);
     }
 }
 
 /* Presses one key in the workspace and returns how many dialogs that opened. */
 static int press_for_dialog(const DialogCase *c, WPARAM key, int state) {
     UINT_PTR timer = SetTimer(NULL, 0, 20, drive_dialog);
+    if (!check(timer != 0, c->name, "cannot schedule the dialog driver")) return 0;
     driven = c;
-    opened = ticks = 0;
+    opened = ticks = elapsed = 0;
     send_key(key, state);
     KillTimer(NULL, timer);
     return opened;
@@ -388,8 +390,9 @@ static void check_refused(const char *name) {
     static const DialogCase refused = {.name = "Crop while unavailable", .key = VK_ESCAPE};
     UINT_PTR timer = SetTimer(NULL, 0, 20, drive_dialog);
     size_t i;
+    if (!check(timer != 0, name, "cannot schedule the dialog driver")) return;
     driven = &refused;
-    opened = ticks = 0;
+    opened = ticks = elapsed = 0;
     clear_events();
     for (i = 0; i < 3; i++) {
         HWND button = page_button(captions[i]);
@@ -453,7 +456,7 @@ static void test_layout(void) {
     for (i = 0; i < sizeof scales / sizeof scales[0]; i++) {
         on_restyle(scales[i], &smallest);
         bp_ui_update(1000, 999, 0, NULL, 0);
-        crop_by_shortcut(&dialog, 0);
+        check(crop_by_shortcut(&dialog, 0) == 1, dialog.name, "the dialog did not open once at this DPI");
         GetClientRect(ui.window, &client);
         if (client.right < ui_px(MIN_W) || client.bottom < ui_px(MIN_H)) {
             skips++;
@@ -470,6 +473,28 @@ static void test_layout(void) {
     }
 }
 
+/* A batch can report several long file names. The old byte limit split the last name. */
+static void test_status_utf8(void) {
+    static const char tail[] = "\xe6\x9d\x8e.pdf (unsupported_pdf)    Check remaining files";
+    static const char short_text[] = "Ready";
+    char message[1022 + sizeof tail];
+    WCHAR shown[1200];
+    HWND status = ui_item(ID_STATUS);
+    memset(message, 'x', 1022);
+    memcpy(message + 1022, tail, sizeof tail);
+    bp_ui_update(0, 0, 0, (const uint8_t *)message, sizeof message - 1);
+    int n = GetWindowTextW(status, shown, 1200);
+    check(n > 1022 && !wcscmp(shown + 1022, L"\x674e.pdf (unsupported_pdf)    Check remaining files"),
+          "Long status", "a file name or trailing warning was truncated");
+    check(SendMessageW(status, EM_GETLINECOUNT, 0, 0) > 1 && SendMessageW(status, EM_LINESCROLL, 0, 3)
+          && SendMessageW(status, EM_GETFIRSTVISIBLELINE, 0, 0) > 0,
+          "Long status", "the last errors cannot be reached by scrolling");
+    bp_ui_update(0, 0, 0, (const uint8_t *)short_text, sizeof short_text - 1);
+    GetWindowTextW(status, shown, 1200);
+    check(!wcscmp(shown, L"Ready") && !SendMessageW(status, EM_GETFIRSTVISIBLELINE, 0, 0),
+          "Short status", "the next status did not replace the long one");
+}
+
 int main(void) {
     if (!bp_ui_open()) {
         fprintf(stderr, "FAIL workspace did not open\n");
@@ -478,6 +503,7 @@ int main(void) {
     hold(0, 0);
     SetActiveWindow(ui.window);
     test_shortcuts();
+    test_status_utf8();
     test_turns(3, 1, "Middle of three pages");
     test_turns(1, 0, "Only page");
     test_dialog_values();
